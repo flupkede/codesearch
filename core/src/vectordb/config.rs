@@ -20,7 +20,7 @@ pub enum BackendKind {
     /// arroy graph inside the local LMDB environment (the only implemented one).
     Local,
     /// LiteLLM vector-store pass-through. Parses and validates, but opening a
-    /// store fails with [`VectorBackendError::NotAvailable`] until the remote
+    /// store fails with [`VectorBackendError::NotImplemented`] until the remote
     /// strand lands.
     Litellm,
 }
@@ -54,10 +54,10 @@ impl std::fmt::Display for BackendKind {
 #[derive(Debug, thiserror::Error)]
 pub enum VectorBackendError {
     #[error(
-        "vector backend '{backend}' is not available yet: the LiteLLM vector backend is pending \
-         user confirmation and is not implemented. Use --vector-backend local."
+        "vector backend '{backend}' is not implemented yet: the LiteLLM/Milvus backend is not \
+         wired up. Use --vector-backend local."
     )]
-    NotAvailable { backend: &'static str },
+    NotImplemented { backend: &'static str },
 }
 
 /// How a remote backend behaves when the service cannot be reached. `error`
@@ -91,7 +91,7 @@ impl OfflineMode {
 #[derive(Clone, Debug, Args, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VectorBackendConfig {
-    /// Backend: `local` (default) or `litellm` (not available yet).
+    /// Backend: `local` (default) or `litellm` (not implemented yet).
     #[arg(
         long,
         global = true,

@@ -1572,7 +1572,7 @@ fn prepare_backend(config: &VectorBackendConfig) -> Result<BackendKind> {
     config.validate()?;
     let backend = config.backend();
     if backend != BackendKind::Local {
-        return Err(anyhow::Error::new(VectorBackendError::NotAvailable {
+        return Err(anyhow::Error::new(VectorBackendError::NotImplemented {
             backend: backend.as_str(),
         }));
     }
@@ -2401,12 +2401,12 @@ mod tests {
         };
         let structured = err
             .downcast_ref::<VectorBackendError>()
-            .expect("structured NotAvailable error");
+            .expect("structured NotImplemented error");
         assert!(matches!(
             structured,
-            VectorBackendError::NotAvailable { backend: "litellm" }
+            VectorBackendError::NotImplemented { backend: "litellm" }
         ));
-        assert!(format!("{err:#}").contains("not available yet"));
+        assert!(format!("{err:#}").contains("not implemented yet"));
         assert!(
             !db_path.exists(),
             "the store must not create a local database for a remote backend"
