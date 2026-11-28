@@ -46,6 +46,8 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **serve preloads resident C# workspaces for the most recently used repos.** After the startup symbol pass, up to `CODESEARCH_SCIP_MAX_RESIDENT` workspaces are loaded ahead of the first `find_impact` call; `CODESEARCH_SCIP_RESIDENT_PREWARM=0` disables it.
 
+- **Vector backend configuration and an ANN backend abstraction**: the HNSW graph is now reachable through a synchronous `AnnBackend` trait (local `arroy` implementation unchanged, in-memory mock for tests), stores persist and validate backend identity plus a monotonic `index_generation`, and `--vector-*`/`CODESEARCH_VECTOR_*` settings (backend, base URL, credential env references, store name, provider, batching, timeouts, retries, concurrency, offline mode, namespace, auto-create) follow the existing embed-config architecture. `local` stays the default; `litellm` parses and validates but fails on open with a structured "not implemented yet" error — no remote I/O is implemented.
+
 ### Changed
 
 - **Dependency wave (dependabot #407, hand-landed):** ctrlc 3.5.3, regex 1.13.2, tree-sitter-php 0.25.2, tree-sitter-proto 0.6.1, fastembed 7.8.0. fastembed 7.8 dropped its tokenizers `onig` selection, so `codesearch-core` now pins `tokenizers` with `default-features = false, features = ["onig"]` — tokenizers' defaults enable `esaxx_fast`, whose esaxx-rs hardcodes `static_crt(true)` and fails `/failifmismatch` against ort_sys' dynamic CRT on MSVC. **clap stays pinned at `=4.6.7`:** 4.6.8+ stack-overflows the CLI on Windows at startup before any output (`codesearch --model not-a-model search query`); reproduced with 4.6.9 and 4.6.10, clean on 4.6.7.
