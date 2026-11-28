@@ -329,6 +329,8 @@ pub enum HookOpenCodeCommands {
 pub struct Cli {
     #[command(flatten)]
     pub embedding: crate::embed::EmbedConfig,
+    #[command(flatten)]
+    pub vector: crate::vectordb::VectorBackendConfig,
     #[command(subcommand)]
     pub command: Commands,
 
@@ -1188,7 +1190,7 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
     let explicit: Vec<String> = matches
         .ids()
         .filter(|id| {
-            id.as_str().starts_with("embed_")
+            (id.as_str().starts_with("embed_") || id.as_str().starts_with("vector_"))
                 && matches.value_source(id.as_str())
                     != Some(clap::parser::ValueSource::DefaultValue)
         })
@@ -1200,6 +1202,7 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
         _ => cli.model.as_deref(),
     };
     crate::embed::configure(cli.embedding.clone(), active_model, &explicit)?;
+    crate::vectordb::configure(cli.vector.clone(), &explicit)?;
 
     // Parse model from CLI flag
     let model_type = parse_model_arg(cli.model.as_deref())?;

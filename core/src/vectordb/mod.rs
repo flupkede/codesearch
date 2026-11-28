@@ -1,6 +1,11 @@
 pub mod compact;
+pub mod config;
 pub(crate) mod store;
 
+pub use config::{
+    active_config, configure, save_defaults, BackendKind, OfflineMode, VectorBackendConfig,
+    VectorBackendError,
+};
 pub(crate) use store::INDEX_NOT_BUILT_MSG;
 pub use store::{
     atomic_write_json, merge_metadata_atomic, ChunkMetadata, SearchResult, StoreStats, VectorStore,
