@@ -1,6 +1,11 @@
 use crate::constants::max_lmdb_map_size_mb;
 use crate::embed::EmbeddedChunk;
 use crate::info_print;
+use crate::vectordb::ann::{AnnBackend, AnnState, LocalAnn, ANN_UNAVAILABLE_MSG};
+use crate::vectordb::config::{
+    active_config as active_vector_config, BackendKind, VectorBackendConfig, VectorBackendError,
+};
+use crate::vectordb::identity::{self, BackendIdentity};
 use anyhow::{anyhow, Result};
 
 /// Current database schema version.
@@ -23,16 +28,14 @@ use crate::utils::rename_retry::{
 };
 use arroy::distances::Cosine;
 use arroy::internals::{KeyCodec, NodeCodec};
-use arroy::{Database as ArroyDatabase, ItemId, Reader, Writer};
+use arroy::{Database as ArroyDatabase, ItemId, Reader};
 use heed::byteorder::BigEndian;
 use heed::types::*;
 use heed::{Database, EnvFlags, EnvOpenOptions};
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{error, warn};
 
 /// Read the persisted LMDB map size from metadata.json in the database directory.
@@ -382,7 +385,11 @@ impl ChunkMetadata {
 /// - ACID transactions
 /// - Memory-mapped for performance
 pub struct VectorStore {
-    env: TrackedEnv,
+    /// Shared with the ANN backend: heed allows one `Env::open` per directory
+    /// per process, so the store and its backend must use the same environment.
+    env: Arc<TrackedEnv>,
+    /// Kept for LMDB page statistics only; all vector operations go through
+    /// `ann`, which owns the sole searchable representation of the vectors.
     vectors: ArroyDatabase<'static, Cosine>,
     chunks: Database<'static, U32<BigEndian>, SerdeBincode<ChunkMetadata>>,
     /// Persisted high-water mark of chunk ids ever handed out ("meta" DB,
@@ -397,7 +404,13 @@ pub struct VectorStore {
     id_hwm_db: Option<Database<'static, Str, SerdeBincode<u32>>>,
     next_id: u32,
     dimensions: usize,
-    indexed: bool,
+    /// Derived vector index. Chunk metadata, ids and search-result assembly
+    /// stay local; only the embeddings live behind this seam.
+    ann: Box<dyn AnnBackend>,
+    /// Monotonic generation of the local chunk catalogue, bumped by `clear()`.
+    /// Remote object ids are derived from namespace + generation + embedding
+    /// fingerprint + chunk id, so a rebuild must never reuse an old generation.
+    index_generation: u64,
     pub map_size_mb: usize,
 }
 
@@ -441,12 +454,26 @@ pub struct ChunkMeta {
 }
 
 impl VectorStore {
-    /// Create or open a vector store
+    /// Create or open a vector store with the process-active backend config.
     ///
     /// # Arguments
     /// * `db_path` - Path to the database directory (e.g., ".codesearch.db")
     /// * `dimensions` - Dimensionality of embeddings (e.g., 384, 768)
     pub fn new(db_path: &Path, dimensions: usize) -> Result<Self> {
+        Self::new_with_config(db_path, dimensions, active_vector_config())
+    }
+
+    /// Create or open a vector store with an explicit backend configuration.
+    ///
+    /// The configuration is validated first. A non-local backend that is not
+    /// implemented yet (LiteLLM) fails here, before any path or file is
+    /// touched — it must never silently fall back to the local arroy index.
+    pub fn new_with_config(
+        db_path: &Path,
+        dimensions: usize,
+        config: &VectorBackendConfig,
+    ) -> Result<Self> {
+        let backend = prepare_backend(config)?;
         info_print!("📦 Opening vector database at: {}", db_path.display());
 
         // Create database directory (LMDB expects a directory, not a file)
@@ -458,6 +485,12 @@ impl VectorStore {
         // Check schema version before opening LMDB.
         // This catches outdated databases that need a rebuild.
         ensure_schema_version(db_path)?;
+
+        // Record or validate the backend identity before any vector state is
+        // read. A store built by another backend, model, dimensions or
+        // namespace is an explicit rebuild error, never a silent reuse.
+        let identity = BackendIdentity::new(backend, dimensions, &config.vector_namespace);
+        let index_generation = identity::load_and_validate(db_path, &identity, true)?;
 
         // Open LMDB environment
         // Read persisted map_size from metadata.json if available, so that
@@ -477,13 +510,13 @@ impl VectorStore {
         // SAFETY: see `BASE_ENV_FLAGS` — `NO_TLS` only changes how LMDB tracks
         // reader slots, never the on-disk format.
         unsafe { opts.flags(crate::lmdb_registry::BASE_ENV_FLAGS) };
-        let env = unsafe {
+        let env = Arc::new(unsafe {
             TrackedEnv::open(
                 &opts,
                 db_path,
                 &format!("VectorStore({})", db_path.display()),
             )?
-        };
+        });
 
         // Open or create databases — heed 0.23: each creation commits its
         // own transaction, before the bootstrap txn below.
@@ -523,6 +556,13 @@ impl VectorStore {
 
         info_print!("✅ Database opened (next_id: {})", next_id);
 
+        let ann: Box<dyn AnnBackend> = Box::new(LocalAnn::new(
+            Arc::clone(&env),
+            vectors,
+            dimensions,
+            indexed,
+        ));
+
         Ok(Self {
             env,
             vectors,
@@ -530,7 +570,8 @@ impl VectorStore {
             id_hwm_db: Some(id_hwm_db),
             next_id,
             dimensions,
-            indexed,
+            ann,
+            index_generation,
             map_size_mb,
         })
     }
@@ -541,6 +582,17 @@ impl VectorStore {
     /// * `db_path` - Path to the database directory (e.g., ".codesearch.db")
     /// * `dimensions` - Dimensionality of embeddings (e.g., 384, 768)
     pub fn open_readonly(db_path: &Path, dimensions: usize) -> Result<Self> {
+        Self::open_readonly_with_config(db_path, dimensions, active_vector_config())
+    }
+
+    /// Read-only open with an explicit backend configuration. See
+    /// [`Self::new_with_config`] for the non-local rejection rule.
+    pub fn open_readonly_with_config(
+        db_path: &Path,
+        dimensions: usize,
+        config: &VectorBackendConfig,
+    ) -> Result<Self> {
+        let backend = prepare_backend(config)?;
         tracing::debug!(
             "📦 Opening vector database (read-only) at: {}",
             db_path.display()
@@ -555,6 +607,11 @@ impl VectorStore {
 
         // Check schema version before opening LMDB
         ensure_schema_version(db_path)?;
+
+        // Validate identity without writing: a legacy index stays untouched on
+        // a read-only open.
+        let identity = BackendIdentity::new(backend, dimensions, &config.vector_namespace);
+        let index_generation = identity::load_and_validate(db_path, &identity, false)?;
 
         // Open LMDB environment in read-only mode
         // Use same map-size resolution as new() for consistency
@@ -573,13 +630,13 @@ impl VectorStore {
         // required for it to be *usable* — without it a second live read txn on
         // the same thread fails with MDB_BAD_RSLOT. See `BASE_ENV_FLAGS`.
         unsafe { opts.flags(crate::lmdb_registry::BASE_ENV_FLAGS | EnvFlags::READ_ONLY) };
-        let env = unsafe {
+        let env = Arc::new(unsafe {
             TrackedEnv::open(
                 &opts,
                 db_path,
                 &format!("VectorStore(readonly, {})", db_path.display()),
             )?
-        };
+        });
 
         // Open databases (read-only, no create). Each `open_named_db` runs and
         // commits its OWN read transaction — heed 0.23 requires that commit to
@@ -641,6 +698,13 @@ impl VectorStore {
             indexed
         );
 
+        let ann: Box<dyn AnnBackend> = Box::new(LocalAnn::new(
+            Arc::clone(&env),
+            vectors,
+            dimensions,
+            indexed,
+        ));
+
         Ok(Self {
             env,
             vectors,
@@ -648,7 +712,8 @@ impl VectorStore {
             id_hwm_db,
             next_id,
             dimensions,
-            indexed,
+            ann,
+            index_generation,
             map_size_mb,
         })
     }
@@ -719,55 +784,13 @@ impl VectorStore {
     /// Returns the number of chunks inserted
     #[allow(dead_code)] // Reserved for batch insert operations
     pub fn insert_chunks(&mut self, chunks: Vec<EmbeddedChunk>) -> Result<usize> {
-        if chunks.is_empty() {
+        let count = chunks.len();
+        if count == 0 {
             return Ok(0);
         }
-
-        info_print!("📊 Inserting {} chunks...", chunks.len());
-
-        let mut wtxn = self.env.write_txn()?;
-        let writer = Writer::new(self.vectors, 0, self.dimensions);
-
-        for chunk in &chunks {
-            let id = self.next_id;
-
-            // Check embedding dimensions
-            if chunk.embedding.len() != self.dimensions {
-                return Err(anyhow!(
-                    "Embedding dimension mismatch: expected {}, got {}",
-                    self.dimensions,
-                    chunk.embedding.len()
-                ));
-            }
-
-            // Add vector to arroy
-            writer.add_item(&mut wtxn, id, &chunk.embedding)?;
-
-            // Store metadata
-            let metadata = ChunkMetadata::from_embedded_chunk(chunk);
-            self.chunks.put(&mut wtxn, &id, &metadata)?;
-
-            self.next_id += 1;
-        }
-
-        // Same-transaction mark persist as in insert_chunks_with_ids_impl.
-        if let Some(db) = &self.id_hwm_db {
-            db.put(&mut wtxn, META_KEY_ID_HWM, &(self.next_id - 1))?;
-        }
-
-        wtxn.commit()?;
-
-        // Mark as not indexed (need to rebuild index after inserts)
-        self.indexed = false;
-
-        info_print!(
-            "✅ Inserted {} chunks (IDs: {}-{})",
-            chunks.len(),
-            self.next_id - chunks.len() as u32,
-            self.next_id - 1
-        );
-
-        Ok(chunks.len())
+        info_print!("📊 Inserting {} chunks...", count);
+        let ids = self.insert_chunks_with_ids(chunks)?;
+        Ok(ids.len())
     }
 
     /// Build the vector index with auto-resize on MDB_MAP_FULL
@@ -827,13 +850,7 @@ impl VectorStore {
 
     /// Implementation of build_index without retry logic
     fn build_index_impl(&mut self) -> Result<()> {
-        let mut wtxn = self.env.write_txn()?;
-        let writer = Writer::new(self.vectors, 0, self.dimensions);
-        let mut rng = StdRng::seed_from_u64(rand::random());
-        writer.builder(&mut rng).build(&mut wtxn)?;
-        wtxn.commit()?;
-        self.indexed = true;
-        Ok(())
+        self.ann.build()
     }
     pub fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResult>> {
         if query_embedding.len() != self.dimensions {
@@ -844,35 +861,29 @@ impl VectorStore {
             ));
         }
 
+        // An unavailable backend is an outage, never "nothing indexed": it must
+        // surface as its own error and can never become an empty result list.
+        match self.ann.state() {
+            AnnState::Unavailable => return Err(anyhow!(ANN_UNAVAILABLE_MSG)),
+            AnnState::Ready => {}
+            AnnState::NotBuilt | AnnState::Building => {
+                let rtxn = self.env.read_txn()?;
+                // An indexing run that ends with zero embeddable files never
+                // builds the arroy tree; such repos are normal (packaging junk,
+                // docs-only trees), so an empty store must answer "no hits", not
+                // an error — otherwise every group fan-out reported each empty
+                // repo as a per-repo failure on every query. Chunks present
+                // without a graph stays a loud error: that is data missing its
+                // index, not an empty repo.
+                if self.chunks.last(&rtxn)?.is_none() {
+                    return Ok(Vec::new());
+                }
+                return Err(anyhow!(crate::vectordb::INDEX_NOT_BUILT_MSG));
+            }
+        }
+
+        let results = self.ann.search(query_embedding, limit)?;
         let rtxn = self.env.read_txn()?;
-
-        if !self.indexed {
-            // An indexing run that ends with zero embeddable files never
-            // builds the arroy tree; such repos are normal (packaging junk,
-            // docs-only trees), so an empty store must answer "no hits", not
-            // an error — otherwise every group fan-out reported each empty
-            // repo as a per-repo failure on every query. Chunks present
-            // without a graph stays a loud error: that is data missing its
-            // index, not an empty repo.
-            if self.chunks.last(&rtxn)?.is_none() {
-                return Ok(Vec::new());
-            }
-            return Err(anyhow!(crate::vectordb::INDEX_NOT_BUILT_MSG));
-        }
-
-        let reader = Reader::open(&rtxn, 0, self.vectors)?;
-
-        // Perform ANN search with quality boost
-        let mut query = reader.nns(limit);
-
-        // Improve search quality by exploring more candidates
-        if let Some(n_trees) = NonZeroUsize::new(reader.n_trees()) {
-            if let Some(search_k) = NonZeroUsize::new(limit * n_trees.get() * 15) {
-                query.search_k(search_k);
-            }
-        }
-
-        let results = query.by_vector(&rtxn, query_embedding)?;
 
         // Fetch metadata for each result
         let mut search_results = Vec::new();
@@ -940,7 +951,7 @@ impl VectorStore {
     pub fn index_health(&self) -> Result<(usize, bool)> {
         let rtxn = self.env.read_txn()?;
         let total_chunks = self.chunks.len(&rtxn)? as usize;
-        Ok((total_chunks, self.indexed))
+        Ok((total_chunks, self.ann.is_ready()))
     }
 
     pub fn stats(&self) -> Result<StoreStats> {
@@ -961,7 +972,7 @@ impl VectorStore {
         Ok(StoreStats {
             total_chunks: total_chunks as usize,
             total_files: unique_files.len(),
-            indexed: self.indexed,
+            indexed: self.ann.is_ready(),
             dimensions: self.dimensions,
             max_chunk_id,
         })
@@ -1109,32 +1120,42 @@ impl VectorStore {
     }
 
     /// Implementation of delete_chunks without retry logic
+    ///
+    /// The local catalogue is deleted first (ids stop resolving immediately),
+    /// then the derived vectors. A backend failure restores the metadata so the
+    /// catalogue never claims fewer chunks than the backend still holds; the
+    /// outer retry loop then re-runs the same operation.
     fn delete_chunks_impl(&mut self, chunk_ids: &[u32]) -> Result<usize> {
         if chunk_ids.is_empty() {
             return Ok(0);
         }
 
-        let mut wtxn = self.env.write_txn()?;
-        let writer = Writer::new(self.vectors, 0, self.dimensions);
-
-        let mut deleted = 0;
+        let rtxn = self.env.read_txn()?;
+        let mut saved: Vec<(u32, ChunkMetadata)> = Vec::with_capacity(chunk_ids.len());
         for &id in chunk_ids {
-            // Delete from vector database
-            if writer.del_item(&mut wtxn, id).is_ok() {
-                deleted += 1;
+            if let Some(meta) = self.chunks.get(&rtxn, &id)? {
+                saved.push((id, meta));
             }
-            // Delete from metadata
+        }
+        drop(rtxn);
+
+        let mut wtxn = self.env.write_txn()?;
+        for &id in chunk_ids {
             self.chunks.delete(&mut wtxn, &id)?;
         }
-
         wtxn.commit()?;
 
-        // Mark as needing re-index
-        if deleted > 0 {
-            self.indexed = false;
+        match self.delete_vectors_resizing(chunk_ids) {
+            Ok(deleted) => Ok(deleted),
+            Err(e) => {
+                let mut wtxn = self.env.write_txn()?;
+                for (id, meta) in &saved {
+                    self.chunks.put(&mut wtxn, id, meta)?;
+                }
+                wtxn.commit()?;
+                Err(e)
+            }
         }
-
-        Ok(deleted)
     }
 
     /// Delete all chunks from a specific file
@@ -1217,18 +1238,23 @@ impl VectorStore {
     }
 
     /// Implementation of insert_chunks_with_ids without retry logic
+    ///
+    /// Ordering: ids, chunk metadata and the id high-water mark land in one
+    /// local transaction first (so ids are never handed out twice), then the
+    /// derived vectors are written through the backend. If the backend fails,
+    /// the catalogue insert is rolled back and the caller's retry loop restores
+    /// `next_id` — no chunk may claim an embedding that was never stored.
+    ///
+    /// The backend call happens outside that transaction. For the local
+    /// backend this is a second LMDB write; for a remote backend it is the seam
+    /// where staged I/O must happen only after the store write guard is dropped.
     fn insert_chunks_with_ids_impl(&mut self, chunks: &[EmbeddedChunk]) -> Result<Vec<u32>> {
         if chunks.is_empty() {
             return Ok(vec![]);
         }
 
-        let start_id = self.next_id;
-        let mut wtxn = self.env.write_txn()?;
-        let writer = Writer::new(self.vectors, 0, self.dimensions);
-
+        // Validate every embedding before touching any state.
         for chunk in chunks {
-            let id = self.next_id;
-
             if chunk.embedding.len() != self.dimensions {
                 return Err(anyhow!(
                     "Embedding dimension mismatch: expected {}, got {}",
@@ -1236,28 +1262,122 @@ impl VectorStore {
                     chunk.embedding.len()
                 ));
             }
-
-            writer.add_item(&mut wtxn, id, &chunk.embedding)?;
-            let metadata = ChunkMetadata::from_embedded_chunk(chunk);
-            self.chunks.put(&mut wtxn, &id, &metadata)?;
-
-            self.next_id += 1;
         }
 
+        let start_id = self.next_id;
+        let ids: Vec<u32> = (start_id..start_id + chunks.len() as u32).collect();
+
+        let mut wtxn = self.env.write_txn()?;
+        let previous_hwm = match &self.id_hwm_db {
+            Some(db) => db.get(&wtxn, META_KEY_ID_HWM)?,
+            None => None,
+        };
+        for (id, chunk) in ids.iter().zip(chunks) {
+            let metadata = ChunkMetadata::from_embedded_chunk(chunk);
+            self.chunks.put(&mut wtxn, id, &metadata)?;
+        }
         // Persist the high-water mark in the SAME transaction as the data:
         // if this txn aborts, neither the chunks nor the mark land, so the
-        // mark can never claim ids that were not actually assigned. On
-        // abort the in-memory next_id may have advanced past the persisted
-        // mark — that only wastes ids (gaps), it can never reuse one.
+        // mark can never claim ids that were not actually assigned.
         if let Some(db) = &self.id_hwm_db {
-            db.put(&mut wtxn, META_KEY_ID_HWM, &(self.next_id - 1))?;
+            let last = *ids.last().expect("non-empty insert");
+            db.put(&mut wtxn, META_KEY_ID_HWM, &last)?;
+        }
+        wtxn.commit()?;
+        self.next_id = start_id + chunks.len() as u32;
+
+        let items: Vec<(u32, Vec<f32>)> = ids
+            .iter()
+            .copied()
+            .zip(chunks.iter().map(|chunk| chunk.embedding.clone()))
+            .collect();
+        if let Err(e) = self.add_vectors_resizing(&items) {
+            if let Err(rollback) = self.rollback_chunk_insert(&ids, previous_hwm) {
+                return Err(anyhow!(
+                    "Vector backend insert failed ({e:#}); rolling back the local chunk \
+                     metadata also failed ({rollback:#})"
+                ));
+            }
+            return Err(e);
         }
 
-        wtxn.commit()?;
-        self.indexed = false;
-
-        let ids: Vec<u32> = (start_id..self.next_id).collect();
         Ok(ids)
+    }
+
+    /// Undo a catalogue insert whose embeddings were never stored.
+    fn rollback_chunk_insert(&mut self, ids: &[u32], previous_hwm: Option<u32>) -> Result<()> {
+        let mut wtxn = self.env.write_txn()?;
+        for id in ids {
+            self.chunks.delete(&mut wtxn, id)?;
+        }
+        if let Some(db) = &self.id_hwm_db {
+            match previous_hwm {
+                Some(hwm) => db.put(&mut wtxn, META_KEY_ID_HWM, &hwm)?,
+                None => {
+                    db.delete(&mut wtxn, META_KEY_ID_HWM)?;
+                }
+            }
+        }
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    /// Write vectors through the backend, growing the LMDB map when needed.
+    fn add_vectors_resizing(&mut self, items: &[(u32, Vec<f32>)]) -> Result<()> {
+        let mut attempts = 0;
+        let max_attempts = 3;
+        loop {
+            attempts += 1;
+            match self.ann.add(items) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if !self.is_map_full_error(e.as_ref()) || attempts >= max_attempts {
+                        return Err(e);
+                    }
+                    let new_size = self.map_size_mb * 2;
+                    if new_size > max_lmdb_map_size_mb() {
+                        return Err(e);
+                    }
+                    warn!(
+                        "MDB_MAP_FULL adding {} vector(s), resizing to {}MB (attempt {}/{})",
+                        items.len(),
+                        new_size,
+                        attempts,
+                        max_attempts
+                    );
+                    self.resize_environment(new_size)?;
+                }
+            }
+        }
+    }
+
+    /// Delete vectors through the backend, growing the LMDB map when needed.
+    fn delete_vectors_resizing(&mut self, ids: &[u32]) -> Result<usize> {
+        let mut attempts = 0;
+        let max_attempts = 3;
+        loop {
+            attempts += 1;
+            match self.ann.delete(ids) {
+                Ok(deleted) => return Ok(deleted),
+                Err(e) => {
+                    if !self.is_map_full_error(e.as_ref()) || attempts >= max_attempts {
+                        return Err(e);
+                    }
+                    let new_size = self.map_size_mb * 2;
+                    if new_size > max_lmdb_map_size_mb() {
+                        return Err(e);
+                    }
+                    warn!(
+                        "MDB_MAP_FULL deleting {} vector(s), resizing to {}MB (attempt {}/{})",
+                        ids.len(),
+                        new_size,
+                        attempts,
+                        max_attempts
+                    );
+                    self.resize_environment(new_size)?;
+                }
+            }
+        }
     }
 
     /// Clear all data from the database
@@ -1267,9 +1387,9 @@ impl VectorStore {
 
         let mut wtxn = self.env.write_txn()?;
 
-        // Clear both databases
+        // Clear the chunk catalogue and its id high-water mark; the derived
+        // vectors are cleared through the backend below.
         self.chunks.clear(&mut wtxn)?;
-        self.vectors.clear(&mut wtxn)?;
 
         // A deliberate wipe starts a new id generation: drop the high-water
         // mark with the data so the counter may restart at 0. Stale references
@@ -1280,9 +1400,13 @@ impl VectorStore {
         }
 
         wtxn.commit()?;
+        self.ann.clear()?;
 
         self.next_id = 0;
-        self.indexed = false;
+        // Remote object ids are derived from the generation, so it must never
+        // be reused across a wipe. Persist the bump only after both stores
+        // succeeded, and keep it monotonic even on legacy indexes (missing = 0).
+        self.index_generation = identity::bump_generation(self.env.path())?;
 
         info_print!("✅ Database cleared");
         Ok(())
@@ -1364,10 +1488,7 @@ impl VectorStore {
 
     /// Get the stored embedding vector for a chunk id.
     pub fn get_embedding(&self, id: u32) -> Result<Option<Vec<f32>>> {
-        let rtxn = self.env.read_txn()?;
-        let reader = Reader::open(&rtxn, 0, self.vectors)?;
-        let vector = reader.item_vector(&rtxn, id)?;
-        Ok(vector.map(|v| v.to_vec()))
+        self.ann.get_embedding(id)
     }
 
     /// Get a chunk as SearchResult (for hybrid search)
@@ -1407,8 +1528,55 @@ impl VectorStore {
     /// Check if the index is built
     #[allow(dead_code)]
     pub fn is_indexed(&self) -> bool {
-        self.indexed
+        self.ann.is_ready()
     }
+
+    /// Lifecycle state of the derived vector index.
+    pub fn backend_state(&self) -> AnnState {
+        self.ann.state()
+    }
+
+    /// Monotonic generation of this chunk catalogue. Bumped by [`Self::clear`]
+    /// (and therefore by `--force`); a directory wipe resets it to 0 by design.
+    pub fn index_generation(&self) -> u64 {
+        self.index_generation
+    }
+
+    /// Mutations staged by the backend that still need a network flush.
+    /// Zero for the local backend.
+    #[allow(dead_code)] // Used by the remote backend strand
+    pub fn pending_backend_changes(&self) -> usize {
+        self.ann.pending()
+    }
+
+    /// Apply staged backend mutations. Callers must hold no store write guard
+    /// when calling this (remote backends perform their I/O here).
+    #[allow(dead_code)] // Used by the remote backend strand
+    pub fn flush_backend(&self) -> Result<()> {
+        self.ann.flush()
+    }
+
+    /// Swap the ANN backend (tests only: proves the seam with an in-memory
+    /// implementation without LMDB vectors or a network).
+    #[cfg(test)]
+    pub(crate) fn replace_backend_for_test(&mut self, backend: Box<dyn AnnBackend>) {
+        self.ann = backend;
+    }
+}
+
+/// Validate the backend configuration and return the backend kind.
+///
+/// A backend that is configured but not implemented yet fails here, before the
+/// store touches the filesystem — never a silent fallback to `local`.
+fn prepare_backend(config: &VectorBackendConfig) -> Result<BackendKind> {
+    config.validate()?;
+    let backend = config.backend();
+    if backend != BackendKind::Local {
+        return Err(anyhow::Error::new(VectorBackendError::NotAvailable {
+            backend: backend.as_str(),
+        }));
+    }
+    Ok(backend)
 }
 
 /// Search result with metadata
@@ -2111,5 +2279,219 @@ mod tests {
             .insert_chunks_with_ids(vec![drift_chunk("c.md", "content C0", 0)])
             .unwrap();
         assert_eq!(c_ids, vec![4]);
+    }
+
+    // ── Backend identity and generation ──────────────────────────────────
+
+    fn identity_config(namespace: &str) -> VectorBackendConfig {
+        VectorBackendConfig {
+            vector_namespace: namespace.to_owned(),
+            ..VectorBackendConfig::default()
+        }
+    }
+
+    fn read_metadata(db_path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(db_path.join("metadata.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn identity_is_written_once_and_accepted_on_reopen() {
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("identity.db");
+
+        {
+            let store = VectorStore::new(&db_path, 4).unwrap();
+            assert_eq!(store.index_generation(), 0);
+        }
+
+        let metadata = read_metadata(&db_path);
+        assert_eq!(metadata["vector_backend"], "local");
+        assert_eq!(metadata["vector_dimensions"], 4);
+        assert_eq!(metadata["vector_namespace"], "default");
+        assert_eq!(metadata["index_generation"], 0);
+        assert!(
+            metadata["vector_embedding_fingerprint"]
+                .as_str()
+                .unwrap()
+                .starts_with("fastembed:"),
+            "local fingerprint identifies the embedding model"
+        );
+
+        let reopened = VectorStore::new(&db_path, 4).expect("matching identity reopens");
+        assert_eq!(reopened.index_generation(), 0);
+    }
+
+    #[test]
+    fn namespace_mismatch_is_an_explicit_rebuild_error() {
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("namespace.db");
+
+        {
+            let _store = VectorStore::new_with_config(&db_path, 4, &identity_config("alpha"))
+                .expect("first open records namespace alpha");
+        }
+
+        let err = match VectorStore::new_with_config(&db_path, 4, &identity_config("beta")) {
+            Ok(_) => panic!("a different namespace must not reuse the index"),
+            Err(e) => e,
+        };
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("identity mismatch"), "{rendered}");
+        assert!(rendered.contains("--force"), "{rendered}");
+    }
+
+    #[test]
+    fn clear_bumps_the_generation_and_it_survives_reopen() {
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("generation.db");
+        let mut store = VectorStore::new(&db_path, 4).unwrap();
+        assert_eq!(store.index_generation(), 0);
+
+        store.clear().expect("first clear");
+        assert_eq!(store.index_generation(), 1);
+        store.clear().expect("second clear");
+        assert_eq!(store.index_generation(), 2);
+        assert_eq!(read_metadata(&db_path)["index_generation"], 2);
+        drop(store);
+
+        let reopened = VectorStore::new(&db_path, 4).unwrap();
+        assert_eq!(
+            reopened.index_generation(),
+            2,
+            "the generation must not restart when the store reopens"
+        );
+    }
+
+    #[test]
+    fn a_legacy_index_without_a_generation_reads_zero() {
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("legacy-generation.db");
+        let store = VectorStore::new(&db_path, 4).unwrap();
+        drop(store);
+
+        // Simulate an index written before `index_generation` existed.
+        let mut metadata = read_metadata(&db_path);
+        metadata.as_object_mut().unwrap().remove("index_generation");
+        std::fs::write(
+            db_path.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+
+        let reopened = VectorStore::new(&db_path, 4).expect("legacy index stays readable");
+        assert_eq!(reopened.index_generation(), 0);
+    }
+
+    #[test]
+    fn a_non_local_backend_fails_before_touching_the_filesystem() {
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("remote.db");
+        let config = VectorBackendConfig {
+            vector_backend: "litellm".into(),
+            vector_base_url: Some("https://litellm.example.com".into()),
+            vector_api_key_env: Some("LITELLM_API_KEY".into()),
+            vector_store: Some("codesearch".into()),
+            vector_provider: Some("milvus".into()),
+            ..VectorBackendConfig::default()
+        };
+
+        let err = match VectorStore::new_with_config(&db_path, 4, &config) {
+            Ok(_) => panic!("litellm must not silently fall back to local"),
+            Err(e) => e,
+        };
+        let structured = err
+            .downcast_ref::<VectorBackendError>()
+            .expect("structured NotAvailable error");
+        assert!(matches!(
+            structured,
+            VectorBackendError::NotAvailable { backend: "litellm" }
+        ));
+        assert!(format!("{err:#}").contains("not available yet"));
+        assert!(
+            !db_path.exists(),
+            "the store must not create a local database for a remote backend"
+        );
+    }
+
+    // ── Mock backend through the store seam ──────────────────────────────
+
+    #[test]
+    fn a_non_local_backend_serves_the_store_search_path() {
+        use crate::vectordb::ann::mock::MockAnn;
+
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("mock-search.db");
+        let mut store = VectorStore::new(&db_path, 4).unwrap();
+        let ids = store
+            .insert_chunks_with_ids(vec![
+                drift_chunk("src/a.rs", "fn a() {}", 0),
+                drift_chunk("src/b.rs", "fn b() {}", 1),
+                drift_chunk("src/c.rs", "fn c() {}", 2),
+            ])
+            .unwrap();
+        assert_eq!(ids, vec![0, 1, 2]);
+        store.build_index().unwrap();
+
+        let mock = MockAnn::new(4);
+        mock.insert(0, vec![1.0, 0.0, 0.0, 0.0]);
+        mock.insert(1, vec![0.0, 1.0, 0.0, 0.0]);
+        mock.insert(2, vec![0.9, 0.1, 0.0, 0.0]);
+        store.replace_backend_for_test(Box::new(mock));
+
+        let hits = store.search(&[1.0, 0.0, 0.0, 0.0], 2).unwrap();
+        let hit_ids: Vec<u32> = hits.iter().map(|hit| hit.id).collect();
+        assert_eq!(hit_ids, vec![0, 2], "nearest first");
+        assert_eq!(hits[0].score, 1.0);
+        assert!(hits[1].score < 1.0 && hits[1].score > 0.0);
+        assert_eq!(hits[0].path, "src/a.rs");
+        assert_eq!(hits[1].path, "src/c.rs");
+    }
+
+    #[test]
+    fn an_unavailable_backend_is_an_error_not_an_empty_result() {
+        use crate::vectordb::ann::mock::MockAnn;
+
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("unavailable.db");
+        let mut store = VectorStore::new(&db_path, 4).unwrap();
+        store
+            .insert_chunks_with_ids(vec![drift_chunk("src/a.rs", "fn a() {}", 0)])
+            .unwrap();
+        store.build_index().unwrap();
+        store.replace_backend_for_test(Box::new(MockAnn::with_state(4, AnnState::Unavailable)));
+
+        assert_eq!(store.backend_state(), AnnState::Unavailable);
+        let err = store.search(&[1.0, 0.0, 0.0, 0.0], 5).expect_err("outage");
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("unavailable"), "{rendered}");
+        assert!(
+            !rendered.contains(crate::vectordb::INDEX_NOT_BUILT_MSG),
+            "an outage must not read as an unbuilt index: {rendered}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn metadata_files_never_contain_a_secret_value() {
+        const SECRET: &str = "sk-vector-secret-0987654321";
+        let _guard = crate::testing::EnvRestore::set(&[("CODESEARCH_TEST_VECTOR_KEY", SECRET)]);
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("secrets.db");
+        let config = VectorBackendConfig {
+            vector_api_key_env: Some("CODESEARCH_TEST_VECTOR_KEY".into()),
+            ..VectorBackendConfig::default()
+        };
+        let mut store = VectorStore::new_with_config(&db_path, 4, &config).unwrap();
+        store.clear().unwrap();
+
+        let metadata = std::fs::read_to_string(db_path.join("metadata.json")).unwrap();
+        assert!(
+            !metadata.contains(SECRET),
+            "metadata.json must never carry a secret value: {metadata}"
+        );
+        assert!(
+            !metadata.contains("CODESEARCH_TEST_VECTOR_KEY"),
+            "metadata.json must not carry credential references either: {metadata}"
+        );
     }
 }

@@ -1,8 +1,10 @@
+pub mod ann;
 pub mod compact;
 pub mod config;
 pub(crate) mod identity;
 pub(crate) mod store;
 
+pub use ann::{AnnBackend, AnnState, LocalAnn};
 pub use config::{
     active_config, configure, save_defaults, BackendKind, OfflineMode, VectorBackendConfig,
     VectorBackendError,
