@@ -1512,6 +1512,14 @@ impl IndexManager {
             crate::vectordb::merge_metadata_atomic(db_path, move |obj| {
                 if let Some(src) = preserved.as_object() {
                     for (k, v) in src {
+                        // Backend identity/generation is owned by the vector
+                        // store: `clear()` just bumped the generation and the
+                        // open path validated it. Restoring the pre-clear
+                        // snapshot would resurrect the old generation and let
+                        // remote object ids collide across rebuilds.
+                        if crate::vectordb::is_backend_metadata_key(k) {
+                            continue;
+                        }
                         obj.insert(k.clone(), v.clone());
                     }
                 }

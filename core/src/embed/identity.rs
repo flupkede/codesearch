@@ -71,6 +71,15 @@ impl EmbeddingModel {
             Self::ActiveRemote => false,
         }
     }
+    /// Fingerprint of the embedding strategy for vector-backend identity:
+    /// distinguishes local models from remote strategies without tying the
+    /// store to a specific index schema version.
+    pub fn backend_fingerprint(&self) -> String {
+        match self {
+            Self::Local(model) => format!("fastembed:{}", model.short_name()),
+            Self::ActiveRemote => format!("openai:{}", active_config().fingerprint()),
+        }
+    }
     pub fn cache_identity(&self) -> Result<String> {
         match self {
             Self::Local(model) => Ok(model.short_name().to_owned()),
