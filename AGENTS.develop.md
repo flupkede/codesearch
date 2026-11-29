@@ -242,6 +242,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — upstream #384 stage 2: separate loopback-only `codesearch-server` HTTP binary owns PostgreSQL pgvector/pg_search persistence, server-side embeddings, database cache and transactional revision-CAS file publication. Local CLI storage and behavior remain unchanged; authentication/federation/publication scheduling are deferred.
+
 - **Pending** — KB git PAT kept out of uploaded snapshots (private report GHSA-pxrc-5gh7-28qj): per-command credential helper instead of URL splicing, `.git` excluded from snapshots, stored remote metadata scrubbed at capture/load/restore; index-job readiness unblocked for restored snapshots (warmup age gate pinned off, HNSW graph repair + idle-reaper poke); Docker build fixed for the vendored rmcp.
 
 - **Pending** — dependabot automation repaired: `gh pr merge --auto` failed for every dependabot PR under the develop ruleset (`enablePullRequestAutoMerge` denied for GITHUB_TOKEN, and the ruleset has no required status checks so `--auto` would have merged red CI — observed live on #407); the workflow now approves minor/patch bumps and merges only after `gh pr checks --watch` reports every check green, major bumps still wait for a human; changelog-check reads the `no-changelog` label live via the API instead of the stale `labeled`-webhook payload that kept dependency PRs visibly red.
