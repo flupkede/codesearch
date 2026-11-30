@@ -14,9 +14,11 @@ more PRs land; when the release is actually tagged, the same section is
 finalized in place with a date — no renaming/migration step needed.
 -->
 
-## [1.8.12]
+## [1.8.26]
 
 ### Added
+
+- **`codesearch hooks opencode install`**: the OpenCode integration now has a one-command installer, mirroring `hooks claude install`. The plugin (`integrations/opencode/codesearch.ts`) is embedded in the binary at compile time, so a machine without a source checkout gets the full wiring — user scope (`~/.config/opencode/plugins/`) by default, `--project` for `.opencode/plugins/`. A rerun overwrites the file with the binary's own copy; previously the plugin could only be installed by a manual copy from a source checkout.
 
 - **Serve's periodic registry heal now also discovers worktrees that were never registered.** The post-checkout hook is fire-and-forget, so a `git worktree add` whose POST lands in a serve restart window (dead port, no listener) leaves no registration and no trace — the worktree stays unsearchable until someone notices. Every `WORKTREE_DISCOVERY_INTERVAL_SECS` (60 s) the status-refresher pass lists the worktrees of each registered repo (`git worktree list --porcelain -z`, one spawn per repo, bare/prunable entries dropped) and routes the roots no alias covers through the ordinary add-repo path — so the throwaway guards, the tombstone refusal and the index build behave exactly as if the hook had fired, and a discovered worktree joins its clone's family identity and worktree-expanding groups automatically. Hook parity is exact: hidden components, OS-temp paths and `index rm --forget` tombstones are skipped silently. Consequence worth knowing: a plain `index rm` of a worktree whose sibling stays registered now returns within one interval (it already returned on that worktree's next checkout); `--forget` is the way to keep one out. The first pass runs one interval after boot, clear of the startup phases.
 
@@ -65,6 +67,22 @@ finalized in place with a date — no renaming/migration step needed.
 - **`Indexing` stays lit for the whole duration of overlapping watcher work.** The watcher's text-indexing flows — the detached HEAD-move refresh, FSW batch flushes and the symbol rebuild pass — all signal through one `IndexingOwner::Watcher` marker per repo, a boolean: whichever flow finished first cleared it for the rest. Since the branch refresh became a detached task (2026-11-24) it runs beside the loop again, and a 758-second refresh healing 1241 files (13,198 chunks on 12 cores) read "idle" from the moment the two-minute symbol rebuild beside it finished — in the TUI, in `/status` (`text_indexing: 0`) and for every marker consumer (the reindex 409 guard, `GET /indexing?wait=`). The callback now counts open windows per alias and the marker stands until the last one closes; an unbalanced end cannot wrap the count, and a leaked begin (a flow that panicked between its two calls) ages out with the marker's own timeout instead of keeping the label lit for the life of the process.
 
 - **The C# column no longer reads `ready` while the text index is being rebuilt.** A repo with an existing C# index showed `ready` through a whole watcher text refresh — the column probed only the symbol side, so a branch switch that re-embedded thousands of chunks left the C# column claiming a settled index while `text_indexing` was visibly running. Where a C# index state exists, the column now reads `indexing` while the embedder runs (and through the display hold) and returns to `ready` only once the text index has settled; a bare `.sln` without a C# index state still never lights the column.
+
+- **The KB git credential is no longer persisted in uploaded snapshots**
+  (privately reported as GHSA-pxrc-5gh7-28qj). The cloud entrypoint authenticated
+  git by splicing the PAT into the clone URL, so every snapshot carried the token
+  in `custom-kb/.git/config` — and since the re-vendor wave, in
+  `repos_meta.git_remote` inside `repos.json` as well. The PAT now flows only
+  through a per-command credential helper (`GIT_PAT`, never on argv), snapshots
+  exclude `.git`, a restored working tree without `.git` is re-attached from a
+  fresh clone, recorded remote URLs are stripped at capture and healed on load,
+  and the restore scrubs `repos.json` (+`.bak`) of embedded credentials.
+  Deployments should rotate the PAT they configured before this fix.
+- Cloud index-job: restored snapshots no longer dead-lock the readiness wait
+  (serve's warmup age gate is pinned off in job mode), indexes whose HNSW graph
+  no longer loads are force-rebuilt and re-verified before upload, repos the
+  idle reaper closed are poked back open, and the Docker build carries the
+  vendored rmcp again.
 
 - **Recreated-path re-queues pass the watcher's gates, and the watcher now loads parent `.gitignore` files.** `requeue_recreated_removals` (the todo #277 removal-vs-recreation reconciliation) re-queued any removed path that was back on disk without re-running the gates a Create event passes, so delete+recreate churn over build output re-entered the text batch ungated — every binary read failed UTF-8 and warned (measured 2026-11-25: 811 warns/day from one worktree's bin/Debug churn, 141 in a single 208-file flush, plus 2100 from a registered subdirectory's scratch dir). A re-queued path is a create: it now passes the same `is_watchable` gate (gitignore, include list, skip lists, language), and a gate-rejected path keeps its removal — stale chunks stay deleted, nothing resurrects through the side door. The ignore side had the same walker/watcher drift: `build_gitignore` collected only the registered root's own ignore files while the walker (ignore crate, `parents(true)`) also applies every parent `.gitignore` up to the git root, so a registered subdirectory of a repo — a tool dir whose repo-root `.gitignore` carries the blanket hidden-dir rule — was watched with no ignore rules at all. The watcher now collects parent `.gitignore` files from the registered root up to the git root, added topmost-first so nearer files keep precedence.
 
