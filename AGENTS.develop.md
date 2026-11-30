@@ -150,7 +150,7 @@ only (expensive runners).
 
 - **Version:** `Major.Minor.Patch` (semver). Patch auto-bumps +1 on every PR merged to `develop` (`.github/workflows/bump-develop.yml`); minor bumps manually at release (`scripts/bump-version.sh --type minor`, resets patch→0). Per-commit uniqueness: `build.rs` `+<commit_count>`. See `RELEASING.md`.
 - **Validation:** `cargo check` for iteration → `cargo clippy --all-targets -- -D warnings` → `cargo test --lib --bins` before a branch is done. No `--release` builds during the fix loop.
-- **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`. Stop serve first — a running `codesearch.exe` is file-locked on Windows.
+- **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`.
 
 ## Implemented features (orientation only — narratives live in CHANGELOG.md)
 
