@@ -242,6 +242,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — `Indexing` stays lit while overlapping watcher flows run: the detached HEAD-move refresh, FSW flushes and the symbol pass shared one boolean `Watcher` marker, so the symbol pass finishing first cleared it for a 13-minute text refresh healing 1241 files — TUI, `/status`, the reindex 409 guard and `GET /indexing?wait=` all read idle on 12 cores; the callback now counts open windows per alias (a leaked begin ages out with the marker timeout), and the C# column defers `ready` while the embedder runs where a C# index state exists.
+
 - **Pending** — KB git PAT kept out of uploaded snapshots (private report GHSA-pxrc-5gh7-28qj): per-command credential helper instead of URL splicing, `.git` excluded from snapshots, stored remote metadata scrubbed at capture/load/restore; index-job readiness unblocked for restored snapshots (warmup age gate pinned off, HNSW graph repair + idle-reaper poke); Docker build fixed for the vendored rmcp.
 
 - **Pending** — dependabot automation repaired: `gh pr merge --auto` failed for every dependabot PR under the develop ruleset (`enablePullRequestAutoMerge` denied for GITHUB_TOKEN, and the ruleset has no required status checks so `--auto` would have merged red CI — observed live on #407); the workflow now approves minor/patch bumps and merges only after `gh pr checks --watch` reports every check green, major bumps still wait for a human; changelog-check reads the `no-changelog` label live via the API instead of the stale `labeled`-webhook payload that kept dependency PRs visibly red.
