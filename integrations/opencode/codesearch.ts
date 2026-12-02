@@ -186,7 +186,10 @@ const DEFAULTS: CodeSearchSettings = {
   },
   guidance: { enabled: true, file: "", text: "" },
   guards: {
-    mode: "nudge",
+    // Enforced default (prune, not nudge): a machine that installed the
+    // plugin but never wrote a settings file must not degrade the guard to
+    // prose — that gap left shell grep unguarded there.
+    mode: "prune",
     tools: ["grep", "glob"],
     bash: true,
     rescue: true,
@@ -541,7 +544,7 @@ function resolveSettings(ctx: PluginContext): CodeSearchSettings {
     if (Number.isInteger(parsed) && parsed >= 0) settings.guards.rebuildWaitMs = parsed
   }
 
-  if (!["off", "nudge", "prune", "block"].includes(settings.guards.mode)) settings.guards.mode = "nudge"
+  if (!["off", "nudge", "prune", "block"].includes(settings.guards.mode)) settings.guards.mode = "prune"
   if (!["session", "message", "off"].includes(settings.scope.inject)) settings.scope.inject = "session"
   settings.guards.tools = (settings.guards.tools || []).map((t) => String(t).toLowerCase())
 
@@ -2068,9 +2071,9 @@ export default {
         const tool = String(event?.tool ?? "").toLowerCase()
         if (tool === "bash" || tool === "shell") {
           // Shell grep is the escape hatch around the native grep/glob guards.
-          // In `nudge` (the default) it runs and the after-hook appends the
-          // one-time tip: the goal is "try codesearch first", not "block grep".
-          // `prune` and `block` still deny it, because allowing the shell
+          // In `nudge` it runs and the after-hook appends the one-time tip:
+          // the goal is "try codesearch first", not "block grep". `prune`
+          // (the default) and `block` deny it, because allowing the shell
           // bypass there would make hiding the native tools pointless.
           // Kill switch: guards.bash=false.
           if (!settings.guards.bash) return

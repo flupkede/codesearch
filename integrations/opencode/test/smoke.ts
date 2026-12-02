@@ -301,6 +301,7 @@ async function main(): Promise<void> {
     configPath,
     JSON.stringify({
       url: "",
+      guards: { mode: "nudge" },
       log: { guards: false, rescue: false, health: false, commands: false, scope: false, recall: false },
     }),
   )
@@ -311,7 +312,7 @@ async function main(): Promise<void> {
   process.env.CODESEARCH_PLUGIN_HEALTH = "0"
   delete process.env.CODESEARCH_PLUGIN_GUARDS
 
-  /* ---------------- nudge mode (default) ---------------- */
+  /* ---------------- nudge mode (explicit config) ---------------- */
 
   const one = await setupPlugin("/work/my-service")
   assert.ok(one.app.hooks.context?.length === 1, "context hook registered")
@@ -399,7 +400,7 @@ async function main(): Promise<void> {
 
   // Bash escape hatch in NUDGE mode: the grep runs and the after-hook appends
   // the one-time tip. The guard's job here is "try codesearch first", not
-  // "block grep" — denying in the default mode was the reported friction.
+  // "block grep" — denying greps at call time was the reported friction.
   const bashBefore = one.app.toolHooks["execute.before"][0]
   await bashBefore({ tool: "bash", input: { command: 'grep -rn "new Uri" --include="*.cs" .' }, sessionID: "s1-bash" })
   const bashAfter: Loose = {
@@ -563,6 +564,35 @@ async function main(): Promise<void> {
   }
   assert.match(pruneBash, /shell grep is blocked/, "prune denies shell grep too (no bypass of the hiding)")
   await pruned.cleanup()
+
+  /* ---------------- missing config file: the default is prune ---------------- */
+
+  // The installed-but-unconfigured gap: no settings file at all must not
+  // degrade the guard to advisory nudge — the plugin default enforces.
+  const userConfig = process.env.CODESEARCH_CONFIG
+  process.env.CODESEARCH_CONFIG = join(tmp, "absent-codesearch.json")
+  delete process.env.CODESEARCH_PLUGIN_GUARDS
+  const defaulted = await setupPlugin("/work/my-service")
+  let defaultEvent: Loose | undefined
+  for (let i = 0; i < 30 && !defaultEvent; i++) {
+    const candidate = userMessage(`sd-${i}`, `dq${i}`, "How does the uploader work?")
+    await defaulted.app.hooks.context[0](candidate)
+    if (candidate.tools.grep === undefined) defaultEvent = candidate
+    else await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.ok(defaultEvent, "the missing-config default engages prune once the hub is reachable")
+  assert.equal(defaultEvent!.tools.grep, undefined, "missing-config default removes grep")
+  assert.equal(defaultEvent!.tools.glob, undefined, "missing-config default removes glob")
+  assert.ok(defaultEvent!.tools.read, "missing-config default keeps unrelated tools")
+  let defaultBash = ""
+  try {
+    await defaulted.app.toolHooks["execute.before"][0]({ tool: "bash", input: { command: "grep -rn x ." }, sessionID: "sd" })
+  } catch (err) {
+    defaultBash = String(err)
+  }
+  assert.match(defaultBash, /shell grep is blocked/, "missing-config default denies the shell bypass too")
+  await defaulted.cleanup()
+  process.env.CODESEARCH_CONFIG = userConfig
 
   /* ---------------- block mode (fail-open everywhere else) ---------------- */
 
