@@ -32,8 +32,8 @@ anyhow = { workspace = true }
 
 # File handling
 ignore = { workspace = true }
-notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
-notify-debouncer-full = "0.7"
+notify = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
+notify-debouncer-full = "0.8"
 
 # Search & Ranking — tantivy moved to codesearch-core with fts/
 regex = { workspace = true }
