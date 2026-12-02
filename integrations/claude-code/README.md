@@ -29,7 +29,9 @@ parent's `AGENTS.md` or the MCP `initialize` instructions at all.
 Four [Claude Code hooks](https://docs.claude.com/en/docs/claude-code/hooks)
 that make the preference *structural* instead of advisory:
 
-- **`grep-guard`** — a `PreToolUse` hook on `Grep` **and `Bash`**. Blocks every
+- **`grep-guard`** — a `PreToolUse` hook on `Grep` **and `Bash`**, installed
+  as the native command `"…/codesearch" hook grep-guard` (the binary itself
+  handles the event — no script, no shell, no `jq`). Blocks every
   `Grep`
   call against an indexed repo *for as long as the codesearch serve hub
   is reachable*, with a message telling the model exactly how to load and
@@ -60,67 +62,97 @@ that make the preference *structural* instead of advisory:
   dead server, so it does **not** unblock Grep. One exception: when the
    target repo is live but **mid-reindex** (the serve watcher's full
    refresh, e.g. right after a branch switch), the hook waits the rebuild
-   out itself — polling `GET /indexing?path=<repo root>` every few seconds
-   for up to `CODESEARCH_GREP_GUARD_WAIT_MS` (default 120s; `0` restores
-   the legacy instant wait-and-retry instruction) — and denies Grep with
-   a retry-codesearch instruction once the rebuild lands, so the denial
-   only fires when codesearch will actually answer. Past the cap Grep
+   out itself: one long-poll request,
+   `GET /indexing?path=<repo root>&wait=<cap>` — the hub holds it until the
+   repo settles or its deadline, and the hook denies Grep with a
+   retry-codesearch instruction the moment the rebuild lands, so the denial
+   only fires when codesearch will actually answer; an answer with
+   `waited_ms` set and the repo still indexing means the hold expired
+   without settling and Grep opens, no further probing. A hub predating the
+   long poll answers without `waited_ms`, and the hook falls back to short
+   probes every few seconds for up to
+   `CODESEARCH_GREP_GUARD_WAIT_MS` (default 120s; `0` restores
+   the legacy instant wait-and-retry instruction). Past the cap Grep
    opens: a big-repo rebuild outlasts any polite wait message, and
    denying Grep while every codesearch call times out deadlocks the
    session. The freshness probe (`GET /indexing?path=<repo
    root>`, bearer key forwarded when `CODESEARCH_API_KEY` is set) is
-   skipped silently on serves that predate the endpoint, so
   root>`) is skipped silently on serves that predate the endpoint, so
   hook and server versions can be mixed freely. Grep against paths
   outside any git repo, or against repos codesearch does not cover, is
   never blocked; grep is right there in those cases.
 
 - **`subagent-preamble`** — a `PreToolUse` hook on `Agent` (the subagent-spawn
-  tool). Prepends a short preamble to every subagent prompt explaining that
+  tool), installed as the native command `"…/codesearch" hook
+  subagent-preamble`. Prepends a short preamble to every subagent prompt explaining that
   codesearch exists, that its tools are deferred and need `ToolSearch` first,
   and when to prefer it over Grep/Glob. This is the only way to reach
   subagents at all, since they don't inherit `AGENTS.md` or MCP instructions.
 
+- **`web-guard`** — a `PreToolUse` hook on `WebSearch`/`WebFetch`, installed
+  as the native command `"…/codesearch" hook web-guard`. When the registry
+  lists remote doc mounts (`remote_mounts` in `~/.codesearch/repos.json`,
+  with optional extra keywords in `remote_mount_topics`), the FIRST web
+  query that is actually about one of those mounted products is blocked
+  with guidance to search the mirror instead (`search(project="<mount>",
+  compact=false)`); a follow-up about the same mount within 5 minutes is
+  let through — the mounts didn't have the answer, the web is correct.
+  Topic scoping is strict: a mount only intercepts queries about its own
+  subject (keyword boundaries, mount alias + declared topics), everything
+  else passes untouched.
+
 - **`edit-guard`** — a `PreToolUse` hook on `Edit`/`Write`/`MultiEdit`.
-  Blocks an edit to a code file in a codesearch-registered repo until
+  Installed as the native command `"…/codesearch" hook edit-guard` — the
+  codesearch binary itself handles the event, one process, no shell, no
+  child processes. Blocks an edit to a code file in a codesearch-registered
+  repo until
   codesearch was consulted for that file within the last 5 minutes:
   `mcp__codesearch__find_impact` for SCIP-backed languages
   (`.cs .ts .tsx .mts .cts`), `mcp__codesearch__find(kind="usages")` for
   other source code. Docs, markup and config files (`.md`, `.json`, ...)
   are never gated — a usages lookup answers nothing there. Making the
   caller-aware-editing protocol structural.
-  Coverage uses the same registration model as grep-guard (shared
-  `codesearch-common` helpers): the file's git root must be listed in
+  Coverage uses the same registration model as grep-guard (the shared
+  `codesearch-common` helpers, ported into the binary): the file's git root
+  must be listed in
   `~/.codesearch/repos.json` (relocatable via `CODESEARCH_HOME`; or
   `CODESEARCH_SERVER` is set); unregistered
-  repos and non-git paths are never blocked.
+  repos and non-git paths are never blocked. The git root is found by
+  walking up for `.git` (a directory, or a file for worktrees) — never a
+  spawned `git`.
 
 - **`edit-guard-post`** — a `PostToolUse` hook on
-  `mcp__codesearch__find_impact` and `mcp__codesearch__find`, recording the
+  `mcp__codesearch__find_impact` and `mcp__codesearch__find`, installed as
+  the native command `"…/codesearch" hook edit-guard-post`, recording the
   "consulted" markers `edit-guard` reads into a state file
-  (`$TMPDIR/.codesearch-edit-guard-state.json` on bash,
-  `%TEMP%\.codesearch-edit-guard-state.json` on PowerShell). It fires on
+  (`${TMPDIR:-/tmp}/.codesearch-edit-guard-state.json` on POSIX,
+  `%TEMP%\.codesearch-edit-guard-state.json` on Windows — the native hook
+  resolves the same locations and writes atomically via temp file + rename).
+  It fires on
   every `find_impact` call and every `find(kind="usages")` (the kind check
-  is done script-side — matchers only see tool names). Markers are
-  attributed from all available sources, written when they apply: a file-ish
-  input field (`file`/`path`/`file_path` — `find_impact`'s schema names its
-  target `symbol_name` and carries no path, so this serves older schemas);
-  a **path-like `symbol` input** — the exact `find(symbol=<path>,
-  kind="usages")` call `edit-guard` demands for non-SCIP code marks the
-  path it names (bare code symbols never mark); every **path the response
+  is done in the hook itself — matchers only see tool names). Markers are
+  attributed from all available sources, all written: a file-ish input
+  field (`file`/`path`/`file_path` — serves older schemas); a **path-like
+  `symbol` or `symbol_name` input** — the exact call shapes `edit-guard`
+  demands (`find(symbol=<path>, kind="usages")` for non-SCIP code,
+  `find_impact(symbol_name=<path>)` for SCIP-backed languages) mark the
+  path they name (bare code symbols never mark); every **path the response
   mentions** (`path`/`file`/`file_path` at any depth, including inside the
   JSON-stringified text payload MCP wraps results in — values must look
   like file paths, so a bare symbol string writes no junk key; paths join
-  onto the registered root of the call's `project` alias, or of the `cwd`
-  repo for serve-mode agents that scope with `cwd` instead, where both
-  shape candidates are marked), so one consultation marks every file it
-  listed; and a **repo-level marker** on the `project`'s registered root,
-  else the `cwd` repo's root, when nothing yielded a path (empty result,
-  or a "no SCIP backend" error), which `edit-guard` accepts for any file
-  in that repo. Any outcome counts; without the response-path and
-  repo-level attribution a missing C# symbol index wrote no marker at all
-  and every `.cs` edit in a registered repo stayed denied — a permanent
-  wedge. PostToolUse hooks cannot block anything; this one never emits a
+  onto the registered root of the call's `project` alias or, as fallback,
+  of the `cwd` repo — agents may pass both, so a stale alias still
+  attributes, and both shape candidates are marked), so one consultation
+  marks every file it listed; and a **repo-level marker** on the
+  `project`'s registered root, else the `cwd` repo's root, written for
+  **every** qualifying consult — `edit-guard` accepts it for any file in
+  that repo. Per-file attribution cannot be exhaustive: `find_impact`
+  answers with *callers*, so the consulted file itself is often absent
+  from its response — attribution-only marking let a successful consult
+  deny the very next edit anyway (the theme-2-merge wedge). Any outcome
+  counts; without response-path and repo-level attribution a missing C#
+  symbol index once wrote no marker at all and every `.cs` edit in a
+  registered repo stayed denied — a permanent wedge. PostToolUse hooks cannot block anything; this one never emits a
   decision and always exits 0.
 
 All hooks fail open: if they can't parse their input, or codesearch isn't
@@ -131,29 +163,31 @@ codesearch does not cover.
 ## Install
 
 ```bash
-# Windows / PowerShell — user-level (~/.claude), applies to all projects
-pwsh -File integrations/claude-code/install.ps1
-
-# Windows / PowerShell — project-level (./.claude), this repo only
-pwsh -File integrations/claude-code/install.ps1 -Scope project
-
-# macOS / Linux — user-level (~/.claude)
-bash integrations/claude-code/install.sh
-
-# macOS / Linux — project-level (./.claude)
-bash integrations/claude-code/install.sh --project
+codesearch hooks claude install          # user-level (~/.claude)
+codesearch hooks claude install --project  # project-level (./.claude)
 ```
 
-The installer:
-1. copies the guard scripts, the PostToolUse companion and the shared
-   `codesearch-common` helpers into `<claude-dir>/hooks/codesearch/`
-2. merges the `PreToolUse` registrations (one per guard) and the
-   `PostToolUse` registration (the companion) into
-   `<claude-dir>/settings.json` (backing up the existing file first)
+The binary installs everything itself — it writes **no script files at
+all**: every guard runs as a native `codesearch hook <stem>` subcommand of
+the installed binary, one fast process per hook call (the old
+~7.4 s-per-edit pwsh spawn and the ~45 s bash twin are both gone; no `jq`,
+no spawned `git`). It:
+
+1. merges the `PreToolUse` registrations (one per guard: `Grep|Bash`,
+   `Agent`, `WebSearch|WebFetch`, `Edit|Write|MultiEdit`) and the
+   `PostToolUse` registration (`edit-guard-post`) into
+   `<claude-dir>/settings.json`, backing up the existing file first
+2. migrates away any pre-native script registration
+   (`…/edit-guard*.ps1|.sh`, `…/grep-guard*.ps1|.sh`, `…/subagent-preamble*.ps1|.sh`,
+   `…/web-guard*.ps1|.sh`) on re-install — old and new never run side by side
 3. is idempotent — re-running it skips hooks already registered and never
    duplicates or clobbers unrelated settings
 
-Restart Claude Code (or start a new session) after installing.
+The shell installers (`install.ps1` / `install.sh`) remain for the
+script-based path: they copy and register the `.ps1`/`.sh` twins from
+`integrations/claude-code/hooks/` (kept as the contract reference and
+behaviour spec). Restart Claude Code (or start a new session) after
+installing.
 
 ## Manual install
 
@@ -168,19 +202,25 @@ want to merge manually, add to `~/.claude/settings.json` (or
       {
         "matcher": "Grep|Bash",
         "hooks": [
-          { "type": "command", "command": "pwsh -NoProfile -NonInteractive -File \"<path>/grep-guard.ps1\"" }
+          { "type": "command", "command": "\"<path-to-codesearch>\" hook grep-guard" }
         ]
       },
       {
         "matcher": "Agent",
         "hooks": [
-          { "type": "command", "command": "pwsh -NoProfile -NonInteractive -File \"<path>/subagent-preamble.ps1\"" }
+          { "type": "command", "command": "\"<path-to-codesearch>\" hook subagent-preamble" }
+        ]
+      },
+      {
+        "matcher": "WebSearch|WebFetch",
+        "hooks": [
+          { "type": "command", "command": "\"<path-to-codesearch>\" hook web-guard" }
         ]
       },
       {
         "matcher": "Edit|Write|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "pwsh -NoProfile -NonInteractive -File \"<path>/edit-guard.ps1\"" }
+          { "type": "command", "command": "\"<path-to-codesearch>\" hook edit-guard" }
         ]
       }
     ],
@@ -188,7 +228,7 @@ want to merge manually, add to `~/.claude/settings.json` (or
       {
         "matcher": "mcp__codesearch__find_impact|mcp__codesearch__find",
         "hooks": [
-          { "type": "command", "command": "pwsh -NoProfile -NonInteractive -File \"<path>/edit-guard-post.ps1\"" }
+          { "type": "command", "command": "\"<path-to-codesearch>\" hook edit-guard-post" }
         ]
       }
     ]
@@ -196,18 +236,23 @@ want to merge manually, add to `~/.claude/settings.json` (or
 }
 ```
 
-Use the `.sh` scripts with a `bash "<path>/..."` command instead on
-macOS/Linux. Point `<path>` at wherever you copy `hooks/*.ps1` / `hooks/*.sh`.
-The guard scripts source `codesearch-common.ps1` / `codesearch-common.sh`
-from their own directory, so that file must be copied alongside them.
+`<path-to-codesearch>` is the installed binary (forward slashes, quoted).
+The native hooks need no copied files. The script twins
+(`hooks/*.ps1` / `hooks/*.sh` in `integrations/claude-code/`) remain a
+valid alternative — register them with `pwsh -NoProfile -NonInteractive
+-File "<path>/<guard>.ps1"` or `bash "<path>/<guard>.sh"`; the script
+guards source `codesearch-common.ps1` / `codesearch-common.sh` from their
+own directory, so that file must be copied alongside them.
 
 ## Uninstall
 
-Remove the guard entries (matchers `Grep|Bash`, `Agent`, `WebSearch|WebFetch` and
-`Edit|Write|MultiEdit` under `PreToolUse`, and
-`mcp__codesearch__find_impact|mcp__codesearch__find` under `PostToolUse`,
-whose commands point at `hooks/codesearch/`) from `settings.json`, and delete
-`<claude-dir>/hooks/codesearch/`.
+Remove the guard entries (matchers `Grep|Bash`, `Agent`, `WebSearch|WebFetch`
+and `Edit|Write|MultiEdit` under `PreToolUse`, and
+`mcp__codesearch__find_impact|mcp__codesearch__find` under `PostToolUse`)
+from `settings.json`. After a native install there is nothing else to
+delete — the guards live inside the binary. A legacy
+`<claude-dir>/hooks/codesearch/` directory from a script-based install can
+be removed too.
 
 ## Caveats
 

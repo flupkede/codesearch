@@ -17,8 +17,9 @@
 
 use crate::cache::normalize_path_str;
 use crate::constants::{
-    DB_DIR_NAME, DEFAULT_FSW_DEBOUNCE_MS, FILE_META_DB_NAME, LANG_CSHARP, LANG_TYPESCRIPT,
-    SCIP_CSHARP_DEBOUNCE_MS, SCIP_TYPESCRIPT_DEBOUNCE_MS,
+    CSHARP_MAX_INCREMENTAL_GROUPS, DB_DIR_NAME, DEFAULT_FSW_DEBOUNCE_MS, FILE_META_DB_NAME,
+    LANG_CSHARP, LANG_TYPESCRIPT, SCIP_BRANCH_DEBOUNCE_MAX_MS, SCIP_CSHARP_DEBOUNCE_MS,
+    SCIP_TYPESCRIPT_DEBOUNCE_MS,
 };
 use crate::embed::{EmbeddingModel, EmbeddingServicePool};
 use crate::symbols::{RebuildScope, SymbolIndexer, SymbolIndexerRegistry};
@@ -212,8 +213,15 @@ fn classify_symbol_rebuild_event(path: &Path) -> SymbolRebuildTrigger {
 /// get the same promotion the Modified arm would have given them —
 /// debounce timers included: a gate reading `{non-empty set, None timer}`
 /// would strand the requeued path forever once its debounce already ran.
+///
+/// A re-queued path is a recreate and must pass the same `is_watchable`
+/// gate a Create event passes. Without it, delete+recreate churn over
+/// build output (bin/Debug artifacts, scratch dirs) re-enters the text
+/// batch ungated — every read of a binary fails UTF-8 and warns (the
+/// 2k-warn flush storms), and gitignored content re-pollutes the index.
 #[allow(clippy::too_many_arguments)]
 fn requeue_recreated_removals(
+    watcher: &FileWatcher,
     removed: &[PathBuf],
     now: std::time::Instant,
     files_to_index: &mut HashSet<PathBuf>,
@@ -230,6 +238,11 @@ fn requeue_recreated_removals(
     let mut requeued = 0;
     for path in removed {
         if !path.exists() {
+            continue;
+        }
+        if !watcher.is_watchable(path) {
+            // The removal stands: stale chunks are already deleted and a
+            // gate-rejected path must not resurrect through this side door.
             continue;
         }
         files_to_remove.remove(path);
@@ -254,6 +267,38 @@ fn requeue_recreated_removals(
         requeued += 1;
     }
     requeued
+}
+
+/// Debounced Git HEAD-move flush decision: true when the quiet window
+/// (`SCIP_CSHARP_DEBOUNCE_MS`) has elapsed since the last move, or the
+/// staleness cap (`SCIP_BRANCH_DEBOUNCE_MAX_MS`) since the first — a
+/// continuous move storm must not keep the index endlessly stale.
+fn branch_flush_due(
+    pending: bool,
+    first: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !pending {
+        return false;
+    }
+    match (first, last) {
+        (Some(first), Some(last)) => {
+            let quiet_hit = now.duration_since(last)
+                >= std::time::Duration::from_millis(SCIP_CSHARP_DEBOUNCE_MS);
+            let cap_hit = now.duration_since(first)
+                >= std::time::Duration::from_millis(SCIP_BRANCH_DEBOUNCE_MAX_MS);
+            quiet_hit || cap_hit
+        }
+        _ => false,
+    }
+}
+
+/// Above this many .csproj groups a pass of cold incremental scip-csharp
+/// runs costs more than one Full rebuild (each run pays workspace_open) —
+/// the Incremental arm falls back to Full instead.
+fn incremental_group_cap_hit(group_count: usize) -> bool {
+    group_count > CSHARP_MAX_INCREMENTAL_GROUPS
 }
 
 /// The FULL kind a pending full rebuild carries. `Branch` is the superset
@@ -1764,6 +1809,25 @@ impl IndexManager {
                                 if let Some(ref cb) = indexing_cb {
                                     cb(false);
                                 }
+                            } else if incremental_group_cap_hit(groups.len()) {
+                                info!(
+                                    "🔬 [{}] {} .csproj group(s) exceed the incremental cap of {}, falling back to full solution rebuild — cold per-group runs cost more than one Full",
+                                    repo_label,
+                                    groups.len(),
+                                    CSHARP_MAX_INCREMENTAL_GROUPS
+                                );
+                                Self::run_full_rebuild_logged(
+                                    indexer,
+                                    repo_path,
+                                    db_path,
+                                    repo_label,
+                                    "C#",
+                                    csharp_notifier,
+                                );
+                                // Clear "Indexing" regardless of outcome
+                                if let Some(ref cb) = indexing_cb {
+                                    cb(false);
+                                }
                             } else {
                                 // Rebuild each project group separately.
                                 // Deleted files are forwarded to every group so they're
@@ -2104,6 +2168,15 @@ impl IndexManager {
             let mut ts_last_event_time: Option<std::time::Instant> = None;
             let ts_debounce = std::time::Duration::from_millis(SCIP_TYPESCRIPT_DEBOUNCE_MS);
 
+            // Git HEAD-move debounce: a detected move only records pending
+            // state — the text refresh is NOT run inline (it once blocked
+            // this loop for 10 minutes). `branch_first_move` feeds the
+            // SCIP_BRANCH_DEBOUNCE_MAX_MS staleness cap so a continuous
+            // move storm still flushes eventually.
+            let mut branch_pending = false;
+            let mut branch_first_move: Option<std::time::Instant> = None;
+            let mut branch_last_move: Option<std::time::Instant> = None;
+
             loop {
                 // Check if shutdown was requested
                 if cancel_token.is_cancelled() {
@@ -2111,72 +2184,20 @@ impl IndexManager {
                     break;
                 }
 
-                // Check for branch changes using GitHeadWatcher
+                // Check for branch changes using GitHeadWatcher: record the
+                // move only — the debounced flush below performs the refresh
+                // so this loop keeps polling during merge-script storms.
                 if let Some(watcher) = &git_head_watcher {
                     if let Ok(branch_changed) = watcher.check().await {
                         if branch_changed.is_some() {
-                            info!(
-                                "🔀 [{}] Git branch changed, triggering full incremental refresh...",
+                            let move_time = std::time::Instant::now();
+                            debug!(
+                                "🔀 [{}] Git HEAD moved, buffering debounced branch refresh",
                                 repo_label
                             );
-                            // Notify serve layer: indexing active
-                            if let Some(ref cb) = indexing_cb {
-                                cb(true);
-                            }
-                            // Perform a real incremental refresh: walk filesystem,
-                            // detect changed/deleted files, clean stale chunks, re-index
-                            if let Err(e) = Self::refresh_index_with_stores(
-                                &path,
-                                &db_path,
-                                &stores,
-                                &cancel_token,
-                                embedding_pool.as_ref(),
-                            )
-                            .await
-                            {
-                                error!("❌ [{}] Branch change refresh failed: {}", repo_label, e);
-                            }
-                            // Notify serve layer: indexing idle
-                            if let Some(ref cb) = indexing_cb {
-                                cb(false);
-                            }
-                            // Clear any buffered file events that arrived during the
-                            // branch switch — the full refresh already handled everything
-                            files_to_index.clear();
-                            files_to_remove.clear();
-                            cs_files_modified.clear();
-                            cs_files_deleted.clear();
-                            cs_last_event_time = None;
-                            ts_files_modified.clear();
-                            ts_files_deleted.clear();
-                            ts_last_event_time = None;
-
-                            // A branch switch can change arbitrary source files, so
-                            // the symbol index is now stale — but no incremental
-                            // scope can be computed (the working tree changed wholesale
-                            // and the buffered .cs/.ts events were just discarded above).
-                            // The FULL rebuild funnels through the shared pending
-                            // queue: it absorbs any pending incrementals, and a
-                            // flush landing mid-rebuild coalesces into one extra
-                            // pass instead of queueing duplicate work.
-                            let mut queue = symbol_rebuild_queue
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            queue.enqueue_full(PendingFullKind::Branch);
-                            if queue.ensure_runner() {
-                                drop(Self::spawn_symbol_rebuild_runner(
-                                    symbol_registry.clone(),
-                                    path.clone(),
-                                    db_path.clone(),
-                                    repo_label.clone(),
-                                    csharp_notifier.clone(),
-                                    indexing_cb.clone(),
-                                    cancel_token.clone(),
-                                    symbol_rebuild_guard.clone(),
-                                    symbol_rebuild_queue.clone(),
-                                ));
-                            }
-                            drop(queue);
+                            branch_pending = true;
+                            branch_first_move.get_or_insert(move_time);
+                            branch_last_move = Some(move_time);
                         }
                     }
                 }
@@ -2355,20 +2376,24 @@ impl IndexManager {
                     // A removal that raced a recreation must not drop the
                     // file permanently (todo #277): re-queue what is back
                     // on disk so the next flush re-indexes it.
-                    let requeued = requeue_recreated_removals(
-                        &removed_snapshot,
-                        now,
-                        &mut files_to_index,
-                        &mut files_to_remove,
-                        &mut cs_files_modified,
-                        &mut cs_files_deleted,
-                        &mut cs_last_event_time,
-                        &mut ts_files_modified,
-                        &mut ts_files_deleted,
-                        &mut ts_last_event_time,
-                        &mut restore_inputs_changed,
-                        &mut restore_input_last_event_time,
-                    );
+                    let requeued = {
+                        let w = watcher.lock().await;
+                        requeue_recreated_removals(
+                            &w,
+                            &removed_snapshot,
+                            now,
+                            &mut files_to_index,
+                            &mut files_to_remove,
+                            &mut cs_files_modified,
+                            &mut cs_files_deleted,
+                            &mut cs_last_event_time,
+                            &mut ts_files_modified,
+                            &mut ts_files_deleted,
+                            &mut ts_last_event_time,
+                            &mut restore_inputs_changed,
+                            &mut restore_input_last_event_time,
+                        )
+                    };
                     if requeued > 0 {
                         debug!(
                             "♻️ [{}] {} removed path(s) recreated mid-flush, re-queued",
@@ -2519,6 +2544,98 @@ impl IndexManager {
                             drop(queue);
                         }
                     }
+                }
+
+                // Flush the Git HEAD-move debounce: refresh the text index
+                // DETACHED so this loop keeps polling (a big diff can run
+                // for many minutes), then queue the full symbol rebuild
+                // exactly like the old inline path did.
+                if branch_flush_due(branch_pending, branch_first_move, branch_last_move, now) {
+                    let first = branch_first_move.expect("branch_flush_due implies a first move");
+                    let elapsed = now.duration_since(first);
+                    let cap_hit =
+                        elapsed >= std::time::Duration::from_millis(SCIP_BRANCH_DEBOUNCE_MAX_MS);
+                    branch_pending = false;
+                    branch_first_move = None;
+                    branch_last_move = None;
+
+                    info!(
+                        "🔀 [{}] Git HEAD-move debounce flushed ({} after {}s), triggering text refresh + full symbol rebuild",
+                        repo_label,
+                        if cap_hit { "staleness cap" } else { "quiet window" },
+                        elapsed.as_secs()
+                    );
+
+                    // Detached text refresh: the watcher loop must never
+                    // await it.
+                    let task_path = path.clone();
+                    let task_db_path = db_path.clone();
+                    let task_stores = stores.clone();
+                    let task_cancel = cancel_token.clone();
+                    let task_pool = embedding_pool.clone();
+                    let task_cb = indexing_cb.clone();
+                    let task_label = repo_label.clone();
+                    tokio::spawn(async move {
+                        // Notify serve layer: indexing active
+                        if let Some(ref cb) = task_cb {
+                            cb(true);
+                        }
+                        // Perform a real incremental refresh: walk filesystem,
+                        // detect changed/deleted files, clean stale chunks, re-index
+                        if let Err(e) = Self::refresh_index_with_stores(
+                            &task_path,
+                            &task_db_path,
+                            &task_stores,
+                            &task_cancel,
+                            task_pool.as_ref(),
+                        )
+                        .await
+                        {
+                            error!("❌ [{}] Branch change refresh failed: {}", task_label, e);
+                        }
+                        // Notify serve layer: indexing idle
+                        if let Some(ref cb) = task_cb {
+                            cb(false);
+                        }
+                    });
+
+                    // Clear any buffered file events that arrived during the
+                    // branch switch — the detached refresh will handle everything
+                    files_to_index.clear();
+                    files_to_remove.clear();
+                    cs_files_modified.clear();
+                    cs_files_deleted.clear();
+                    cs_last_event_time = None;
+                    ts_files_modified.clear();
+                    ts_files_deleted.clear();
+                    ts_last_event_time = None;
+
+                    // A branch switch can change arbitrary source files, so
+                    // the symbol index is now stale — but no incremental
+                    // scope can be computed (the working tree changed wholesale
+                    // and the buffered .cs/.ts events were just discarded above).
+                    // The FULL rebuild funnels through the shared pending
+                    // queue: it absorbs any pending incrementals, and a
+                    // flush landing mid-rebuild coalesces into one extra
+                    // pass instead of queueing duplicate work.
+                    let mut queue = symbol_rebuild_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    queue.enqueue_full(PendingFullKind::Branch);
+                    if queue.ensure_runner() {
+                        drop(Self::spawn_symbol_rebuild_runner(
+                            symbol_registry.clone(),
+                            path.clone(),
+                            db_path.clone(),
+                            repo_label.clone(),
+                            csharp_notifier.clone(),
+                            indexing_cb.clone(),
+                            cancel_token.clone(),
+                            symbol_rebuild_guard.clone(),
+                            symbol_rebuild_queue.clone(),
+                        ));
+                    }
+                    drop(queue);
                 }
 
                 // Sleep to avoid busy-waiting, but wake up immediately on shutdown
@@ -3213,7 +3330,9 @@ mod tests {
     use super::*;
     use crate::cache::FileMetaStore;
     use crate::constants::WRITER_LOCK_FILE;
+    use crate::watch::watcher_with_isolated_home;
     use codesearch_core::index::acquire_writer_lock;
+    use serial_test::serial;
     use tempfile::tempdir;
     use tokio::sync::RwLock;
 
@@ -3283,13 +3402,63 @@ mod tests {
         }
     }
 
+    /// Matrix for the debounced Git HEAD-move flush decision: not-pending
+    /// never flushes, a quiet window elapsed flushes, and a continuous move
+    /// storm (each move resets quiet, cap not yet reached) stays pending
+    /// until the staleness cap fires.
+    #[test]
+    fn branch_flush_due_decision_matrix() {
+        let quiet = std::time::Duration::from_millis(SCIP_CSHARP_DEBOUNCE_MS);
+        let cap = std::time::Duration::from_millis(SCIP_BRANCH_DEBOUNCE_MAX_MS);
+
+        // Not pending → never flushes, even past the cap.
+        let t = std::time::Instant::now();
+        assert!(!branch_flush_due(false, Some(t), Some(t), t + cap * 2));
+
+        // Pending, quiet window elapsed since the last move → flushes.
+        let first = std::time::Instant::now();
+        assert!(branch_flush_due(
+            true,
+            Some(first),
+            Some(first),
+            first + quiet
+        ));
+
+        // THE STORM: moves keep coming (30s since the last one, < quiet)
+        // but the cap since the first move is exceeded → flushes anyway.
+        let first = std::time::Instant::now();
+        let last = first + cap - std::time::Duration::from_secs(30);
+        assert!(branch_flush_due(true, Some(first), Some(last), first + cap));
+
+        // Pending, within both windows → stays pending.
+        let first = std::time::Instant::now();
+        assert!(!branch_flush_due(
+            true,
+            Some(first),
+            Some(first),
+            first + quiet - std::time::Duration::from_secs(1)
+        ));
+    }
+
+    /// Incremental→Full threshold: at or below the cap incrementals stay,
+    /// one group past it a Full replaces N cold incremental runs.
+    #[test]
+    fn incremental_group_cap_hit_threshold() {
+        assert!(!incremental_group_cap_hit(0));
+        assert!(!incremental_group_cap_hit(1));
+        assert!(!incremental_group_cap_hit(CSHARP_MAX_INCREMENTAL_GROUPS));
+        assert!(incremental_group_cap_hit(CSHARP_MAX_INCREMENTAL_GROUPS + 1));
+    }
+
     /// #277: a removal that raced a recreation re-queues only what is
     /// back on disk — the recreated path flips to to-index with its .cs
     /// deletion cancelled, a genuinely deleted path stays queued for
     /// removal and must not resurrect.
     #[test]
+    #[serial]
     fn requeue_recreated_removals_promotes_existing_and_cancels_deletion() {
         let temp = tempdir().unwrap();
+        let watcher = watcher_with_isolated_home(temp.path().to_path_buf());
         let alive = temp.path().join("Alive.cs");
         let gone = temp.path().join("Gone.rs");
         std::fs::write(&alive, "class Alive {}").unwrap();
@@ -3308,6 +3477,7 @@ mod tests {
 
         let now = std::time::Instant::now();
         let requeued = requeue_recreated_removals(
+            &watcher,
             &[alive.clone(), gone.clone()],
             now,
             &mut files_to_index,
@@ -3340,8 +3510,10 @@ mod tests {
     /// a .ts file feeds the TypeScript debounce, a restore input raises
     /// the FULL-rebuild flag.
     #[test]
+    #[serial]
     fn requeue_recreated_removals_classifies_ts_and_restore_inputs() {
         let temp = tempdir().unwrap();
+        let watcher = watcher_with_isolated_home(temp.path().to_path_buf());
         let ts_file = temp.path().join("app.ts");
         let restore_file = temp.path().join("Directory.Packages.props");
         std::fs::write(&ts_file, "export const x = 1;").unwrap();
@@ -3362,6 +3534,7 @@ mod tests {
 
         let now = std::time::Instant::now();
         let requeued = requeue_recreated_removals(
+            &watcher,
             &[ts_file.clone(), restore_file.clone()],
             now,
             &mut files_to_index,
@@ -3384,6 +3557,67 @@ mod tests {
         assert!(restore_inputs_changed);
         assert!(cs_modified.is_empty());
         assert_eq!(cs_last_event_time, None);
+    }
+
+    /// A recreated path re-queues only when a Create event would carry
+    /// it: gitignored build output (bin/Debug — both a binary artifact
+    /// and a text file copied there by the build) stays out of the text
+    /// batch and keeps its removal, so delete+recreate churn over build
+    /// output cannot re-enter the index through the requeue side door.
+    #[test]
+    #[serial]
+    fn requeue_recreated_removals_respects_the_watchable_gate() {
+        let temp = tempdir().unwrap();
+        std::fs::write(temp.path().join(".gitignore"), "[Bb]in/\n").unwrap();
+        let watcher = watcher_with_isolated_home(temp.path().to_path_buf());
+
+        let src = temp.path().join("src/main.rs");
+        let bin_artifact = temp.path().join("src/app/bin/Debug/net8.0/App.pdb");
+        let bin_text = temp.path().join("src/app/bin/Debug/net8.0/copied.xml");
+        std::fs::create_dir_all(bin_artifact.parent().unwrap()).unwrap();
+        std::fs::write(&src, "fn main() {}").unwrap();
+        std::fs::write(&bin_artifact, [0x00u8, 0xff, 0xfe, 0x00]).unwrap();
+        std::fs::write(&bin_text, "<x/>").unwrap();
+
+        let mut files_to_index = HashSet::new();
+        let mut files_to_remove: HashSet<PathBuf> =
+            [src.clone(), bin_artifact.clone(), bin_text.clone()]
+                .into_iter()
+                .collect();
+        let mut cs_modified = HashSet::new();
+        let mut cs_deleted = HashSet::new();
+        let mut cs_last_event_time = None;
+        let mut ts_modified = HashSet::new();
+        let mut ts_deleted = HashSet::new();
+        let mut ts_last_event_time = None;
+        let mut restore_inputs_changed = false;
+        let mut restore_input_last_event_time = None;
+
+        let now = std::time::Instant::now();
+        let requeued = requeue_recreated_removals(
+            &watcher,
+            &[src.clone(), bin_artifact.clone(), bin_text.clone()],
+            now,
+            &mut files_to_index,
+            &mut files_to_remove,
+            &mut cs_modified,
+            &mut cs_deleted,
+            &mut cs_last_event_time,
+            &mut ts_modified,
+            &mut ts_deleted,
+            &mut ts_last_event_time,
+            &mut restore_inputs_changed,
+            &mut restore_input_last_event_time,
+        );
+
+        assert_eq!(requeued, 1);
+        assert!(files_to_index.contains(&src));
+        assert!(!files_to_remove.contains(&src));
+        // Gate-rejected: not re-indexed, the removal stands.
+        assert!(!files_to_index.contains(&bin_artifact));
+        assert!(files_to_remove.contains(&bin_artifact));
+        assert!(!files_to_index.contains(&bin_text));
+        assert!(files_to_remove.contains(&bin_text));
     }
 
     /// The text quiet gate: default 5 s, a valid env override wins, an

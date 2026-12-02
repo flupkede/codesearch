@@ -1308,6 +1308,84 @@ async fn add_repo_handler_refuses_temp_dir_paths_unless_forced() {
     );
 }
 
+/// A path with a hidden (dot-prefixed) component is a throwaway checkout
+/// (`.tmpXXXX` scratch, `.opencode/worktrees`) even when it is NOT under the
+/// OS temp dir — the post-checkout hook skips these, and the handler must
+/// refuse them too. Mirrors the temp test: no force → 400 naming the hidden
+/// reason; force=true skips the guard and reaches the duplicate conflict.
+#[tokio::test]
+#[serial_test::serial]
+async fn add_repo_handler_refuses_hidden_path_components_unless_forced() {
+    // Base outside the OS temp dir (a hidden path under temp would hit the
+    // temp guard first) — the test process CWD: not temp, not hidden itself.
+    let base = std::env::current_dir().unwrap().join(".cs-hidden-fixture");
+    let repo_path = base.join("wt");
+    std::fs::create_dir_all(&repo_path).unwrap();
+    let _env = crate::testing::EnvRestore::remove(&[ALLOWED_ROOTS_ENV]);
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_path.clone(), Some("fixture".to_string()))
+        .unwrap();
+    let state = Arc::new(state_with_config(config));
+
+    let (status, body) = add_repo_handler(
+        axum::extract::State(state.clone()),
+        axum::extract::Json(AddRepoRequest {
+            path: repo_path.clone(),
+            alias: None,
+            model: None,
+            force: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "hidden-path registration must be refused, got {}: {}",
+        status,
+        body.0
+    );
+    assert!(
+        body.0
+            .get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| e.contains("hidden")),
+        "refusal must name the hidden-folder reason, got: {}",
+        body.0
+    );
+
+    // force=true bypasses the hidden guard and hits the duplicate check,
+    // proving the guard — not something else — produced the 400 above.
+    let (status, body) = add_repo_handler(
+        axum::extract::State(state.clone()),
+        axum::extract::Json(AddRepoRequest {
+            path: repo_path.clone(),
+            alias: None,
+            model: None,
+            force: Some(true),
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::CONFLICT,
+        "forced add must skip the hidden guard and hit the duplicate conflict, got {}: {}",
+        status,
+        body.0
+    );
+    assert!(
+        body.0
+            .get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| e.contains("already registered")),
+        "expected the already-registered conflict, got: {}",
+        body.0
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
 /// `POST /repos` with no explicit `model` must create a brand-new index at the
 /// serve-wide default's dimension (`codesearch serve --model X`), not the
 /// built-in 384-dim default. This is the write-side counterpart of the per-repo
@@ -3207,6 +3285,227 @@ async fn indexing_route_answers_json() {
     assert_eq!(body["indexing"], serde_json::json!(false));
 }
 
+/// Long-poll: a request with `&wait=` is held until the repo's markers clear
+/// and then answers with the settled state, so the grep guard issues one
+/// request instead of probing every few seconds.
+#[tokio::test]
+async fn indexing_long_poll_answers_the_moment_the_reindex_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw_repo = tmp.path().join("held");
+    std::fs::create_dir(&raw_repo).unwrap();
+    let repo_path = crate::cache::safe_canonicalize(&raw_repo).unwrap();
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_path.clone(), Some("held".to_string()))
+        .unwrap();
+
+    let state = Arc::new(ServeState::new(config, None));
+    state.begin_indexing("held", IndexingOwner::Watcher);
+
+    let app = axum::Router::new()
+        .route(
+            crate::constants::INDEXING_PATH,
+            axum::routing::get(indexing_handler),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let covered = repo_path.to_string_lossy().replace('\\', "/");
+    let url = format!("http://{addr}/indexing?path={covered}&wait=10");
+
+    let request = tokio::spawn(async move {
+        reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    });
+
+    // Still rebuilding: the request must be held, not answered as settled.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !request.is_finished(),
+        "the long-poll must not answer while the repo is indexing"
+    );
+
+    state.end_indexing("held", IndexingOwner::Watcher);
+
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+        .await
+        .expect("the marker change must wake the held request")
+        .unwrap();
+    assert_eq!(body["covered"], serde_json::json!(true));
+    assert_eq!(body["indexing"], serde_json::json!(false));
+    // The !is_finished() check above is what proves the request was held; this
+    // only proves the field reports it. Keep the bound loose: the clock starts
+    // when the server registers the request, which can be a few ms after the
+    // sleep begins (a 150ms hold measured 79ms on a fast machine).
+    assert!(
+        body["waited_ms"].as_u64().unwrap() >= 1,
+        "the answer reports how long the request was held: {body}"
+    );
+}
+
+/// `wait_indexing_settled` — the wait primitive the semantic search's
+/// `wait_secs` rides on. Settles immediately for an idle repo, parks while
+/// the marker is live, wakes the moment the marker clears, and answers
+/// false when the budget runs out.
+#[tokio::test]
+async fn wait_indexing_settled_wakes_on_marker_end_and_times_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = tmp.path().join("wt");
+    std::fs::create_dir(&repo_path).unwrap();
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_path, Some("wt".to_string()))
+        .unwrap();
+    let state = Arc::new(ServeState::new(config, None));
+
+    use crate::mcp::ServeHandle as _;
+
+    // Idle repo: settled at once.
+    assert!(
+        state.wait_indexing_settled("wt", 1).await,
+        "an idle repo is settled immediately"
+    );
+
+    // Live marker: the wait parks, then wakes on end_indexing.
+    state.begin_indexing("wt", IndexingOwner::Watcher);
+    let s = state.clone();
+    let task = tokio::spawn(async move { s.wait_indexing_settled("wt", 10).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !task.is_finished(),
+        "the wait must park while the indexing marker is live"
+    );
+    state.end_indexing("wt", IndexingOwner::Watcher);
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the marker end must wake the parked wait")
+        .unwrap();
+    assert!(settled, "a woken wait reports settled");
+
+    // Zero budget against a live marker: immediate false, no parking.
+    state.begin_indexing("wt", IndexingOwner::Watcher);
+    assert!(
+        !state.wait_indexing_settled("wt", 0).await,
+        "a zero budget times out immediately"
+    );
+    state.end_indexing("wt", IndexingOwner::Watcher);
+}
+
+/// `wait=0` (and a request without the parameter) answers immediately: that
+/// is what keeps older callers, and this client against an older hub, working.
+#[tokio::test]
+async fn indexing_without_wait_answers_immediately_while_indexing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw_repo = tmp.path().join("busy");
+    std::fs::create_dir(&raw_repo).unwrap();
+    let repo_path = crate::cache::safe_canonicalize(&raw_repo).unwrap();
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_path.clone(), Some("busy".to_string()))
+        .unwrap();
+
+    let state = Arc::new(ServeState::new(config, None));
+    state.begin_indexing("busy", IndexingOwner::Watcher);
+
+    let app = axum::Router::new()
+        .route(
+            crate::constants::INDEXING_PATH,
+            axum::routing::get(indexing_handler),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let covered = repo_path.to_string_lossy().replace('\\', "/");
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reqwest::Client::new()
+            .get(format!("http://{addr}/indexing?path={covered}&wait=0"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>(),
+    )
+    .await
+    .expect("wait=0 must answer at once")
+    .unwrap();
+
+    assert_eq!(body["indexing"], serde_json::json!(true));
+    assert!(
+        body["waited_ms"].as_u64().unwrap() < 100,
+        "no hold was requested"
+    );
+}
+
+/// `?wait=NaN` (any non-finite value) must answer at once: `f64::from_str`
+/// accepts NaN and `clamp` propagates it, and `Duration::from_secs_f64` panics
+/// on it, which used to kill the connection task.
+#[tokio::test]
+async fn indexing_with_a_non_finite_wait_answers_immediately_while_indexing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw_repo = tmp.path().join("nanwait");
+    std::fs::create_dir(&raw_repo).unwrap();
+    let repo_path = crate::cache::safe_canonicalize(&raw_repo).unwrap();
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_path.clone(), Some("nanwait".to_string()))
+        .unwrap();
+
+    let state = Arc::new(ServeState::new(config, None));
+    state.begin_indexing("nanwait", IndexingOwner::Watcher);
+
+    let app = axum::Router::new()
+        .route(
+            crate::constants::INDEXING_PATH,
+            axum::routing::get(indexing_handler),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let covered = repo_path.to_string_lossy().replace('\\', "/");
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reqwest::Client::new()
+            .get(format!("http://{addr}/indexing?path={covered}&wait=NaN"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>(),
+    )
+    .await
+    .expect("a non-finite wait must not hang or panic")
+    .unwrap();
+
+    assert_eq!(body["indexing"], serde_json::json!(true));
+    assert!(
+        body["waited_ms"].as_u64().unwrap() < 100,
+        "a non-finite wait must be treated as no wait: {body}"
+    );
+}
+
 // ===========================================================================
 // `codesearch index rm` → running serve: end-to-end delegation (todo #48 L2)
 // ===========================================================================
@@ -4252,6 +4551,59 @@ async fn fsw_callback_end_cannot_clear_a_concurrent_reindex_marker() {
 
 #[tokio::test]
 #[serial]
+async fn overlapping_watcher_windows_keep_the_marker_until_the_last_closes() {
+    // A detached branch refresh and the symbol pass queued beside it share
+    // one `IndexingOwner::Watcher` marker. The pass finished first and its
+    // end-callback cleared the marker, so a 13-minute refresh read "idle".
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let cb = state.make_indexing_status_callback("overlap");
+
+    cb(true); // detached branch refresh starts
+    cb(true); // symbol pass starts beside it
+    cb(false); // symbol pass ends first
+    assert!(
+        state.is_indexing("overlap"),
+        "the branch refresh still runs"
+    );
+    cb(true); // a batch flush stacks on
+    cb(false); // branch refresh ends
+    assert!(state.is_indexing("overlap"), "the batch flush still runs");
+    cb(false); // batch flush ends
+    assert!(!state.is_indexing("overlap"), "the last window closed");
+
+    // An unbalanced end must not wrap the depth around.
+    cb(false);
+    cb(true);
+    assert!(
+        state.is_indexing("overlap"),
+        "a later window still lights up"
+    );
+    cb(false);
+    assert!(!state.is_indexing("overlap"));
+}
+
+#[tokio::test]
+#[serial]
+async fn a_leaked_watcher_window_cannot_keep_the_marker_lit_forever() {
+    // A flow that panics between its begin and end leaves the count one too
+    // high; every later flow would then end at one and the marker would
+    // never clear again. The count is dropped with the marker's own timeout.
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::MAX_INDEXING_SECS_ENV, "1")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let cb = state.make_indexing_status_callback("leak");
+
+    cb(true); // the flow that never reports its end
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    cb(true); // a later flow
+    cb(false);
+    assert!(
+        !state.is_indexing("leak"),
+        "the leaked window must age out with the marker timeout"
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn begin_indexing_rejects_while_any_owner_marker_is_fresh() {
     // The exclusivity guard must survive owner-scoping: a force reindex is
     // still rejected while warmup (or any other owner) is indexing, and
@@ -4538,15 +4890,16 @@ async fn run_phase_2_symbols_kill_switch_disables_the_pass() {
     );
 }
 
-/// One solution compile at a time by default: two concurrent scip-csharp
-/// runs starved interactive opens/searches during the redemption wave.
+/// Two helper slots by default: the gate serialises per worktree root, so
+/// the second slot only serves a second worktree — it cannot run two
+/// compiles of one solution (card #291).
 #[test]
-fn csharp_scip_concurrency_defaults_to_one() {
+fn csharp_scip_concurrency_defaults_to_two() {
     assert_eq!(
         crate::constants::CSHARP_SCIP_CONCURRENCY_DEFAULT,
-        1,
-        "default concurrency must be 1 — two solution compiles at once \
-         starve opens and searches (card #291)"
+        2,
+        "default concurrency must be 2 — the per-worktree-root lock makes \
+         the second slot cross-worktree only"
     );
 }
 
@@ -4854,6 +5207,84 @@ fn indexing_labels_are_owner_scoped_in_status() {
     );
 
     state.end_indexing("langrepo", IndexingOwner::Symbol);
+}
+
+/// The text index belongs to "C# ready": where a C# index exists, the C#
+/// column reads indexing while the embedder runs (and through the display
+/// hold), and `ready` only once the text index has settled too.
+#[test]
+fn text_indexing_keeps_an_existing_csharp_index_off_ready() {
+    let (_tmp, _path, bare) = state_with_repo("csrepo");
+    let state = std::sync::Arc::new(bare);
+    state
+        .csharp_index_status
+        .insert("csrepo".to_string(), CSharpIndexStatus::Ready);
+    let cb = state.make_indexing_status_callback("csrepo");
+    let csharp = || {
+        state
+            .repo_statuses_lightweight()
+            .into_iter()
+            .find(|(alias, _)| alias == "csrepo")
+            .expect("csrepo row")
+            .1
+            .csharp_index
+    };
+
+    assert_eq!(csharp(), CSharpIndexStatus::Ready, "at rest: ready");
+    cb(true);
+    assert_eq!(
+        csharp(),
+        CSharpIndexStatus::Indexing,
+        "the embedder running defers ready"
+    );
+    cb(false);
+    assert_eq!(
+        csharp(),
+        CSharpIndexStatus::Indexing,
+        "the display hold still reads indexing"
+    );
+    state.indexing_last_active.insert(
+        "csrepo".to_string(),
+        Instant::now() - Duration::from_secs(INDEXING_DISPLAY_HOLD_SECS * 2),
+    );
+    assert_eq!(
+        csharp(),
+        CSharpIndexStatus::Ready,
+        "text index settled: ready again"
+    );
+}
+
+/// The negative half of the C# gate: without a cached C# index state, a
+/// running embedder must not light the C# column — a bare repo (or .sln
+/// that never produced an index) keeps its probe result through the
+/// whole text refresh.
+#[test]
+fn text_indexing_alone_never_lights_the_csharp_column() {
+    let (_tmp, _path, bare) = state_with_repo("plainrepo");
+    let state = std::sync::Arc::new(bare);
+    let cb = state.make_indexing_status_callback("plainrepo");
+    let csharp = || {
+        state
+            .repo_statuses_lightweight()
+            .into_iter()
+            .find(|(alias, _)| alias == "plainrepo")
+            .expect("plainrepo row")
+            .1
+            .csharp_index
+    };
+
+    let at_rest = csharp();
+    assert_ne!(
+        at_rest,
+        CSharpIndexStatus::Indexing,
+        "fixture sanity: nothing is indexing at rest"
+    );
+    cb(true);
+    assert_eq!(
+        csharp(),
+        at_rest,
+        "no cached C# status: the embedder alone must not light the C# column"
+    );
 }
 
 /// The "Indexing" display hold: a live text marker wins outright; after the
@@ -6201,9 +6632,28 @@ async fn seed_collision_repo(
     }
     {
         let mut fts = stores.fts_store.write().await;
-        fts.add_chunk(0, content, rel_path, signature, &format!("{:?}", kind))
-            .expect("fts doc");
-        fts.commit().expect("fts commit");
+        // The transient Windows segment race (is_transient_fts_commit_error)
+        // discards the writer, so retrying the commit alone would commit
+        // nothing: the doc must be re-added. Same redrive shape as the
+        // production paths (retry_on_transient_fts), fixture-sized backoffs.
+        const BACKOFFS_MS: [u64; 3] = [100, 500, 2000];
+        let mut pass = || {
+            fts.add_chunk(0, content, rel_path, signature, &format!("{:?}", kind))
+                .and_then(|_| fts.commit())
+        };
+        let mut result = pass();
+        for backoff_ms in BACKOFFS_MS {
+            match &result {
+                Err(e)
+                    if crate::fts::FtsStore::is_transient_fts_commit_error(&format!("{e:#}")) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    result = pass();
+                }
+                _ => break,
+            }
+        }
+        result.expect("fts doc + commit");
     }
     drop(stores);
 }
@@ -6722,6 +7172,7 @@ async fn semantic_search_refuses_when_the_model_is_not_cached() {
         semantic_mode: None,
         filter_path: None,
         min_score: None,
+        wait_secs: None,
         regex: None,
         phrase: None,
         file_glob: None,
@@ -7164,6 +7615,7 @@ async fn group_semantic_search_min_score_refuses_instead_of_returning_noise() {
         semantic_mode: Some("lexical".to_string()),
         filter_path: None,
         min_score,
+        wait_secs: None,
         regex: None,
         phrase: None,
         file_glob: None,
@@ -7724,6 +8176,10 @@ pub(crate) fn family_state() -> (
     let mut config = ReposConfig::default();
     let main_path = tmp.path().join("m");
     let wt_path = tmp.path().join("m-wt");
+    // `reconcile()` drops a temp-dir registration whose path is gone, and every
+    // surface here reloads the config; create the trees so the family survives.
+    std::fs::create_dir_all(&main_path).unwrap();
+    std::fs::create_dir_all(&wt_path).unwrap();
     let main = config.register(main_path.clone());
     let wt = config.register(wt_path.clone());
     let identity = format!("{}/.git", main_path.display());
@@ -7963,4 +8419,155 @@ fn cold_touch_does_not_refresh_the_persisted_sidecar() {
     // A real access (touch_access) still re-stamps both.
     state.touch_access("queried");
     assert!(state.last_access_wall.get("queried").is_some());
+}
+
+// ─── Worktree discovery (self-heal for a hook POST lost to a restart) ──
+
+/// Throttle arithmetic: due on a never-run stamp, not due inside the
+/// interval, due again exactly one interval after the last pass.
+#[test]
+fn worktree_discovery_due_matrix() {
+    const MS: u64 = crate::constants::WORKTREE_DISCOVERY_INTERVAL_SECS * 1000;
+    // Stamp 0 is the epoch, not "never" — boot initializes with the real
+    // boot time. Any now at least one interval past it is due.
+    assert!(worktree_discovery_due(0, MS), "an epoch-old stamp is due");
+    assert!(
+        !worktree_discovery_due(1_000, 1_000 + MS - 1),
+        "one ms before the interval the pass must wait"
+    );
+    assert!(
+        worktree_discovery_due(1_000, 1_000 + MS),
+        "exactly one interval after the last pass it is due again"
+    );
+    // Saturating: a clock jump backwards must not panic or run wild.
+    assert!(
+        !worktree_discovery_due(10_000, 5_000),
+        "a backwards clock jump reads as 'not due', never as a huge elapsed"
+    );
+}
+
+/// Candidate-filter matrix: covered roots (exact and umbrella), hidden
+/// components, OS-temp paths and tombstoned directory-name aliases are all
+/// skipped; everything else is kept, deduplicated, in listing order.
+#[test]
+#[serial]
+fn uncovered_worktree_roots_matrix() {
+    // tombstone_date reads $CODESEARCH_HOME — relocate so the real file
+    // cannot leak machine state into the test.
+    let home = tempfile::tempdir().unwrap();
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::CODESEARCH_HOME_ENV,
+        home.path().to_str().unwrap(),
+    )]);
+    crate::db_discovery::repos::tombstone_alias("tombstoned").unwrap();
+
+    let mut repos = std::collections::HashMap::new();
+    repos.insert("main".to_string(), PathBuf::from("C:/rd/main"));
+    repos.insert("umbrella".to_string(), PathBuf::from("C:/rd/umb"));
+
+    let listed = vec![
+        // Covered exactly (a registered root listing itself).
+        PathBuf::from("C:/rd/main"),
+        // Covered by the umbrella registration above it.
+        PathBuf::from("C:/rd/umb/wt"),
+        // Hidden scratch checkout.
+        PathBuf::from("C:/rd/.scratch/wt"),
+        // Under the OS temp dir — canonicalized because temp_dir() may hand
+        // back an 8.3 short form (DEVELT~1) while the filter compares the
+        // nonexistent input raw against the long-form root.
+        crate::cache::safe_canonicalize(&std::env::temp_dir())
+            .unwrap_or(std::env::temp_dir())
+            .join("fixture-wt"),
+        // Tombstoned directory-name alias.
+        PathBuf::from("C:/rd/tombstoned"),
+        // The same clone listed twice (once per registered sibling).
+        PathBuf::from("C:/rd/wt-new"),
+        PathBuf::from("c:/RD/WT-NEW"),
+        // A genuine find.
+        PathBuf::from("C:/rd/wt-second"),
+    ];
+
+    let out = super::uncovered_worktree_roots(&listed, &repos);
+    assert_eq!(
+        out,
+        vec![
+            PathBuf::from("C:/rd/wt-new"),
+            PathBuf::from("C:/rd/wt-second")
+        ],
+        "only the uncovered, non-throwaway roots survive — deduped case-insensitively, order kept"
+    );
+
+    // Nothing registered at all: every non-throwaway root is a candidate.
+    let out = super::uncovered_worktree_roots(
+        &[PathBuf::from("C:/rd/main"), PathBuf::from("C:/rd/wt-new")],
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(out.len(), 2, "an empty registry keeps every listed root");
+}
+
+/// End-to-end wiring pin: a real git repo with a real linked worktree, both
+/// under the OS temp dir — discovery lists them, refuses the temp worktree
+/// (the same throwaway guard the hook path hits), and claims the throttle
+/// slot so the immediately-following pass is a no-op.
+#[tokio::test]
+#[serial]
+async fn discover_worktrees_skips_temp_worktrees_and_claims_throttle() {
+    // Hook context (GIT_DIR/GIT_INDEX_FILE) must not leak into the git
+    // subprocesses: under the pre-push QC gate the process env IS a hook
+    // context, and `git -C <tmp>` would resolve the outer repo.
+    let _hook_env = crate::db_discovery::repos::test_support::clear_hook_git_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let config_file = tmp.path().join("repos.json");
+    let main = tmp.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    {
+        let _l = crate::db_discovery::repos::test_support::git_serial_lock();
+        crate::db_discovery::repos::test_support::init_git_repo_with_commit(&main);
+        let wt = tmp.path().join("wt");
+        let o = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+            &mut std::process::Command::new("git"),
+        )
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
+        .output()
+        .unwrap();
+        assert!(
+            o.status.success(),
+            "worktree add failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    // The sync lock is dropped before the async part: a std MutexGuard
+    // must never live across an await point.
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(main.clone(), Some("main".to_string()))
+        .unwrap();
+    config.save_to(&config_file).unwrap();
+    let state = Arc::new(ServeState::new(config, Some(config_file.clone())));
+
+    // The stamp starts at boot time (not due) — arm the pass.
+    *state.worktree_discovery.lock().await = 0;
+    state.discover_worktrees().await;
+
+    let snap = state.config_snapshot();
+    assert_eq!(
+        snap.repos.len(),
+        1,
+        "the temp worktree must NOT be registered; got: {:?}",
+        snap.repos.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        snap.repos.contains_key("main"),
+        "the registered main must stay untouched"
+    );
+
+    let stamp = *state.worktree_discovery.lock().await;
+    assert!(stamp > 0, "a completed pass must stamp the throttle slot");
+    assert!(
+        !worktree_discovery_due(stamp, ServeState::unix_now_ms()),
+        "the immediately-following pass is throttled"
+    );
 }

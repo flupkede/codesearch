@@ -441,9 +441,15 @@ pub const STATUS_PATH: &str = "/status";
 /// Cheap single-question probe for the grep-guard hook (and any caller that
 /// needs to distinguish "no results" from "index mid-rebuild"): takes
 /// `?path=<absolute path>`, resolves the containing registered repo, and
-/// returns `{"covered":bool,"alias":..,"indexing":bool}` — `indexing` is true
-/// while that repo has an active (non-stale) reindex in flight, which
-/// includes the full refresh fired by a branch switch. Same auth class as
+/// returns `{"covered":bool,"alias":..,"indexing":bool,"waited_ms":n}` —
+/// `indexing` is true while that repo has an active (non-stale) reindex in
+/// flight, which includes the full refresh fired by a branch switch.
+///
+/// `&wait=<seconds>` makes it a long poll: the server holds the request until
+/// those markers clear (a Notify fan-out, not a timer) or the wait expires,
+/// and answers with the state at that moment, so a caller waits on one
+/// request instead of re-probing. `waited_ms` reports the hold, which is how
+/// a client tells this server from one that ignores the parameter. Same auth class as
 /// [`STATUS_PATH`]: reachable without the admin key on localhost, protected
 /// by `require_auth_for_network` on network binds. `/healthz` remains the
 /// ONLY always-unauthenticated endpoint — liveness and freshness are
@@ -497,6 +503,19 @@ pub const MCP_IDLE_SESSION_SECS: u64 = 30 * 60; // 30 minutes
 
 /// How often the idle-reaper background task checks for repos to evict.
 pub const REAPER_INTERVAL_SECS: u64 = 5 * 60; // 5 minutes
+
+/// Minimum spacing between worktree-discovery passes. The status refresher
+/// drives discovery on its own (sub-10s) cadence, and each pass spawns one
+/// `git worktree list` per registered repo — the throttle keeps that a
+/// bounded cost. Also the head start the serve gives its startup phases:
+/// the first pass runs one interval after boot, never during warmup.
+pub const WORKTREE_DISCOVERY_INTERVAL_SECS: u64 = 60;
+
+/// Upper bound for a semantic search's `wait_secs` — the time it may hold
+/// the tool call open waiting for a repo's first vector-index build to
+/// finish. Kept under typical MCP client timeouts so a caller that asks for
+/// more still gets an answer, not a client-side disconnect.
+pub const SEARCH_WAIT_MAX_SECS: u64 = 120;
 
 /// Longest a query waits for another task's cold open of the same repo.
 /// Kept well under the MCP client's request timeout so the caller gets a
@@ -651,6 +670,12 @@ pub const MAX_INDEXING_SECS: u64 = 30 * 60; // 30 minutes
 /// Environment variable to override the maximum indexing duration.
 pub const MAX_INDEXING_SECS_ENV: &str = "CODESEARCH_MAX_INDEXING_SECS";
 
+/// Upper bound on `GET /indexing?wait=<seconds>`, so a caller cannot pin a
+/// connection (and its worker) indefinitely. The grep guard asks for 120 s,
+/// which leaves room for a large repository's refresh without letting a
+/// malicious or buggy caller hold a request open for minutes.
+pub const MAX_INDEXING_WAIT_SECS: f64 = 300.0;
+
 /// How often a flow without its own progress callback (the SCIP symbol
 /// rebuild) renews its indexing marker so it never ages out at
 /// `MAX_INDEXING_SECS` mid-run. Must stay well below that threshold.
@@ -793,6 +818,17 @@ pub const HELPERS_SUBDIR: &str = "helpers";
 /// Debounce time in milliseconds for .cs file changes triggering a symbol rebuild.
 pub const SCIP_CSHARP_DEBOUNCE_MS: u64 = 60_000; // 60 seconds
 
+/// Maximum staleness a debounced Git HEAD-move flush may reach (milliseconds).
+/// A continuous move storm keeps resetting the quiet window, so this cap
+/// fires the flush regardless — the index must not stay stale forever.
+pub const SCIP_BRANCH_DEBOUNCE_MAX_MS: u64 = 600_000; // 10 minutes
+
+/// Above this many .csproj groups an incremental C# symbol rebuild falls
+/// back to ONE full solution rebuild: each cold incremental run pays
+/// workspace_open (16–67s measured), so past a few groups N runs cost more
+/// than one Full (16 groups = ~10 min on 2026-11-24).
+pub const CSHARP_MAX_INCREMENTAL_GROUPS: usize = 4;
+
 /// Environment variable overriding the restore-pending retry interval in
 /// seconds (issue #225). Values ≤ 0 or unparseable fall back to the
 /// built-in interval (a zero interval would hot-spin the helper); tests
@@ -933,6 +969,14 @@ pub const LANG_CSHARP: &str = "csharp";
 /// Used as a key in `SymbolIndexerRegistry` lookups and TUI status maps.
 pub const LANG_TYPESCRIPT: &str = "typescript";
 
+/// Leading SCIP scheme token of every canonical C# symbol key
+/// (`csharp . . . Type#Member().`).
+pub const SCIP_SCHEME_CSHARP: &str = "csharp";
+
+/// Leading SCIP scheme token of every canonical TypeScript symbol key, as
+/// `scip-typescript` emits it (`scip-typescript npm pkg 1.0.0 ...`).
+pub const SCIP_SCHEME_TYPESCRIPT: &str = "scip-typescript";
+
 /// Environment variable override for the `scip-typescript` helper/CLI path.
 /// When unset, the indexer falls back to `npx scip-typescript`.
 pub const SCIP_TYPESCRIPT_HELPER_ENV: &str = "CODESEARCH_SCIP_TYPESCRIPT";
@@ -959,16 +1003,38 @@ pub const SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY: &str = "index_warnings:typescript"
 /// spawning `scip-typescript` once per saved file during a burst of edits.
 pub const SCIP_TYPESCRIPT_DEBOUNCE_MS: u64 = 60_000; // 60 seconds
 
-/// Environment variable controlling phase-2 C# SCIP rebuild concurrency.
-/// Parsed in `ServeState::csharp_scip_concurrency()` and clamped to [1, 4].
+/// Environment variable bounding concurrent heavy scip-csharp work: the
+/// serve phase-2 rebuild semaphore and the process-wide helper gate
+/// (`symbols::helper_gate`). Parsed by [`parse_csharp_scip_concurrency`].
 pub const CSHARP_SCIP_CONCURRENCY_ENV: &str = "CSHARP_SCIP_CONCURRENCY";
 
 /// Default value for `CSHARP_SCIP_CONCURRENCY` when the env var is unset
-/// or unparseable. Clamped to `[1, 4]` at the call site, so this default
-/// is also expected to live within that range. 1 (not 2): each slot compiles
-/// a whole solution; two at once starved interactive opens/searches during
-/// the phase-2 redemption wave (card #291).
-pub const CSHARP_SCIP_CONCURRENCY_DEFAULT: usize = 1;
+/// or unparseable. 2: the helper gate runs at most one job per worktree
+/// root, so a second slot can only ever parallelise work across different
+/// worktrees — card #291's two-compiles-of-one-solution starvation cannot
+/// recur (the per-root lock precedes the global slot).
+pub const CSHARP_SCIP_CONCURRENCY_DEFAULT: usize = 2;
+
+/// Upper clamp for `CSHARP_SCIP_CONCURRENCY`.
+pub const CSHARP_SCIP_CONCURRENCY_MAX: usize = 4;
+
+/// A helper-gate wait longer than this is logged at info level.
+pub const CSHARP_HELPER_GATE_SLOW_WAIT_MS: u64 = 1_000;
+
+/// Parse a raw `CSHARP_SCIP_CONCURRENCY` value: unset or unparseable falls
+/// back to the default; the result is clamped to
+/// `[1, CSHARP_SCIP_CONCURRENCY_MAX]`.
+pub fn parse_csharp_scip_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(CSHARP_SCIP_CONCURRENCY_DEFAULT)
+        .clamp(1, CSHARP_SCIP_CONCURRENCY_MAX)
+}
+
+/// `CSHARP_SCIP_CONCURRENCY` from the environment, parsed by
+/// [`parse_csharp_scip_concurrency`].
+pub fn csharp_scip_concurrency() -> usize {
+    parse_csharp_scip_concurrency(std::env::var(CSHARP_SCIP_CONCURRENCY_ENV).ok().as_deref())
+}
 
 /// Maximum number of changed files chunked + embedded in a single in-memory
 /// batch during `IndexManager::perform_incremental_refresh_with_stores`.
@@ -1043,6 +1109,13 @@ pub const FIND_IMPACT_BUDGET_SECS_ENV: &str = "CODESEARCH_FIND_IMPACT_BUDGET_SEC
 pub const DEFAULT_SCIP_MAX_RESIDENT_WORKSPACES: usize = 2;
 pub const SCIP_MAX_RESIDENT_WORKSPACES_ENV: &str = "CODESEARCH_SCIP_MAX_RESIDENT";
 
+/// Set to `0` to skip the phase-3 startup prewarm of resident workspaces.
+/// Default on: after the symbol wave, serve loads the Roslyn workspace of the
+/// most recently used C# repos (up to `CODESEARCH_SCIP_MAX_RESIDENT`) so the
+/// first `find_impact` after a restart is warm.
+pub const SCIP_RESIDENT_PREWARM_ENV: &str = "CODESEARCH_SCIP_RESIDENT_PREWARM";
+pub const DEFAULT_SCIP_RESIDENT_PREWARM: bool = true;
+
 /// Per-workspace managed-heap cap passed to the helper as
 /// `DOTNET_GCHeapHardLimit` (bytes; the env var is interpreted as hex by the
 /// .NET runtime, so the Rust side formats it without a prefix). A runaway
@@ -1056,6 +1129,43 @@ pub const SCIP_WORKSPACE_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_WORKSPACE_HEAP_CA
 /// acceptable for an idle repo, which is exactly what the TTL measures.
 pub const DEFAULT_SCIP_WORKSPACE_IDLE_SECS: u64 = 3600;
 pub const SCIP_WORKSPACE_IDLE_SECS_ENV: &str = "CODESEARCH_SCIP_WORKSPACE_IDLE_SECS";
+
+/// Bound on one in-place resident workspace update after a `Files` rebuild
+/// (spawn-lock wait plus helper reply); on expiry the rebuild evicts instead.
+pub const SCIP_RESIDENT_UPDATE_TIMEOUT_SECS: u64 = 30;
+pub const SCIP_RESIDENT_UPDATE_TIMEOUT_SECS_ENV: &str =
+    "CODESEARCH_SCIP_RESIDENT_UPDATE_TIMEOUT_SECS";
+
+/// Poll interval while a resident update waits for the solution's spawn lock.
+pub const SCIP_RESIDENT_UPDATE_LOCK_POLL_MS: u64 = 10;
+
+/// Error prefix of a resident `update` reply whose edit needs a full
+/// workspace reload.
+pub const SCIP_SERVE_NEEDS_RELOAD_PREFIX: &str = "needs-reload";
+
+/// Lowercase file-name suffixes of changes the resident workspace applies in
+/// place through the helper's `update`.
+pub const CSHARP_RESIDENT_SEND_SUFFIXES: &[&str] = &[
+    ".cs",
+    ".razor",
+    ".cshtml",
+    ".editorconfig",
+    ".globalconfig",
+    ".resx",
+];
+
+/// Lowercase file-name suffixes of project-graph files; only a workspace
+/// reload absorbs a change to one.
+pub const CSHARP_RESIDENT_RELOAD_SUFFIXES: &[&str] =
+    &[".csproj", ".sln", ".slnx", ".props", ".targets"];
+
+/// Lowercase whole file names of project-graph files, matched against the
+/// lowercased file name.
+pub const CSHARP_RESIDENT_RELOAD_FILES: &[&str] = &[
+    "directory.packages.props",
+    "packages.lock.json",
+    "global.json",
+];
 
 /// How long (seconds) a budget-overrun `find_impact` lookup stays tracked
 /// for retry observation. Must comfortably exceed the slowest legitimate

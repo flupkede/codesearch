@@ -150,7 +150,7 @@ only (expensive runners).
 
 - **Version:** `Major.Minor.Patch` (semver). Patch auto-bumps +1 on every PR merged to `develop` (`.github/workflows/bump-develop.yml`); minor bumps manually at release (`scripts/bump-version.sh --type minor`, resets patch→0). Per-commit uniqueness: `build.rs` `+<commit_count>`. See `RELEASING.md`.
 - **Validation:** `cargo check` for iteration → `cargo clippy --all-targets -- -D warnings` → `cargo test --lib --bins` before a branch is done. No `--release` builds during the fix loop.
-- **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`. Stop serve first — a running `codesearch.exe` is file-locked on Windows.
+- **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`.
 
 ## Implemented features (orientation only — narratives live in CHANGELOG.md)
 
@@ -241,6 +241,30 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** — OpenCode plugin guard default flipped from advisory `nudge` to enforced `prune`, and `hooks opencode install` writes a documented settings template when `~/.config/opencode/codesearch.json` is missing — an installed-but-unconfigured plugin no longer leaves grep/glob unguarded; prune still engages only while the hub answers `/healthz` and the repo is registered (fail-open unchanged).
+
+- **Pending** — `Indexing` stays lit while overlapping watcher flows run: the detached HEAD-move refresh, FSW flushes and the symbol pass shared one boolean `Watcher` marker, so the symbol pass finishing first cleared it for a 13-minute text refresh healing 1241 files — TUI, `/status`, the reindex 409 guard and `GET /indexing?wait=` all read idle on 12 cores; the callback now counts open windows per alias (a leaked begin ages out with the marker timeout), and the C# column defers `ready` while the embedder runs where a C# index state exists.
+
+- **Pending** — KB git PAT kept out of uploaded snapshots (private report GHSA-pxrc-5gh7-28qj): per-command credential helper instead of URL splicing, `.git` excluded from snapshots, stored remote metadata scrubbed at capture/load/restore; index-job readiness unblocked for restored snapshots (warmup age gate pinned off, HNSW graph repair + idle-reaper poke); Docker build fixed for the vendored rmcp.
+
+- **Pending** — dependabot automation repaired: `gh pr merge --auto` failed for every dependabot PR under the develop ruleset (`enablePullRequestAutoMerge` denied for GITHUB_TOKEN, and the ruleset has no required status checks so `--auto` would have merged red CI — observed live on #407); the workflow now approves minor/patch bumps and merges only after `gh pr checks --watch` reports every check green, major bumps still wait for a human; changelog-check reads the `no-changelog` label live via the API instead of the stale `labeled`-webhook payload that kept dependency PRs visibly red.
+
+- **Pending** — recreated-path requeues gated + parent .gitignore rules loaded: `requeue_recreated_removals` re-ran no watchable gate, so delete+recreate churn over build output re-entered the text batch ungated (811 UTF-8 read warns/day on one worktree's bin/Debug, 141 in one flush; 2100 from a registered subdir's `.tmp/` scratch whose repo-root rules the watcher never saw); a recreated path is a create — same `is_watchable` gate, the removal stands when rejected — and `build_gitignore` now collects parent `.gitignore` files up to the git root, mirroring the walker's `parents(true)`.
+
+- **Pending** — watcher bounds symbol-rebuild volume: Git HEAD-moves debounced (60 s quiet, 10-min staleness cap, refresh detached instead of inline-blocking the loop), >4 .csproj groups fall back to one Full build instead of N cold runs, and `CSHARP_SCIP_CONCURRENCY` defaults to 2 (per-root serialisation keeps the second slot cross-worktree only) — a 110-move/h merge storm cost 39 builds / 66 min; now one text refresh + one full rebuild per quiet period.
+
+- **Pending** — WT2 stale-index incident fixed: a transiently failing `git rev-parse` made `GitHeadWatcher` report a phantom "Git branch changed" on every other poll (a 40-minute full-refresh storm during which the text index never converged and searches silently served hours-old content) — a failed resolution is now "unknown, skip the cycle" (`classify_head_change`, matrix-tested); and every scopeable answer (search/find/explore/get_chunk) carries a routing note naming queried repos whose refresh is in flight, so "not in the index yet" is distinguishable from "not in the code".
+
+- **Pending** — security wave (Aikido/RUSTSEC): root-lock cookie/url/rustix bumps, `rmcp` re-vendored 3.5.0 → 3.9.0 with the codesearch bridge re-applied and a fresh vendor lock (webpki-root-certs, rustls-webpki, quinn-udp, ctutils, tokio, rustix, url), and a direct `Microsoft.Build.Tasks.Core` 17.14.8 reference in the C# helper (CVE-2025-26646; Roslyn stays 4.13). Aikido-unfixable pins (rand/weezl/moxcms/lzma-rust2/bincode/paste) and both SAST groups are ignored in the dashboard with per-finding reasons.
+
+- **Pending** — all Claude Code guard hooks run natively: `codesearch hook grep-guard` / `subagent-preamble` / `web-guard` / `edit-guard` / `edit-guard-post` subcommands replace the per-call pwsh/bash script spawns (~7.4 s per Edit → single fast process), `hooks claude install` registers the binary's own subcommands, writes no script files and migrates pre-native script registrations away on re-install; the script twins stay in `integrations/` as the contract reference.
+
+- **Pending** — hidden-folder registrations refused: paths with a dot-prefixed component (`.tmpXXXX` scratch, `.opencode/worktrees`) get no index at either registration site (serve `POST /repos` + CLI `index add`, force override), matching the post-checkout hook's skip; linked worktrees at ordinary paths stay indexable.
+
+- **Pending** — resident C# helper applies Files-rebuild edits in place (project-file changes, errors and timeouts still reload), serve prewarms resident workspaces for the most recently used repos (`CODESEARCH_SCIP_RESIDENT_PREWARM`), and `find_impact` infers `language` or returns `retry_with` entries to copy verbatim.
+
+- **Pending** — scip-csharp helper work bounded: index runs, one-shot find-refs and resident spawns share one process-wide gate (`CSHARP_SCIP_CONCURRENCY`, default 2) and run one at a time per worktree root (worktrees of one repo stay parallel); an evicted resident has exited before its replacement spawns; a Files rebuild invalidates only the affected ref-cache keys.
 
 - **Pending** — leftover worktree shells self-heal: a directory reduced to nothing but its `.codesearch.db` (a removal stopped at the LMDB files the hub held) is unregistered, its shared LMDB envs released and the leftover deleted on the next reconcile pass, instead of locking `scip/data.mdb`/`lock.mdb` until serve restart.
 

@@ -10,6 +10,7 @@
 //! Holds a `DashMap<String, Arc<SharedStores>>` keyed by repo alias.
 //! Lazy-opens stores on first query. Conflicted repos are isolated.
 
+mod prewarm;
 mod rest_mirrors;
 mod tui;
 mod tui_common;
@@ -45,15 +46,17 @@ use tracing::{info, warn};
 
 use crate::cache::safe_canonicalize;
 use crate::constants::{
-    ALLOWED_HOSTS_ENV, ALLOWED_ROOTS_ENV, CHUNK_PATH, CSHARP_SCIP_CONCURRENCY_DEFAULT,
-    CSHARP_SCIP_CONCURRENCY_ENV, DB_DIR_NAME, DEFAULT_SERVE_PORT, DISABLE_HOST_VALIDATION_ENV,
-    EXPLORE_PATH, FIND_IMPACT_PATH, FIND_PATH, HEALTHZ_PATH, HEALTH_PATH,
-    INDEXING_MARKER_HEARTBEAT_SECS, INDEXING_PATH, LANG_CSHARP, LANG_TYPESCRIPT, MAX_INDEXING_SECS,
-    MAX_INDEXING_SECS_ENV, MCP_ENDPOINT_PATH, MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS,
-    REAPER_INTERVAL_SECS, REMOTES_PATH, REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH,
-    SERVE_API_KEY_ENV, SERVE_PORT_ENV, STATUS_PATH,
+    ALLOWED_HOSTS_ENV, ALLOWED_ROOTS_ENV, CHUNK_PATH, DB_DIR_NAME, DEFAULT_SERVE_PORT,
+    DISABLE_HOST_VALIDATION_ENV, EXPLORE_PATH, FIND_IMPACT_PATH, FIND_PATH, HEALTHZ_PATH,
+    HEALTH_PATH, INDEXING_MARKER_HEARTBEAT_SECS, INDEXING_PATH, LANG_CSHARP, LANG_TYPESCRIPT,
+    MAX_INDEXING_SECS, MAX_INDEXING_SECS_ENV, MAX_INDEXING_WAIT_SECS, MCP_ENDPOINT_PATH,
+    MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS, REAPER_INTERVAL_SECS, REMOTES_PATH,
+    REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH, SERVE_API_KEY_ENV, SERVE_PORT_ENV,
+    STATUS_PATH,
 };
-use crate::db_discovery::repos::{config_dir, git_common_dir_for, ReposConfig};
+use crate::db_discovery::repos::{
+    config_dir, git_common_dir_for, list_worktree_paths, ReposConfig,
+};
 use crate::index::{
     CSharpRebuildNotifier, IndexManager, IndexingHeartbeat, IndexingStatusCallback, SharedStores,
     SymbolRebuildSignal,
@@ -242,6 +245,14 @@ pub(crate) enum IndexingOwner {
 /// Per-alias indexing markers: owner → when it last started or renewed.
 type ActiveReindexes = DashMap<String, std::collections::HashMap<IndexingOwner, Instant>>;
 
+/// The watcher's open text-indexing windows of one alias: how many, and
+/// since when the oldest one is open.
+#[derive(Clone, Copy, Default)]
+struct WatcherWindows {
+    open: usize,
+    oldest: Option<Instant>,
+}
+
 /// A tracked background indexing task.
 ///
 /// `db_path` travels with the entry so the DB directory of a repo that was
@@ -365,6 +376,18 @@ pub(crate) struct ServeState {
     /// burned CPU. Display-only — the reindex 409 guard reads
     /// `active_reindexes` exclusively and is unaffected by the hold.
     indexing_last_active: Arc<DashMap<String, std::time::Instant>>,
+    /// Open watcher text-indexing windows per repo. Overlapping watcher
+    /// flows (detached branch refresh, FSW batch flush, symbol pass) share
+    /// one [`IndexingOwner::Watcher`] marker, so the first to finish must
+    /// not clear it for the rest: the marker stands while any window is
+    /// open. `Arc` for the same reason as `active_reindexes`.
+    indexing_windows: Arc<DashMap<String, WatcherWindows>>,
+    /// Wakes `GET /indexing?wait=<seconds>` long-polls whenever any repo's
+    /// indexing markers change: a reindex starts, a watcher flush ends, a
+    /// stale marker is reaped. `notify_waiters` stores nothing, so a poll
+    /// that registered before the change is exactly what observes it. Free
+    /// when nobody is waiting.
+    indexing_notify: Arc<tokio::sync::Notify>,
     /// Per-repo change count since serve started (incremented by index/reindex operations).
     repo_changes: DashMap<String, AtomicU64>,
     /// Per-repo last tool call: (tool_name, timestamp).
@@ -455,6 +478,13 @@ pub(crate) struct ServeState {
     /// OS-starved; inline measurement made /status itself take tens of
     /// seconds across the fleet (the "status must always answer" fix).
     status_snapshot: Arc<status_snapshot::StatusSnapshotHandle>,
+    /// Worktree-discovery throttle: unix ms of the last pass, behind its own
+    /// async mutex so a boot pass and a status-refresher pass never both
+    /// run. Initialized to boot time — the first pass runs one interval
+    /// after start, clear of the startup phases (a registration landing
+    /// mid-phase-1 can be pruned as "database missing" by a warmup that has
+    /// not seen its stores yet).
+    worktree_discovery: tokio::sync::Mutex<u64>,
 }
 
 impl std::fmt::Debug for ServeState {
@@ -521,6 +551,8 @@ impl ServeState {
             config_path_override,
             active_reindexes: Arc::new(DashMap::new()),
             indexing_last_active: Arc::new(DashMap::new()),
+            indexing_windows: Arc::new(DashMap::new()),
+            indexing_notify: Arc::new(tokio::sync::Notify::new()),
             repo_changes: DashMap::new(),
             last_tool_call: DashMap::new(),
             remote_peer_activity: DashMap::new(),
@@ -545,6 +577,7 @@ impl ServeState {
             reload_count: std::sync::atomic::AtomicUsize::new(0),
             started_at: std::time::Instant::now(),
             status_snapshot: Arc::new(status_snapshot::StatusSnapshotHandle::new()),
+            worktree_discovery: tokio::sync::Mutex::new(Self::unix_now_ms()),
         }
     }
 
@@ -775,24 +808,53 @@ impl ServeState {
     fn make_indexing_status_callback(&self, alias: &str) -> IndexingStatusCallback {
         let reindexes = self.active_reindexes.clone();
         let last_active = self.indexing_last_active.clone();
+        let windows = self.indexing_windows.clone();
+        let max_age = self.indexing_timeout();
+        let notify = self.indexing_notify.clone();
         let alias_key = alias.to_string();
         Arc::new(move |active: bool| {
             // Stamp on BOTH arms (every call): the hold must run from the
             // flush END, so the inactive call re-stamps after the work.
             last_active.insert(alias_key.clone(), Instant::now());
-            if active {
-                reindexes
-                    .entry(alias_key.clone())
-                    .or_default()
-                    .insert(IndexingOwner::Watcher, Instant::now());
-            } else {
-                if let Some(mut owners) = reindexes.get_mut(&alias_key) {
-                    owners.remove(&IndexingOwner::Watcher);
+            {
+                // The window guard stays held across the marker update: it
+                // serialises overlapping begin/end calls for this alias, so
+                // an end can never remove a begin's fresh marker. Nothing
+                // else takes `active_reindexes` before this map.
+                let mut w = windows.entry(alias_key.clone()).or_default();
+                // A window older than the marker timeout has already lost
+                // its marker (a `Watcher` marker is never renewed), so a
+                // count that still includes it is a leaked begin — a flow
+                // that panicked between its two calls. Drop the count with
+                // it, or one leak keeps "Indexing" lit for the life of the
+                // process.
+                if w.open > 0 && w.oldest.is_some_and(|t| t.elapsed() >= max_age) {
+                    *w = WatcherWindows::default();
                 }
-                // Atomic empty-cleanup (see end_indexing): a concurrent
-                // begin_indexing insert must never be erased by this remove.
-                reindexes.remove_if(&alias_key, |_, m| m.is_empty());
+                if active {
+                    if w.open == 0 {
+                        w.oldest = Some(Instant::now());
+                    }
+                    w.open += 1;
+                    reindexes
+                        .entry(alias_key.clone())
+                        .or_default()
+                        .insert(IndexingOwner::Watcher, Instant::now());
+                } else {
+                    w.open = w.open.saturating_sub(1);
+                    if w.open == 0 {
+                        w.oldest = None;
+                        if let Some(mut owners) = reindexes.get_mut(&alias_key) {
+                            owners.remove(&IndexingOwner::Watcher);
+                        }
+                        // Atomic empty-cleanup (see end_indexing): a concurrent
+                        // begin_indexing insert must never be erased by this remove.
+                        reindexes.remove_if(&alias_key, |_, m| m.is_empty());
+                    }
+                }
             }
+            // Freshness changed either way: release any /indexing?wait= poll.
+            notify.notify_waiters();
         })
     }
 
@@ -828,13 +890,18 @@ impl ServeState {
                 false
             }
         });
-        if owners.is_empty() {
+        let started = owners.is_empty();
+        if started {
             owners.insert(owner, now);
-            true
-        } else {
-            // Genuinely in progress — reject.
-            false
         }
+        drop(owners);
+        if started {
+            // The repo just became "indexing": wake /indexing?wait= callers.
+            self.indexing_changed();
+            return true;
+        }
+        // Genuinely in progress — reject.
+        false
     }
 
     /// Remove `owner`'s indexing marker for `alias`. Called when that flow's
@@ -849,6 +916,19 @@ impl ServeState {
         // shard lock, so a `begin_indexing` that inserts a fresh marker
         // between the inner removal and this call keeps its marker.
         self.active_reindexes.remove_if(alias, |_, m| m.is_empty());
+        // The repo may be settled now: wake /indexing?wait= callers, which
+        // re-read the state and return.
+        self.indexing_changed();
+    }
+
+    /// Wake every `GET /indexing?wait=` long-poll.
+    ///
+    /// Called after a marker is added or removed, never on a heartbeat
+    /// renew (the answer "still indexing" has not changed). `notify_waiters`
+    /// stores nothing, so a poll that has not registered yet simply reads the
+    /// new state when it does.
+    fn indexing_changed(&self) {
+        self.indexing_notify.notify_waiters();
     }
 
     /// Renew `owner`'s indexing marker for `alias` — the per-batch heartbeat a
@@ -1206,6 +1286,8 @@ impl ServeState {
                 evicted
             );
             self.reap_finished_index_task(alias);
+            // The answer just became stale=false for a /indexing?wait= poll.
+            self.indexing_changed();
         }
         any_left
     }
@@ -1263,6 +1345,7 @@ impl ServeState {
                     owners.remove(&IndexingOwner::Reindex);
                 }
                 self.active_reindexes.remove_if(alias, |_, m| m.is_empty());
+                self.indexing_changed();
             }
             // Covers the removed-mid-build case where the task exited via a
             // path that never reached its post-build self-clean.
@@ -1379,16 +1462,6 @@ impl ServeState {
         while let Some(wait) = self.foreground_park_remaining(std::time::Instant::now()) {
             tokio::time::sleep(wait.min(POLL)).await;
         }
-    }
-
-    /// Read CSHARP_SCIP_CONCURRENCY from env, default
-    /// `CSHARP_SCIP_CONCURRENCY_DEFAULT` (currently 2), clamped to [1, 4].
-    fn csharp_scip_concurrency() -> usize {
-        let raw = std::env::var(CSHARP_SCIP_CONCURRENCY_ENV)
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(CSHARP_SCIP_CONCURRENCY_DEFAULT);
-        raw.clamp(1, 4)
     }
 
     fn has_solution_file(repo_path: &Path) -> bool {
@@ -1905,6 +1978,105 @@ impl ServeState {
         }
     }
 
+    /// Register worktrees of registered repos that no alias covers.
+    ///
+    /// The post-checkout hook is fire-and-forget: a `git worktree add` whose
+    /// POST lands while the hub is down (restart window, dead port) leaves
+    /// no registration and no trace. This pass lists the worktrees of every
+    /// registered repo and routes the uncovered ones through the ordinary
+    /// add-repo path, so the throwaway guards, the tombstone refusal and
+    /// the index build behave exactly as if the hook had fired.
+    ///
+    /// Throttled to [`crate::constants::WORKTREE_DISCOVERY_INTERVAL_SECS`]:
+    /// the status refresher calls this on its own sub-10s cadence and each
+    /// pass spawns one `git worktree list` per registered repo. To keep a
+    /// worktree out on purpose, `index rm --forget` it — a plain `index rm`
+    /// returns on the next pass, exactly as it would on that worktree's
+    /// next checkout.
+    pub(crate) async fn discover_worktrees(self: &Arc<Self>) {
+        let mut last_run = self.worktree_discovery.lock().await;
+        let now = Self::unix_now_ms();
+        if !worktree_discovery_due(*last_run, now) {
+            return;
+        }
+        *last_run = now;
+
+        let registered: Vec<PathBuf> = {
+            let _ = self.reload_if_changed();
+            match self.config.read() {
+                Ok(c) => c.repos.values().filter(|p| p.is_dir()).cloned().collect(),
+                Err(_) => return,
+            }
+        };
+
+        // One `git worktree list` per registered repo on the blocking pool.
+        // The same clone listed from its main and from each registered
+        // worktree yields the same paths; the candidate filter dedupes.
+        let listed = match tokio::task::spawn_blocking(move || {
+            registered
+                .iter()
+                .flat_map(|p| list_worktree_paths(p))
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            Ok(listed) => listed,
+            Err(e) => {
+                warn!("worktree discovery: listing task failed: {e}");
+                return;
+            }
+        };
+
+        let candidates = match self.config.read() {
+            Ok(c) => uncovered_worktree_roots(&listed, &c.repos),
+            Err(_) => return,
+        };
+
+        for path in candidates {
+            // A listed-but-vanished root (deleted between listing and now):
+            // the next pass picks it up if it reappears — nothing to do.
+            if !path.is_dir() {
+                continue;
+            }
+            // Allowed-roots refusals are configuration, not news: skip them
+            // quietly instead of warning once per interval.
+            if let Err(e) = validate_path_within_allowed_roots(&path) {
+                tracing::debug!("worktree discovery: skipping '{}': {e}", path.display());
+                continue;
+            }
+            info!(
+                "worktree discovery: registering '{}' — a worktree of a registered repo that no \
+                 alias covers",
+                path.display()
+            );
+            let (status, body) = add_repo_handler(
+                axum::extract::State(self.clone()),
+                axum::extract::Json(AddRepoRequest {
+                    path: path.clone(),
+                    alias: None,
+                    model: None,
+                    force: None,
+                }),
+            )
+            .await;
+            if status == axum::http::StatusCode::ACCEPTED {
+                tracing::info!(
+                    "worktree discovery: registered '{}' as '{}'",
+                    path.display(),
+                    body.0.get("alias").and_then(|a| a.as_str()).unwrap_or("-")
+                );
+            } else {
+                warn!(
+                    "worktree discovery: registering '{}' failed ({}): {} — register it \
+                     manually with an explicit alias if this keeps repeating",
+                    path.display(),
+                    status,
+                    body.0
+                );
+            }
+        }
+    }
+
     /// Phase 1: warm all repos sequentially, awaiting incremental refresh per repo.
     /// Stale entries (database missing or repo path gone) are auto-pruned from repos.json.
     pub(crate) async fn run_phase_1_warmup_all(self: &Arc<Self>) {
@@ -2134,7 +2306,7 @@ impl ServeState {
             }
         }
 
-        let concurrency = Self::csharp_scip_concurrency();
+        let concurrency = crate::constants::csharp_scip_concurrency();
         info!(
             "phase-2: {} candidates, concurrency={}",
             candidates.len(),
@@ -4510,6 +4682,21 @@ impl ServeState {
         }
     }
 
+    /// C# status when no rebuild populated the cache: helper available and
+    /// an index on disk → Ready.
+    fn probe_csharp_index(&self, db_path: &Path) -> CSharpIndexStatus {
+        let registry = &self.symbol_registry;
+        let has_helper = registry
+            .get(LANG_CSHARP)
+            .map(|i| i.is_available())
+            .unwrap_or(false);
+        if has_helper && registry.has_index_for(LANG_CSHARP, db_path) {
+            CSharpIndexStatus::Ready
+        } else {
+            CSharpIndexStatus::None
+        }
+    }
+
     /// Get lightweight repo statuses WITHOUT opening any databases.
     /// Returns a list of (alias, status_info) where status is derived from DashMap state only.
     pub(crate) fn repo_statuses_lightweight(&self) -> Vec<(String, RepoStatusInfo)> {
@@ -4571,25 +4758,20 @@ impl ServeState {
             // symbol column keeps its normal None/probe result. A cached status
             // exists only for repos where a rebuild ran, so it also counts.
             let cached_csharp = self.csharp_index_status.get(alias).map(|e| *e.value());
-            let csharp_building = symbol_indexing
+            let csharp_building = (symbol_indexing
                 && (cached_csharp.is_some()
                     || self
                         .symbol_registry
                         .get(LANG_CSHARP)
                         .map(|i| i.applies_to(path))
-                        .unwrap_or(false));
+                        .unwrap_or(false)))
+                // The text index belongs to "C# ready": while the embedder
+                // runs, the column reads indexing instead of a ready that
+                // outlives the refresh. Only where a C# index state exists —
+                // a .sln alone never lit the column.
+                || (text_indexing && cached_csharp.is_some());
             let csharp_index = resolve_csharp_status(cached_csharp, csharp_building, || {
-                // Probe: helper available + index exists → Ready
-                let registry = &self.symbol_registry;
-                let has_helper = registry
-                    .get(LANG_CSHARP)
-                    .map(|i| i.is_available())
-                    .unwrap_or(false);
-                if has_helper && registry.has_index_for(LANG_CSHARP, &db_path) {
-                    CSharpIndexStatus::Ready
-                } else {
-                    CSharpIndexStatus::None
-                }
+                self.probe_csharp_index(&db_path)
             });
 
             let csharp_error = if matches!(
@@ -4971,6 +5153,29 @@ async fn healthz_handler() -> AxumJson<serde_json::Value> {
 struct IndexingQuery {
     /// Absolute filesystem path of the search target (file or directory).
     path: String,
+    /// Seconds the server may hold the request open while the repo is
+    /// indexing (`?wait=120`): the response arrives as soon as the markers
+    /// clear, so the caller waits on one request instead of polling. Absent
+    /// or 0 answers immediately, which keeps older callers working and lets a
+    /// caller detect a hub that predates the parameter (it answers at once
+    /// with `indexing=true` and no `waited_ms`).
+    #[serde(default)]
+    wait: Option<f64>,
+}
+
+impl IndexingQuery {
+    /// Requested hold in seconds, clamped to something a server will serve.
+    ///
+    /// A non-finite value (`?wait=NaN`) becomes "no wait". It has to be
+    /// handled here: `f64::from_str` accepts NaN, `clamp` propagates it, and
+    /// the handler would then reach `Duration::from_secs_f64(NaN)`, which
+    /// panics and kills the connection task.
+    fn wait_secs(&self) -> f64 {
+        self.wait
+            .filter(|wait| wait.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, MAX_INDEXING_WAIT_SECS)
+    }
 }
 
 /// Response body for `GET /indexing`.
@@ -4983,6 +5188,10 @@ struct IndexingResponse {
     covered: bool,
     alias: Option<String>,
     indexing: bool,
+    /// How long the server held the request open. A caller that asked for a
+    /// wait and got 0 back is talking to a hub that ignores `?wait=` and
+    /// should fall back to polling.
+    waited_ms: u64,
 }
 
 /// Component-boundary prefix match: does `target` lie inside `root`?
@@ -5029,6 +5238,54 @@ fn containing_repo_alias(
         .map(|(alias, _)| alias.clone())
 }
 
+/// Whether a worktree-discovery pass is due, given the unix-ms stamp of the
+/// last one. Boot initializes the stamp to serve start, so the first pass
+/// runs one full interval after boot — clear of the startup phases.
+fn worktree_discovery_due(last_run_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_run_ms) >= crate::constants::WORKTREE_DISCOVERY_INTERVAL_SECS * 1000
+}
+
+/// Worktree roots from the listings that no registered repo covers and no
+/// throwaway rule refuses — the discovery pass's candidate set.
+///
+/// Order-preserving and deduplicated (one clone's paths arrive once per
+/// registered sibling). Skipped, silently by design (the add-repo path
+/// would only refuse them again one pass later): roots already inside a
+/// registered repo (exact match or an umbrella registration), hidden
+/// components, OS-temp paths, and roots whose directory-name alias carries
+/// an `index rm --forget` tombstone — exact hook parity: a checkout in any
+/// of those never registers either.
+fn uncovered_worktree_roots(
+    listed: &[PathBuf],
+    repos: &std::collections::HashMap<String, PathBuf>,
+) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for path in listed {
+        let key = crate::cache::normalize_path_str(&path.to_string_lossy()).to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if containing_repo_alias(repos, path).is_some() {
+            continue;
+        }
+        if crate::db_discovery::repos::has_hidden_component(path)
+            || crate::db_discovery::repos::is_temp_dir_path(path)
+        {
+            continue;
+        }
+        let alias = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if crate::db_discovery::repos::tombstone_date(&alias).is_some() {
+            continue;
+        }
+        out.push(path.clone());
+    }
+    out
+}
+
 impl ServeState {
     /// Freshness for an absolute filesystem path: which registered repo
     /// contains it (if any), and is that repo mid-reindex right now?
@@ -5050,20 +5307,59 @@ impl ServeState {
     }
 }
 
-/// Indexing-freshness handler: GET /indexing?path=<absolute path>
+/// Indexing-freshness handler: GET /indexing?path=<absolute path>[&wait=<s>]
 ///
 /// Lets a caller distinguish "empty result because nothing matches" from
 /// "stale result because the index is mid-rebuild" — the exact distinction
 /// the grep-guard hook needs after a branch switch. See [`INDEXING_PATH`].
+///
+/// With `?wait=` the server holds the request until the repo settles (or the
+/// wait expires) and answers with the state at that moment. That is the whole
+/// point of the parameter: the grep guard blocks on one request instead of
+/// re-probing every few seconds while the file watcher finishes a flush, so
+/// there is no client-side poll loop and no "retry in a moment" hint to act
+/// on. The wake-up is a [`tokio::sync::Notify`] fanned out by every marker
+/// change (`indexing_changed`), not a timer.
 async fn indexing_handler(
     axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
     axum::extract::Query(q): axum::extract::Query<IndexingQuery>,
 ) -> AxumJson<IndexingResponse> {
-    let (alias, indexing) = state.freshness_for_path(&q.path);
+    let started = Instant::now();
+    let wait = q.wait_secs();
+    loop {
+        // Register before reading: a marker change between the read and the
+        // await would otherwise be missed and the poll would sit out the full
+        // deadline. `enable` makes the registration atomic with the read.
+        let notified = state.indexing_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (alias, indexing) = state.freshness_for_path(&q.path);
+        let remaining = wait - started.elapsed().as_secs_f64();
+        if !indexing || remaining <= 0.0 {
+            return indexing_answer(alias, indexing, started);
+        }
+        tokio::select! {
+            _ = &mut notified => continue,
+            _ = tokio::time::sleep(Duration::from_secs_f64(remaining)) => {
+                let (alias, indexing) = state.freshness_for_path(&q.path);
+                return indexing_answer(alias, indexing, started);
+            }
+        }
+    }
+}
+
+/// Build a `/indexing` answer, recording how long the request was held open.
+fn indexing_answer(
+    alias: Option<String>,
+    indexing: bool,
+    started: Instant,
+) -> AxumJson<IndexingResponse> {
     AxumJson(IndexingResponse {
         covered: alias.is_some(),
         alias,
         indexing,
+        waited_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -6485,6 +6781,32 @@ async fn add_repo_handler(
         );
     }
 
+    // Hidden-path guard: a path with a dot-prefixed component (a scratch
+    // worktree like `Temp/.tmpXXXX/wt`, an agent's `.opencode/worktrees`
+    // checkout) is throwaway. The post-checkout hook already skips these;
+    // this closes the direct-registration path. Ordered after the temp guard
+    // and before the duplicate check, so a hidden path refuses with its own
+    // reason instead of the alias conflict.
+    if !body.force.unwrap_or(false)
+        && crate::db_discovery::repos::has_hidden_component(&canonical_path)
+    {
+        warn!(
+            "Rejected repo registration with a hidden path component: {} (pass force=true to override)",
+            canonical_path.display()
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::response::Json(json!({
+                "error": format!(
+                    "Refusing to register '{}': its path contains a hidden (dot-prefixed) \
+                     folder — a scratch/throwaway checkout. Pass force=true to override.",
+                    canonical_path.display()
+                ),
+                "status": "error"
+            })),
+        );
+    }
+
     // Register in repos.json
     let alias = {
         let mut config = match state.config.write() {
@@ -6756,6 +7078,25 @@ async fn add_repo_handler(
             }
         }
 
+        // Symbol indexes build ALONGSIDE the text embed, not after it: a
+        // repo registered while serve runs never sees the startup symbol
+        // pass, and serial ordering made a cold worktree wait out the full
+        // embed before its C# symbols even started — minutes of avoidable
+        // wall time. Safe to run concurrently: the SCIP store is a separate
+        // LMDB env (scip/ subdirectory), the helper gate bounds the C# side
+        // while the job gate bounds the embed, and the Symbol marker is
+        // owner-scoped so it nests with this task's Reindex marker (the
+        // FSW path already relies on exactly that).
+        {
+            let state_sym = state_bg.clone();
+            let alias_sym = alias_bg.clone();
+            let path_sym = project_path.clone();
+            let db_sym = db_path.clone();
+            tokio::spawn(async move {
+                maybe_rebuild_symbols(&alias_sym, &path_sym, &db_sym, &state_sym, false).await;
+            });
+        }
+
         let indexed = if adopt_existing {
             // Incremental refresh: unchanged files stay in the index, only real
             // changes are re-chunked/re-embedded. Same heavy-job gate and
@@ -6897,11 +7238,6 @@ async fn add_repo_handler(
 
         // Start FSW and transition to proper Write state with IndexManager
         state_bg.restart_fsw(&alias_bg, stores).await;
-
-        // Phase-2 equivalence for runtime adds: a repo registered while serve
-        // runs never sees the startup symbol pass, so its symbol indexes would
-        // not exist until a restart — build them now (gate-driven).
-        maybe_rebuild_symbols(&alias_bg, &project_path, &db_path, &state_bg, false).await;
 
         state_bg.end_indexing(&alias_bg, IndexingOwner::Reindex);
         tracing::info!("Repo '{}' fully indexed and ready", alias_bg);
@@ -8114,8 +8450,10 @@ pub async fn run_serve(
     // ── Startup phase orchestration ──
     // Phase 1 warms all repos sequentially (text/vector ready).
     // Phase 2 runs gated per-language SCIP rebuilds ordered by last_changed.
+    // Phase 3 loads resident C# workspaces for the most recently used repos.
     {
         let phase_state = serve_state.clone();
+        let phase_cancel = cancel_token.clone();
         tokio::spawn(async move {
             // reconcile_all_paths spawns git subprocesses and traverses the
             // filesystem while holding the config RwLock write-guard.  Running
@@ -8131,6 +8469,7 @@ pub async fn run_serve(
             }
             phase_state.run_phase_1_warmup_all().await;
             phase_state.run_phase_2_symbols().await;
+            phase_state.run_resident_prewarm(&phase_cancel).await;
         });
     }
 
@@ -8373,6 +8712,9 @@ fn spawn_status_refresher(state: Arc<ServeState>) {
                     tracing::debug!("status snapshot pass failed: {err}");
                 }
             }
+            // Worktree discovery rides the same cadence; the throttle inside
+            // bounds it to one git-listing pass per interval.
+            state.discover_worktrees().await;
             tokio::time::sleep(interval).await;
         }
     });
@@ -8410,6 +8752,32 @@ impl ServeHandle for ServeState {
 
     fn is_indexing(&self, alias: &str) -> bool {
         ServeState::is_indexing(self, alias)
+    }
+
+    async fn wait_indexing_settled(&self, alias: &str, max_secs: u64) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            // Register before reading (same ordering as indexing_handler):
+            // a marker change between the read and the await must not be
+            // missed, or the wait would sit out the full deadline.
+            let notified = self.indexing_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !ServeState::is_indexing(self, alias) {
+                return true;
+            }
+            let remaining = max_secs.saturating_sub(started.elapsed().as_secs());
+            if remaining == 0 {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(remaining)) => {
+                    return !ServeState::is_indexing(self, alias);
+                }
+            }
+        }
     }
 
     fn touch_access(&self, alias: &str) {

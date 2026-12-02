@@ -44,7 +44,7 @@ preference into behaviour:
 | **Scope resolution** | on | Maps the session directory to a registered project alias (and its groups), from `~/.codesearch/repos.json` (relocatable via `CODESEARCH_HOME`) or a live `status` snapshot. |
 | **Scope-aware guidance** | once per session | Injects a compact strategy block plus the resolved scope into system context, so the first tool call already knows `project=`. |
 | **Zero-hit rescue** | on | When `grep`/`glob` returns nothing in an indexed repo, runs a literal codesearch query and appends the index hits to the tool result. |
-| **Code-search-first guards** | `nudge` | `off`, `nudge` (one tip per session), `prune` (hide `grep`/`glob` from the model), or `block` (deny with the exact codesearch call to use). Raw shell `grep`/`rg` through the bash tool gets the same treatment (`guards.bash`, `CODESEARCH_PLUGIN_BASH_GUARD`): a tip in `nudge`, denied in `prune`/`block`, and only when the command's own target is inside an indexed project. |
+| **Code-search-first guards** | `prune` | `off`, `nudge` (one tip per session), `prune` (hide `grep`/`glob` from the model), or `block` (deny with the exact codesearch call to use). Raw shell `grep`/`rg` through the bash tool gets the same treatment (`guards.bash`, `CODESEARCH_PLUGIN_BASH_GUARD`): a tip in `nudge`, denied in `prune`/`block`, and only when the command's own target is inside an indexed project. |
 | **Hub health** | on | Probes `/healthz`, asks OpenCode to reload failed MCP servers, and can auto-start a local `codesearch serve` (opt-in). |
 | **Unindexed warning** | on | Flags a registered repo with an empty or model-less index, so "no results" is not mistaken for "not there". |
 | **Freshness note** | on | Tracks `file.edited` events and reminds the model that a just-edited file may lag the watcher's refresh. |
@@ -75,8 +75,24 @@ remain in effect.
 
 ## Install
 
-The plugin is a single file. Drop it into OpenCode's plugin directory and
-restart, or point at it from `opencode.jsonc`.
+The plugin is a single file. The shipped binary can install it itself; otherwise
+drop it into OpenCode's plugin directory and restart, or point at it from
+`opencode.jsonc`.
+
+### One command (preferred, recent builds)
+
+```sh
+codesearch hooks opencode install          # user scope
+codesearch hooks opencode install --project  # this repository only (.opencode/plugins)
+```
+
+The plugin is embedded in the binary, so no source checkout is needed. A rerun
+overwrites the file with the binary's own copy. A user-scope install also
+writes `~/.config/opencode/codesearch.json` when it does not exist — a small
+settings template pinning the enforced guard mode; an existing file is never
+touched, and deleting it falls back to the plugin's built-in defaults.
+
+### Manual copy
 
 ### User scope (applies to every project)
 
@@ -173,16 +189,18 @@ Precedence, lowest to highest:
 
   "guards": {
     // "off" | "nudge" | "prune" | "block" (see the guard section below).
-    "mode": "nudge",
+    "mode": "prune",
     "tools": ["grep", "glob"],
-    // Deny raw shell grep/rg through the bash tool (every mode except "off").
+    // Shell grep through the bash tool: denied in "prune"/"block", a one-time
+    // tip in "nudge". "false" disables it everywhere.
     "bash": true,
     "rescue": true,
     "rescueLimit": 5,
     "rescueTimeoutMs": 3000,
     // Deny-time rebuild wait: when the guard fires while the target repo's
-    // index is mid-rebuild, poll /indexing this long for the rebuild to land
-    // before denying (ms, 0 = deny immediately); past the cap grep opens.
+    // index is mid-rebuild, hold one long-poll /indexing request this long
+    // for the rebuild to land before denying (ms, 0 = deny immediately);
+    // past the cap grep opens.
     // Env: CODESEARCH_PLUGIN_REBUILD_WAIT_MS or CODESEARCH_GREP_GUARD_WAIT_MS.
     "rebuildWaitMs": 120000
   },
@@ -222,7 +240,7 @@ Precedence, lowest to highest:
 | `CODESEARCH_CONFIG` | `~/.config/opencode/codesearch.json` | Config file path. |
 | `CODESEARCH_REPOS_CONFIG` | `$CODESEARCH_HOME/repos.json` (`~/.codesearch` when unset) | Registry path (shared with the hub and the Claude Code hooks). |
 | `CODESEARCH_MCP_SERVER` | `codesearch` | MCP entry name to mirror for URL/token. |
-| `CODESEARCH_PLUGIN_GUARDS` | `nudge` | `off` / `nudge` / `prune` / `block`. |
+| `CODESEARCH_PLUGIN_GUARDS` | `prune` | `off` / `nudge` / `prune` / `block`. |
 | `CODESEARCH_PLUGIN_BASH_GUARD` | `true` | Shell-grep handling through the bash tool (`guards.bash`): a tip in `nudge`, denied in `prune`/`block`, always scoped to the command's own target paths. `0` disables both. |
 | `CODESEARCH_PLUGIN_SCOPE` | `session` | `session` / `message` / `off`. |
 | `CODESEARCH_PLUGIN_RESCUE` | `true` | Zero-hit rescue on/off. |
@@ -258,13 +276,15 @@ A base URL without `/mcp` is normalised by appending it, so pointing
 **covered** directory (one whose path maps to a registered, indexed repo):
 
 - **`off`** — hooks are not even registered. Nothing changes.
-- **`nudge`** (default) — greps work normally. The first successful
+- **`nudge`** — greps work normally. The first successful
   `grep`/`glob` in a session gets a one-line tip appended to its result, and an
   **empty** grep/glob is rescued (below).
-- **`prune`** — `grep` and `glob` are removed from the tool list for covered
-  sessions, so the model must use the codesearch tools. The scope block says
-  so explicitly. Everything else is untouched, and reading/editing files is
-  unaffected.
+- **`prune`** (default) — `grep` and `glob` are removed from the tool list for
+  covered sessions, so the model must use the codesearch tools. The scope block
+  says so explicitly. Everything else is untouched, and reading/editing files
+  is unaffected. The default is enforced on purpose: a machine that installed
+  the plugin but never wrote a settings file must not degrade the guard to
+  prose.
 - **`block`** — `grep`/`glob` calls are denied with a message naming the exact
   `project=` value and the codesearch calls to use instead. Denial happens
   **only** while the hub is confirmed reachable (`/healthz` answered) and the
@@ -275,19 +295,24 @@ A base URL without `/mcp` is normalised by appending it, so pointing
 refresh after a branch switch or file wave keeps `/healthz` green while every
 codesearch call times out, so denying in that exact window deadlocks the
 session — grep is denied exactly when it is the only working tool. Before
-denying, the guard polls `GET /indexing?path=<repo>` (up to
-`guards.rebuildWaitMs`, default 120000 ms): once the rebuild lands the deny
-fires as usual, past the cap grep opens. Older serves without the endpoint
-deny immediately, as before.
+denying, the guard issues ONE long poll, `GET /indexing?path=<repo>&wait=<s>`:
+the hub holds the request until the repo's indexing markers clear (a Notify
+fan-out from the watcher, not a client-side interval) and answers with the
+settled state, so a rebuild costs one request rather than a probe every few
+seconds. The window is `guards.rebuildWaitMs` (default 120000 ms): the deny
+fires as soon as the rebuild lands, and past the cap grep opens. A hub that
+predates `?wait=` answers at once without `waited_ms`, and only then does
+the guard fall back to short probes; a hub without the endpoint at all
+(404) denies immediately, as before.
 
 **Shell-grep closure** (independent of `guards.mode`, kill switch
 `guards.bash: false` / `CODESEARCH_PLUGIN_BASH_GUARD=0`): a bash tool command
-that greps FILES inside an indexed project follows the guard mode. In the
-default `nudge` mode it RUNS and `execute.after` appends the one-time tip
+that greps FILES inside an indexed project follows the guard mode. In
+`nudge` it RUNS and `execute.after` appends the one-time tip
 naming the covering project and the call to use instead: the point is "try
-codesearch first", not "block grep". In `prune` and `block` the command is
-denied — those modes hide or disable the native tools, and the shell would
-otherwise be a trivial bypass.
+codesearch first", not "block grep". In `prune` (the default) and `block` the
+command is denied — those modes hide or disable the native tools, and the
+shell would otherwise be a trivial bypass.
 
 Coverage follows the **command's own target**, not the session directory: the
 guard parses the command into pipeline segments, takes each grep's path
@@ -473,8 +498,9 @@ hub uses.
   `~/.codesearch/repos.json` (or your `CODESEARCH_REPOS_CONFIG`; `CODESEARCH_HOME` relocates the default).
 - **Rescue never fires** — check `guards.rescue`, `guards.tools`, and health
   (`/codesearch-status`). Rescue is skipped while the hub is down.
-- **Block mode too strict** — `guards.mode: "nudge"` (or `prune`) is the
-  intended middle ground. Blocking deliberately requires a live hub.
+- **Prune too strict** — `guards.mode: "nudge"` keeps greps working with a
+  one-time tip, `"off"` disables the guards entirely. Enforcement deliberately
+  requires a live hub and fails open otherwise.
 - **Top-level `scope` tool missing / other plugins conflict** — the tool is
   registered as `codesearch_scope` precisely to avoid generic names.
 - **Remote serve** — set `url` (or `CODESEARCH_SERVER`) and `token` (or

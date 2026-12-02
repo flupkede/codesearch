@@ -696,6 +696,7 @@ async fn group_lexical_search_attributes_each_hit_to_its_repo() {
         project: None,
         group: Some("all".to_string()),
         min_score: None,
+        wait_secs: None,
     };
     let mut alias_roots = std::collections::HashMap::new();
     alias_roots.insert(
@@ -925,6 +926,7 @@ async fn group_search_collapses_family_duplicates_and_backfills() {
         project: None,
         group: Some("all".to_string()),
         min_score: None,
+        wait_secs: None,
     };
     let mut alias_roots = std::collections::HashMap::new();
     alias_roots.insert(
@@ -1021,6 +1023,7 @@ async fn group_search_family_collapse_keeps_ranking_balanced() {
         project: None,
         group: Some("all".to_string()),
         min_score: None,
+        wait_secs: None,
     };
     let aliases = ["alpha", "alpha-wt1", "alpha-wt2", "beta", "gamma"];
     let roots = [&root_a, &root_w1, &root_w2, &root_b, &root_g];
@@ -2690,6 +2693,7 @@ fn build_remote_search_body_forwards_min_score_to_peers() {
         semantic_mode: None,
         filter_path: None,
         min_score: Some(0.42),
+        wait_secs: None,
         regex: None,
         phrase: None,
         file_glob: None,
@@ -2836,6 +2840,7 @@ async fn search_refuses_min_score_in_literal_mode_by_name() {
         semantic_mode: None,
         filter_path: None,
         min_score: Some(0.5),
+        wait_secs: None,
         regex: None,
         phrase: None,
         file_glob: None,
@@ -3832,6 +3837,7 @@ async fn lexical_group_search_degrades_per_repo_when_a_store_is_write_locked() {
         project: None,
         group: Some("all".to_string()),
         min_score: None,
+        wait_secs: None,
     };
     let mut alias_roots = std::collections::HashMap::new();
     alias_roots.insert(
@@ -4055,6 +4061,36 @@ fn test_root_mismatch_warns_only_on_different_project() {
     assert_eq!(super::root_mismatch_in(&[], &cfg, "wt"), None);
 }
 
+#[test]
+fn test_indexing_refresh_warning_names_only_busy_repos() {
+    let busy = ["wt2"];
+    let is_indexing = |alias: &str| busy.contains(&alias);
+    let idle: Vec<String> = vec!["main".to_string(), "wt1".to_string()];
+
+    // Idle project → no warning.
+    assert_eq!(
+        super::indexing_refresh_warning(Some("main"), None, is_indexing),
+        None
+    );
+    // Busy project → warning names it.
+    let w = super::indexing_refresh_warning(Some("wt2"), None, is_indexing)
+        .expect("busy project must warn");
+    assert!(w.contains("wt2"), "got: {w}");
+    assert!(w.contains("refresh"), "got: {w}");
+    // Group fan-out: only the busy aliases are named, deduplicated when the
+    // explicit project is also in the store list.
+    let mixed: Vec<String> = vec!["main".to_string(), "wt2".to_string()];
+    let w = super::indexing_refresh_warning(Some("wt2"), Some(&mixed), is_indexing)
+        .expect("busy group member must warn");
+    assert_eq!(w.matches("wt2").count(), 1, "got: {w}");
+    assert!(!w.contains("main"), "got: {w}");
+    // Nothing queried → no warning.
+    assert_eq!(
+        super::indexing_refresh_warning(None, Some(&idle), is_indexing),
+        None
+    );
+}
+
 // === cwd-based scoping (remote-MCP worktree safety) ===
 
 #[test]
@@ -4087,4 +4123,119 @@ fn test_extract_tool_cwd() {
     );
     args.insert("cwd".into(), serde_json::json!("   "));
     assert_eq!(super::extract_tool_cwd(&Some(args)), None);
+}
+
+// ─── First-build wait state (semantic search wait_secs) ────────────────
+
+#[test]
+fn is_index_not_built_matches_the_nested_store_error_only() {
+    // The store's error arrives wrapped in .context(...) chains — the
+    // classifier must see through the wrapper (equality on the shared
+    // leaf constant), and nothing else.
+    let wrapped = anyhow::anyhow!(crate::vectordb::INDEX_NOT_BUILT_MSG)
+        .context("Error searching vector store");
+    assert!(
+        super::search::is_index_not_built(&wrapped),
+        "the wrapped store error must classify as first-build-in-progress"
+    );
+    assert!(
+        !super::search::is_index_not_built(&anyhow::anyhow!(
+            "Index not built. Call build_index() after inserting chunks ."
+        )),
+        "a near-identical message must not classify — the match is exact"
+    );
+    assert!(
+        !super::search::is_index_not_built(&anyhow::anyhow!("Index not ready")),
+        "a similar-but-different message must not classify"
+    );
+    assert!(
+        !super::search::is_index_not_built(&anyhow::anyhow!("Error searching vector store")),
+        "an outer wrapper without the store cause must not classify"
+    );
+    // The multi fan-out stringifies failures with {e:#} — the str twin must
+    // see through the same rendered chain.
+    let chain = format!(
+        "Error searching vector store: {}",
+        crate::vectordb::INDEX_NOT_BUILT_MSG
+    );
+    assert!(
+        super::search::is_index_not_built_str(&chain),
+        "the rendered chain must classify as first-build-in-progress"
+    );
+    assert!(
+        !super::search::is_index_not_built_str("Error searching vector store"),
+        "a wrapper-only string must not classify"
+    );
+}
+
+#[test]
+fn first_build_pending_answers_per_mode() {
+    use super::search::FirstBuildPending;
+
+    // semantic: the whole answer, naming the alias, the wait parameter and
+    // the literal fallback — an agent must be able to act on it, and a
+    // mode-string typo here is exactly the regression this pins.
+    let FirstBuildPending::SemanticMessage(msg) =
+        super::search::first_build_pending("semantic", "acme.wt3")
+    else {
+        panic!("semantic mode must answer with the pending message");
+    };
+    for needle in [
+        "acme.wt3",
+        "first build",
+        "wait_secs",
+        "mode=\"literal\"",
+        "not an error",
+    ] {
+        assert!(
+            msg.contains(needle),
+            "message must mention '{needle}': {msg}"
+        );
+    }
+
+    // A group renders several pending repos in one message.
+    let FirstBuildPending::SemanticMessage(group_msg) =
+        super::search::first_build_pending("semantic", "acme.wt1', 'acme.wt3")
+    else {
+        panic!("group pending must answer with the message");
+    };
+    assert!(
+        group_msg.contains("acme.wt1', 'acme.wt3"),
+        "group message must name every pending repo: {group_msg}"
+    );
+
+    // hybrid/auto: the FTS half still answers; the warning explains why.
+    for mode in ["hybrid", "auto"] {
+        let FirstBuildPending::HybridWarning(warning) =
+            super::search::first_build_pending(mode, "acme.wt3")
+        else {
+            panic!("mode '{mode}' must warn and keep FTS, not answer with the message");
+        };
+        assert!(
+            warning.contains("acme.wt3") && warning.contains("FTS-only"),
+            "warning for '{mode}' must name the repo and the FTS-only shape: {warning}"
+        );
+    }
+
+    // No alias resolved (unroutable edge): still actionable, never a panic.
+    let FirstBuildPending::HybridWarning(warning) =
+        super::search::first_build_pending("hybrid", "this repo")
+    else {
+        panic!("alias-less hybrid must still warn");
+    };
+    assert!(warning.contains("this repo"), "{warning}");
+}
+
+#[test]
+fn search_requests_parse_wait_secs_optionally() {
+    let req: super::types::SemanticSearchRequest =
+        serde_json::from_str(r#"{"query":"q","wait_secs":45}"#).unwrap();
+    assert_eq!(req.wait_secs, Some(45));
+    // Absent stays None — the pre-parameter behaviour is the default.
+    let req: super::types::SemanticSearchRequest =
+        serde_json::from_str(r#"{"query":"q"}"#).unwrap();
+    assert_eq!(req.wait_secs, None);
+    let req: super::types::SearchRequest =
+        serde_json::from_str(r#"{"query":"q","wait_secs":120}"#).unwrap();
+    assert_eq!(req.wait_secs, Some(120));
 }

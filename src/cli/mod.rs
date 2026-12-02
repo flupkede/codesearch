@@ -252,6 +252,41 @@ pub enum HookCommands {
         #[command(subcommand)]
         command: HookClaudeCommands,
     },
+    /// Manage the OpenCode integration (the auto-loaded TS plugin)
+    #[command(name = "opencode")]
+    OpenCode {
+        #[command(subcommand)]
+        command: HookOpenCodeCommands,
+    },
+    /// Native edit-guard PreToolUse hook: read the Claude Code event JSON
+    /// on stdin, emit the deny decision when the edit needs a codesearch
+    /// consultation (silent allow otherwise; always exits 0 — fail-open).
+    /// Runs in-process: one process per call, no shell, no script files.
+    #[command(name = "edit-guard")]
+    EditGuard,
+
+    /// Native edit-guard-post PostToolUse companion: record the
+    /// "codesearch consulted" markers the edit-guard reads. Emits nothing;
+    /// always exits 0.
+    #[command(name = "edit-guard-post")]
+    EditGuardPost,
+
+    /// Native grep-guard PreToolUse hook: deny Grep/Bash-grep against a
+    /// covered, LIVE repo (codesearch-first); auto-allow when the serve hub
+    /// is down or the index is mid-rebuild past the wait cap.
+    #[command(name = "grep-guard")]
+    GrepGuard,
+
+    /// Native web-guard PreToolUse hook: steer the first WebSearch/WebFetch
+    /// about a mounted product to the codesearch doc mount; one steer per
+    /// mount per 5-minute window.
+    #[command(name = "web-guard")]
+    WebGuard,
+
+    /// Native subagent-preamble PreToolUse hook: inject a codesearch-first
+    /// preamble into Agent prompts (never blocks, only rewrites).
+    #[command(name = "subagent-preamble")]
+    SubagentPreamble,
 }
 
 /// `hooks git` subcommands.
@@ -271,6 +306,17 @@ pub enum HookClaudeCommands {
     /// Install the Claude Code PreToolUse guard hooks (codesearch-first) into settings.json
     Install {
         /// Install into the project's ./.claude instead of the user-level ~/.claude
+        #[arg(long)]
+        project: bool,
+    },
+}
+
+/// `hooks opencode` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum HookOpenCodeCommands {
+    /// Install the OpenCode plugin (codesearch.ts) into the auto-loaded plugins dir
+    Install {
+        /// Install into the project's ./.opencode instead of the user-level ~/.config/opencode
         #[arg(long)]
         project: bool,
     },
@@ -673,7 +719,9 @@ async fn trigger_symbol_reindex_via_api(alias: &str, force: bool) -> Result<()> 
 
     let base = serve_base_url();
     let url = if force {
-        format!("{base}{REPO_REINDEX_PATH_PREFIX}{alias}{REPO_REINDEX_PATH_SUFFIX}?force=true&symbols=true")
+        format!(
+            "{base}{REPO_REINDEX_PATH_PREFIX}{alias}{REPO_REINDEX_PATH_SUFFIX}?force=true&symbols=true"
+        )
     } else {
         format!("{base}{REPO_REINDEX_PATH_PREFIX}{alias}{REPO_REINDEX_PATH_SUFFIX}?symbols=true")
     };
@@ -1507,6 +1555,33 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
                     claude_hooks::run_claude_install(project)
                 }
             },
+            HookCommands::OpenCode { command } => match command {
+                HookOpenCodeCommands::Install { project } => {
+                    opencode_hooks::run_opencode_install(project)
+                }
+            },
+            // Native guard hooks: never exit non-zero, so the arms swallow
+            // everything and return Ok.
+            HookCommands::EditGuard => {
+                crate::cli::hook_guard::run_edit_guard();
+                Ok(())
+            }
+            HookCommands::EditGuardPost => {
+                crate::cli::hook_guard::run_edit_guard_post();
+                Ok(())
+            }
+            HookCommands::GrepGuard => {
+                crate::cli::hook_guard::run_grep_guard().await;
+                Ok(())
+            }
+            HookCommands::WebGuard => {
+                crate::cli::hook_guard::run_web_guard();
+                Ok(())
+            }
+            HookCommands::SubagentPreamble => {
+                crate::cli::hook_guard::run_subagent_preamble();
+                Ok(())
+            }
         },
     }
 }
@@ -2007,7 +2082,9 @@ fn codesearch_hook_block() -> String {
 # flag 0 and must not re-register (it changes no repo location, just wastes a POST).
 # Throwaway checkouts under the OS temp dir are skipped entirely: they are test
 # fixtures / scratch worktrees of unrelated suites, and registering them fills
-# repos.json with aliases whose directory dies with the run.
+# repos.json with aliases whose directory dies with the run. Hidden-folder path
+# segments (.opencode/… agent worktrees, CI scratch) are skipped for the same
+# reason: a dotted component is never a repo root the user wants indexed.
 __cs_home="${CODESEARCH_HOME:-$HOME/.codesearch}"
 if [ "$3" = "1" ] && [ -f "$__cs_home/serve_url" ]; then
     __cs_url=$(cat "$__cs_home/serve_url")
@@ -2018,6 +2095,13 @@ if [ "$3" = "1" ] && [ -f "$__cs_home/serve_url" ]; then
         __cs_path=$(pwd -W 2>/dev/null || pwd)
         __cs_tmp_hit=0
         __cs_p_lc=$(printf '%s' "$__cs_path" | tr '[:upper:]' '[:lower:]' | sed 's|\\|/|g; s|/*$||')
+        # Hidden-folder segment anywhere in the path: throwaway tree, skip.
+        # `.` is case-insensitive so the lowercased path suffices; the 8.3
+        # short form cannot preserve a leading dot — the long form is exact.
+        __cs_hidden=0
+        case "$__cs_p_lc" in
+            */.*|.*) __cs_hidden=1 ;;
+        esac
         # Native-spawned git hands us an 8.3 short TEMP (C:\...\DEVELT~1\...) that
         # can never prefix-match the long checkout path, so a second comparison
         # in 8.3 short form (cygpath -m -d) closes that gap. cygpath is absent
@@ -2043,7 +2127,7 @@ if [ "$3" = "1" ] && [ -f "$__cs_home/serve_url" ]; then
                 "$__cs_d" | "$__cs_d"/*) __cs_tmp_hit=1 ;;
             esac
         fi
-        if [ "$__cs_tmp_hit" = "0" ]; then
+        if [ "$__cs_tmp_hit" = "0" ] && [ "$__cs_hidden" = "0" ]; then
             # JSON-escape backslashes, then double quotes (POSIX sed: sh + bash).
             __cs_path=$(printf '%s' "$__cs_path" | sed 's/\\/\\\\/g; s/"/\\"/g')
             curl -s -X POST "$__cs_url/repos" \
@@ -2292,7 +2376,7 @@ pub(crate) fn refresh_codesearch_post_checkout_hook(
         None => {
             return HookRefreshOutcome::Failed(
                 "managed markers present but the region could not be located".to_string(),
-            )
+            );
         }
     };
     if updated == existing {
@@ -2307,6 +2391,8 @@ pub(crate) fn refresh_codesearch_post_checkout_hook(
 
 pub mod claude_hooks;
 pub mod doctor;
+pub mod hook_guard;
+pub mod opencode_hooks;
 pub mod setup;
 
 #[cfg(test)]
@@ -2368,6 +2454,32 @@ mod tests {
         assert!(
             guard_pos < curl_pos,
             "temp-dir check must run before the POST"
+        );
+    }
+
+    #[test]
+    fn test_hook_block_skips_hidden_folder_checkouts() {
+        let block = codesearch_hook_block();
+        // A checkout under a hidden folder (.opencode/worktrees/…, CI scratch)
+        // is a throwaway tree: it must never reach the POST.
+        assert!(
+            block.contains("__cs_hidden"),
+            "hook must compute a hidden-folder hit flag"
+        );
+        assert!(
+            block.contains("*/.*"),
+            "the pattern must match a dotted path component anywhere"
+        );
+        assert!(
+            block.contains("[ \"$__cs_hidden\" = \"0\" ]"),
+            "the POST must be gated on the hidden-folder check"
+        );
+        // The check must run before the POST it gates.
+        let guard_pos = block.find("__cs_hidden").expect("guard present");
+        let curl_pos = block.find("curl -s -X POST").expect("POST present");
+        assert!(
+            guard_pos < curl_pos,
+            "hidden-folder check must run before the POST"
         );
     }
 

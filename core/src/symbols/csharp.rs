@@ -26,7 +26,11 @@
 //! - Merges the result: updates symbols and positions for affected files only;
 //!   symbols from other projects are preserved.
 //! - Rebuilds `scip_simple_names` from all current `scip_symbols` entries.
-//! - Clears `scip_ref_cache`; references then resolve lazily on demand.
+//! - Drops only the `scip_ref_cache` entries the changed files can affect
+//!   (see `stale_ref_cache_keys`); those resolve lazily on demand.
+//! - Applies the edit to the resident workspace in place before that commit,
+//!   evicting it instead when the helper cannot. Only paths `csharp_relevance`
+//!   accepts reach it; a change set with none runs no rebuild at all.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -42,6 +46,8 @@ use heed::types::{Bytes, Str};
 use heed::Database;
 use serde::{Deserialize, Serialize};
 
+use super::helper_gate::{self, HelperPurpose};
+use super::resident::{UpdateOutcome, WorkspacePool};
 use super::scip_parse;
 use super::{ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, SymbolReference};
 
@@ -584,6 +590,190 @@ pub(crate) fn extract_simple_name(scip_symbol: &str) -> String {
         .to_string()
 }
 
+// ── Files-rebuild ref-cache invalidation ───────────────────────────
+
+/// Simple names of members whose call sites name the containing type
+/// instead (`new Foo()`, `a + b`).
+const INSTANCE_CTOR_SIMPLE_NAME: &str = "ctor";
+const CTOR_SIMPLE_NAMES: &[&str] = &[INSTANCE_CTOR_SIMPLE_NAME, "cctor"];
+const OPERATOR_SIMPLE_NAME_PREFIX: &str = "op_";
+/// `[Foo]` binds `FooAttribute`'s constructor.
+const ATTRIBUTE_TYPE_SUFFIX: &str = "Attribute";
+/// Members the compiler calls with no identifier at the call site (`using`,
+/// `foreach`, `await`, collection initializers, deconstruction, indexers).
+const IMPLICIT_PATTERN_MEMBER_NAMES: &[&str] = &[
+    "Dispose",
+    "DisposeAsync",
+    "GetEnumerator",
+    "GetAsyncEnumerator",
+    "MoveNext",
+    "MoveNextAsync",
+    "Current",
+    "GetAwaiter",
+    "GetResult",
+    "IsCompleted",
+    "Add",
+    "Deconstruct",
+    "Item",
+    "get_Item",
+    "set_Item",
+];
+/// A target-typed `new()` names no type.
+const TARGET_TYPED_NEW_LITERAL: &str = "new(";
+
+/// The identifiers an edit must contain (any one) to change `key`'s references.
+fn ref_cache_match_names(key: &str) -> Vec<String> {
+    let simple = extract_simple_name(key);
+    let is_ctor = CTOR_SIMPLE_NAMES.contains(&simple.as_str());
+    if !is_ctor && !simple.starts_with(OPERATOR_SIMPLE_NAME_PREFIX) {
+        return vec![simple];
+    }
+    let member_head = key.split('(').next().unwrap_or(key);
+    let owner = match member_head.rfind('#') {
+        Some(hash) => extract_simple_name(&key[..=hash]),
+        None => simple,
+    };
+    let mut names = Vec::with_capacity(2);
+    if is_ctor {
+        if let Some(bare) = owner
+            .strip_suffix(ATTRIBUTE_TYPE_SUFFIX)
+            .filter(|bare| !bare.is_empty())
+        {
+            names.push(bare.to_string());
+        }
+    }
+    names.push(owner);
+    names
+}
+
+/// Whether an edit of any changed file may add or drop a call site of `key`
+/// that no identifier of the key marks.
+fn ref_cache_key_used_implicitly(key: &str, any_change: bool, target_typed_new: bool) -> bool {
+    let simple = extract_simple_name(key);
+    (any_change
+        && (IMPLICIT_PATTERN_MEMBER_NAMES.contains(&simple.as_str())
+            || simple.starts_with(OPERATOR_SIMPLE_NAME_PREFIX)))
+        || (target_typed_new && simple == INSTANCE_CTOR_SIMPLE_NAME)
+}
+
+/// What the changed files' current content says about what they may reference.
+struct ChangedText {
+    /// `[A-Za-z_][A-Za-z0-9_]*` tokens.
+    tokens: HashSet<String>,
+    target_typed_new: bool,
+}
+
+/// `None` when a changed file is unreadable — nothing then bounds what it
+/// references.
+fn changed_file_tokens(repo_path: &Path, changed: &[PathBuf]) -> Option<ChangedText> {
+    let mut tokens = HashSet::new();
+    let mut target_typed_new = false;
+    for file in changed {
+        let path = repo_path.join(file);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(
+                    "changed file {} unreadable ({e}) — clearing the whole reference cache",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        target_typed_new |= text.contains(TARGET_TYPED_NEW_LITERAL);
+        tokens.extend(
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(|t| t.trim_start_matches(|c: char| c.is_ascii_digit()))
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        );
+    }
+    Some(ChangedText {
+        tokens,
+        target_typed_new,
+    })
+}
+
+/// `scip_ref_cache` keys a `Files` rebuild may have made stale: defined in a
+/// `touched` file (`scip_symbols` before the merge, or the new index), a
+/// cached reference in one, named in `text` — the rule that catches a
+/// symbol GAINING a reference from the edit — or used without being named.
+/// Paths compare in [`crate::cache::storage_key`] form.
+fn stale_ref_cache_keys(
+    ref_cache_db: &Database<'static, Str, Bytes>,
+    symbols_db: &Database<'static, Str, Bytes>,
+    wtxn: &heed::RwTxn<'_>,
+    index: &scip_parse::ScipIndex,
+    repo_path: &Path,
+    touched: &HashSet<String>,
+    text: &ChangedText,
+) -> Result<Vec<String>> {
+    let in_touched = |file: &Path| touched.contains(&crate::cache::storage_key(file, repo_path));
+    let mut stale = Vec::new();
+    for entry in ref_cache_db.iter(wtxn)? {
+        let (key, cached) = entry?;
+        let named = ref_cache_match_names(key)
+            .iter()
+            .any(|name| text.tokens.contains(name))
+            || ref_cache_key_used_implicitly(key, !touched.is_empty(), text.target_typed_new);
+        let defined_in_new_index = || {
+            index.get(key).is_some_and(|defs| {
+                defs.iter()
+                    .any(|d| d.kind == "definition" && in_touched(&d.file))
+            })
+        };
+        // An undecodable entry is a cache miss anyway: drop it.
+        let referenced_from_touched = || match deserialize_refs(cached) {
+            Ok(refs) => refs.iter().any(|r| in_touched(&r.file)),
+            Err(_) => true,
+        };
+        let is_stale = named
+            || defined_in_new_index()
+            || referenced_from_touched()
+            || match symbols_db.get(wtxn, key)? {
+                Some(defs) => deserialize_refs(defs).is_ok_and(|defs| {
+                    defs.iter()
+                        .any(|d| d.kind == "definition" && in_touched(&d.file))
+                }),
+                None => false,
+            };
+        if is_stale {
+            stale.push(key.to_string());
+        }
+    }
+    Ok(stale)
+}
+
+/// What the resident workspace can do with one changed path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relevance {
+    /// Applied in place by the helper's `update`.
+    Send,
+    /// Project-graph file: only a workspace reload absorbs it.
+    ReloadDirectly,
+    /// Irrelevant to C# — the helper answers needs-reload for unknown
+    /// non-source paths, so it must never see these.
+    Ignore,
+}
+
+pub(crate) fn csharp_relevance(path: &Path) -> Relevance {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let has_suffix = |suffixes: &[&str]| suffixes.iter().any(|s| name.ends_with(s));
+    if has_suffix(crate::constants::CSHARP_RESIDENT_RELOAD_SUFFIXES)
+        || crate::constants::CSHARP_RESIDENT_RELOAD_FILES.contains(&name.as_str())
+    {
+        Relevance::ReloadDirectly
+    } else if has_suffix(crate::constants::CSHARP_RESIDENT_SEND_SUFFIXES) {
+        Relevance::Send
+    } else {
+        Relevance::Ignore
+    }
+}
+
 // ── CSharpSymbolIndexer ───────────────────────────────────────────
 
 /// C# adapter: locates the Roslyn helper, invokes it, parses SCIP, stores
@@ -594,6 +784,7 @@ pub struct CSharpSymbolIndexer {
     /// `Some(None)` = attempted, helper not found.
     /// `Some(Some(path))` = found at given path.
     helper_path: std::sync::Mutex<Option<Option<PathBuf>>>,
+    pool: &'static WorkspacePool,
 }
 
 impl Default for CSharpSymbolIndexer {
@@ -661,6 +852,15 @@ impl CSharpSymbolIndexer {
     pub fn new() -> Self {
         Self {
             helper_path: std::sync::Mutex::new(None),
+            pool: &super::resident::WORKSPACE_POOL,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pool(pool: &'static WorkspacePool) -> Self {
+        Self {
+            helper_path: std::sync::Mutex::new(None),
+            pool,
         }
     }
 
@@ -870,12 +1070,15 @@ impl CSharpSymbolIndexer {
         }
     }
 
-    /// Find the solution file in a repo directory.
-    fn find_solution(repo_path: &Path) -> Option<PathBuf> {
+    /// Find the solution file in a repo directory. Never the helper's own
+    /// transient filtered solutions — see [`is_transient_filtered_solution`].
+    pub(crate) fn find_solution(repo_path: &Path) -> Option<PathBuf> {
         if let Ok(entries) = std::fs::read_dir(repo_path) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("sln") {
+                if path.extension().and_then(|e| e.to_str()) == Some("sln")
+                    && !is_transient_filtered_solution(&path)
+                {
                     return Some(path);
                 }
             }
@@ -917,6 +1120,66 @@ impl CSharpSymbolIndexer {
     /// guard.
     fn open_scip_env(&self, db_path: &Path) -> Result<Arc<TrackedEnv>> {
         crate::symbols::get_shared_scip_env(db_path)
+    }
+
+    /// Apply an incremental edit to the resident workspace for `solution`
+    /// in place; only C#-relevant paths reach it. A project-graph path evicts
+    /// without an update; every update outcome but applied or not-resident
+    /// evicts too.
+    fn refresh_resident(
+        &self,
+        solution: &Path,
+        repo_path: &Path,
+        changed: &[PathBuf],
+        deleted: &[PathBuf],
+    ) {
+        let absolute = |p: &PathBuf| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                repo_path.join(p)
+            }
+        };
+        let (mut send_changed, mut send_deleted) = (Vec::new(), Vec::new());
+        let mut reload_path = None;
+        for (paths, send) in [(changed, &mut send_changed), (deleted, &mut send_deleted)] {
+            for path in paths {
+                match csharp_relevance(path) {
+                    Relevance::Send => send.push(absolute(path)),
+                    Relevance::ReloadDirectly => {
+                        reload_path.get_or_insert(path);
+                    }
+                    Relevance::Ignore => {}
+                }
+            }
+        }
+        let timeout = super::resident::resident_update_timeout();
+        let reason = match reload_path {
+            Some(path) => format!("needs-reload: {}", path.display()),
+            None if send_changed.is_empty() && send_deleted.is_empty() => return,
+            None => match self
+                .pool
+                .update(solution, &send_changed, &send_deleted, timeout)
+            {
+                Ok(UpdateOutcome::Applied(n)) => {
+                    tracing::debug!(
+                        "resident workspace for '{}' updated in place ({} documents)",
+                        solution.display(),
+                        n
+                    );
+                    return;
+                }
+                Ok(UpdateOutcome::NotResident) => return,
+                Ok(UpdateOutcome::NeedsReload(reason)) => reason,
+                Err(e) => format!("{e:#}"),
+            },
+        };
+        tracing::info!(
+            "resident workspace for '{}' evicted: {}",
+            solution.display(),
+            reason
+        );
+        self.pool.evict(solution);
     }
 
     // ── Helper invocation ──────────────────────────────────────────
@@ -1339,59 +1602,65 @@ impl CSharpSymbolIndexer {
         // death, eviction race) — correctness never depends on residency.
         // Both paths carry completeness warnings; a partial answer must be
         // cached AS partial, never as a complete one.
-        let (lazy_refs, lazy_warnings): (Vec<StoredReference>, Vec<String>) =
-            match crate::symbols::resident::WORKSPACE_POOL.find_refs(&helper, &solution, canonical)
-            {
-                Ok(resident) => (
-                    resident
-                        .references
-                        .into_iter()
-                        .map(|r| StoredReference {
-                            file: r.file,
-                            start_line: r.start_line,
-                            end_line: r.end_line,
-                            kind: r.kind,
-                        })
-                        .collect(),
-                    resident.warnings,
-                ),
-                Err(e) => {
-                    tracing::warn!(
-                        "resident helper unavailable ({e:#}); falling back to one-shot \
+        let (lazy_refs, lazy_warnings): (Vec<StoredReference>, Vec<String>) = match self
+            .pool
+            .find_refs(&helper, &solution, &repo_path, canonical)
+        {
+            Ok(resident) => (
+                resident
+                    .references
+                    .into_iter()
+                    .map(|r| StoredReference {
+                        file: r.file,
+                        start_line: r.start_line,
+                        end_line: r.end_line,
+                        kind: r.kind,
+                    })
+                    .collect(),
+                resident.warnings,
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    "resident helper unavailable ({e:#}); falling back to one-shot \
                          find-refs for '{}'",
-                        canonical
-                    );
-                    match self.invoke_find_refs_helper(&helper, &solution, canonical) {
-                        Ok(pair) => pair,
-                        Err(e) if is_restore_pending(&e) => {
-                            // Restore in flight: answer from what LMDB
-                            // already has (definitions only), persist the
-                            // honesty warning on the per-symbol channel
-                            // find_impact already reads, and cache NOTHING —
-                            // the next lookup after restore finishes misses
-                            // the cache, resolves properly and replaces the
-                            // warning (issue #225).
-                            {
-                                let warnings_db =
-                                    open_named_db::<Str, Bytes>(&env, SCIP_REF_WARNINGS_DB_NAME)?
-                                        .ok_or_else(|| {
+                    canonical
+                );
+                let one_shot = helper_gate::global()
+                    .acquire(HelperPurpose::FindRefs, &repo_path)
+                    .and_then(|_permit| {
+                        self.invoke_find_refs_helper(&helper, &solution, canonical)
+                    });
+                match one_shot {
+                    Ok(pair) => pair,
+                    Err(e) if is_restore_pending(&e) => {
+                        // Restore in flight: answer from what LMDB
+                        // already has (definitions only), persist the
+                        // honesty warning on the per-symbol channel
+                        // find_impact already reads, and cache NOTHING —
+                        // the next lookup after restore finishes misses
+                        // the cache, resolves properly and replaces the
+                        // warning (issue #225).
+                        {
+                            let warnings_db =
+                                open_named_db::<Str, Bytes>(&env, SCIP_REF_WARNINGS_DB_NAME)?
+                                    .ok_or_else(|| {
                                         anyhow::anyhow!("scip_ref_warnings database not found")
                                     })?;
-                                let mut wtxn = env.write_txn()?;
-                                store_ref_warnings(
-                                    &warnings_db,
-                                    &mut wtxn,
-                                    canonical,
-                                    &[RESTORE_PENDING_REF_WARNING.to_string()],
-                                )?;
-                                wtxn.commit()?;
-                            }
-                            return Ok(all_stored.into_iter().map(stored_to_symbol_ref).collect());
+                            let mut wtxn = env.write_txn()?;
+                            store_ref_warnings(
+                                &warnings_db,
+                                &mut wtxn,
+                                canonical,
+                                &[RESTORE_PENDING_REF_WARNING.to_string()],
+                            )?;
+                            wtxn.commit()?;
                         }
-                        Err(e) => return Err(e),
+                        return Ok(all_stored.into_iter().map(stored_to_symbol_ref).collect());
                     }
+                    Err(e) => return Err(e),
                 }
-            };
+            }
+        };
 
         // A real resolution proves assets are fresh again: lift the
         // index-level pending flag if this lookup had set it.
@@ -1459,6 +1728,19 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         db_path: &Path,
         scope: RebuildScope,
     ) -> Result<RebuildSummary> {
+        if let RebuildScope::Files { changed, deleted } = &scope {
+            let mut paths = changed.iter().chain(deleted).peekable();
+            if paths.peek().is_some() && paths.all(|p| csharp_relevance(p) == Relevance::Ignore) {
+                tracing::debug!("Files rebuild skipped: no change is relevant to C#");
+                return Ok(RebuildSummary {
+                    symbols_indexed: 0,
+                    references_stored: 0,
+                    duration_ms: 0,
+                    index_warnings: Vec::new(),
+                });
+            }
+        }
+
         let helper = self.detect_helper().ok_or_else(|| {
             anyhow::anyhow!(
                 "scip-csharp helper not found. Install the -with-csharp release variant \
@@ -1473,33 +1755,34 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         // `is_incremental` true → RebuildScope::Files → merge, not replace.
         // Also extract `deleted_for_cleanup`: paths absent from the new index that must
         // still be purged from LMDB (files deleted on disk since last rebuild).
-        let (solution, project, is_incremental, deleted_for_cleanup) = match scope {
-            RebuildScope::Full => {
-                let sln = Self::find_solution(repo_path).ok_or_else(|| {
-                    anyhow::anyhow!("No .sln file found in {}", repo_path.display())
-                })?;
-                (sln, None, false, vec![])
-            }
-            RebuildScope::Project(csproj) => {
-                let sln = Self::find_solution(repo_path).unwrap_or_else(|| csproj.clone());
-                (sln, Some(csproj), false, vec![])
-            }
-            RebuildScope::Files { changed, deleted } => {
-                if let Some(first_file) = changed.first() {
-                    let csproj = Self::find_csproj_for_file(repo_path, first_file)
-                        .unwrap_or_else(|| first_file.clone());
-                    let sln = Self::find_solution(repo_path).unwrap_or_else(|| csproj.clone());
-                    // Normalise deleted paths to forward-slash strings for LMDB key comparison.
-                    let deleted_norm: Vec<String> = deleted
-                        .iter()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .collect();
-                    (sln, Some(csproj), true, deleted_norm) // ← incremental merge
-                } else {
-                    bail!("RebuildScope::Files has no changed files");
+        let (solution, project, is_incremental, changed_files, deleted_files, deleted_for_cleanup) =
+            match scope {
+                RebuildScope::Full => {
+                    let sln = Self::find_solution(repo_path).ok_or_else(|| {
+                        anyhow::anyhow!("No .sln file found in {}", repo_path.display())
+                    })?;
+                    (sln, None, false, vec![], vec![], vec![])
                 }
-            }
-        };
+                RebuildScope::Project(csproj) => {
+                    let sln = Self::find_solution(repo_path).unwrap_or_else(|| csproj.clone());
+                    (sln, Some(csproj), false, vec![], vec![], vec![])
+                }
+                RebuildScope::Files { changed, deleted } => {
+                    if let Some(first_file) = changed.first() {
+                        let csproj = Self::find_csproj_for_file(repo_path, first_file)
+                            .unwrap_or_else(|| first_file.clone());
+                        let sln = Self::find_solution(repo_path).unwrap_or_else(|| csproj.clone());
+                        // Watcher paths are absolute; LMDB keys are repo-relative.
+                        let deleted_norm: Vec<String> = deleted
+                            .iter()
+                            .map(|p| crate::cache::storage_key(p, repo_path))
+                            .collect();
+                        (sln, Some(csproj), true, changed, deleted, deleted_norm)
+                    } else {
+                        bail!("RebuildScope::Files has no changed files");
+                    }
+                }
+            };
 
         // Create temp file for SCIP output
         let temp_dir = std::env::temp_dir().join("codesearch-scip");
@@ -1525,7 +1808,13 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         let mut attempts: u32 = 0;
         let mut marked_pending = false;
         let raw_index_warnings = loop {
-            match self.invoke_index_helper(&helper, &solution, &output_path, project.as_deref()) {
+            // Per attempt: the slot must not be held through the backoff sleep.
+            let attempt = helper_gate::global()
+                .acquire(HelperPurpose::Rebuild, repo_path)
+                .and_then(|_permit| {
+                    self.invoke_index_helper(&helper, &solution, &output_path, project.as_deref())
+                });
+            match attempt {
                 Ok(raw) => {
                     if marked_pending {
                         restore_pending_flag_clear(db_path);
@@ -1607,6 +1896,24 @@ impl SymbolIndexer for CSharpSymbolIndexer {
             )
         };
 
+        // Read before the write txn: file I/O must not hold the LMDB writer.
+        let changed_text = if is_incremental {
+            changed_file_tokens(repo_path, &changed_files)
+        } else {
+            None
+        };
+        let touched_files: HashSet<String> = changed_files
+            .iter()
+            .map(|p| crate::cache::storage_key(p, repo_path))
+            .chain(deleted_for_cleanup.iter().cloned())
+            .collect();
+
+        // Before the commit that drops stale ref-cache keys: a lookup missing
+        // the cache after it must not be answered from pre-edit text.
+        if is_incremental {
+            self.refresh_resident(&solution, repo_path, &changed_files, &deleted_files);
+        }
+
         // Open LMDB (all named DBs pre-created by open_scip_env)
         let env = self.open_scip_env(db_path)?;
 
@@ -1649,6 +1956,7 @@ impl SymbolIndexer for CSharpSymbolIndexer {
             positions_db.clear(&mut wtxn)?;
             simple_names_db.clear(&mut wtxn)?;
             ref_cache_db.clear(&mut wtxn)?;
+            ref_warnings_db.clear(&mut wtxn)?;
         } else {
             // ── Incremental merge (Opt 3) ──────────────────────────
             tracing::debug!(
@@ -1657,17 +1965,32 @@ impl SymbolIndexer for CSharpSymbolIndexer {
                 affected_files
             );
 
-            // A cache HIT short-circuits find_refs entirely (no helper call,
-            // no fresh resolution — see find_refs_for_canonical_key), so an
-            // entry cached before this change would keep replaying its old
-            // answer forever even with the resident workspace now evicted
-            // fresh below. Which existing symbols gained/lost a reference
-            // FROM inside the affected files is exactly what Roslyn is
-            // needed to answer — not knowable from the file list alone — so
-            // there is no cheaper correct scope than the whole cache. It is
-            // a pure derived artifact (rebuilt lazily, one helper call per
-            // symbol on next lookup): safe to drop, unlike scip_symbols.
-            ref_cache_db.clear(&mut wtxn)?;
+            // A cache HIT short-circuits find_refs (see
+            // find_refs_for_canonical_key), so a stale entry would replay
+            // forever. Runs before the purge and merge below so `symbols_db`
+            // still holds the pre-merge definition sites.
+            match &changed_text {
+                Some(text) => {
+                    let stale = stale_ref_cache_keys(
+                        &ref_cache_db,
+                        &symbols_db,
+                        &wtxn,
+                        &index,
+                        repo_path,
+                        &touched_files,
+                        text,
+                    )?;
+                    for key in &stale {
+                        ref_cache_db.delete(&mut wtxn, key.as_str())?;
+                        ref_warnings_db.delete(&mut wtxn, key.as_str())?;
+                    }
+                    tracing::debug!("Incremental: invalidated {} ref-cache key(s)", stale.len());
+                }
+                None => {
+                    ref_cache_db.clear(&mut wtxn)?;
+                    ref_warnings_db.clear(&mut wtxn)?;
+                }
+            }
 
             // Step 1: Collect stale symbol keys from the position index (reverse map
             // file:line → [symbol_keys]). This tells us exactly which scip_symbols
@@ -1737,23 +2060,8 @@ impl SymbolIndexer for CSharpSymbolIndexer {
                 purge_count
             );
 
-            // The old selective invalidation here (definition-site + a
-            // reference-site scan of cached entries) only ever purged a
-            // symbol whose EXISTING cached reference list already pointed
-            // at an affected file. It could never catch the opposite case —
-            // an unrelated, already-cached symbol gaining a brand-new
-            // reference FROM the changed file — because that requires
-            // knowing what the changed file's new content refers to, not
-            // what the old cache already recorded. `ref_cache_db.clear()`
-            // above (unconditional, whole-table) closes that gap and
-            // strictly subsumes this scheme, so the selective passes are
-            // gone rather than left as dead code beside it.
-
             // symbols_db and simple_names_db are merged below, not cleared here.
         }
-        // Per-symbol warnings describe ref_cache entries, which both branches
-        // dropped; a surviving one would replay against a precomputed entry.
-        ref_warnings_db.clear(&mut wtxn)?;
 
         // ── Write symbol entries (definition occurrences) ──────────
         let mut total_defs = 0usize;
@@ -1970,14 +2278,13 @@ impl SymbolIndexer for CSharpSymbolIndexer {
 
         wtxn.commit()?;
 
-        // A rebuild changes on-disk source; a resident Roslyn workspace for
-        // this solution (if any) was loaded before that change and would
-        // silently keep answering find_refs from stale content otherwise —
-        // this pool has no other tie to repo state. Evict unconditionally
-        // (full or incremental): the next find_refs respawns fresh. Both
-        // branches above also clear `ref_cache_db`, so a cache hit can only
-        // replay an answer this rebuild wrote.
-        crate::symbols::resident::WORKSPACE_POOL.evict(&solution);
+        // A full or project rebuild (restore inputs included) may follow a
+        // change the resident workspace cannot absorb in place, and it would
+        // keep answering find_refs from stale content: evict it, the next
+        // find_refs respawns fresh. `Files` scopes were refreshed above.
+        if !is_incremental {
+            self.pool.evict(&solution);
+        }
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -2263,6 +2570,38 @@ impl SymbolIndexer for CSharpSymbolIndexer {
     fn applicability_hint(&self) -> &'static str {
         "the scip-csharp adapter requires a .sln file in the repository root"
     }
+
+    fn owns_symbol_key(&self, key: &str) -> bool {
+        super::symbol_key_scheme(key) == Some(crate::constants::SCIP_SCHEME_CSHARP)
+    }
+
+    fn prewarm_resident(&self, repo_path: &Path) -> Result<()> {
+        let helper = self
+            .detect_helper()
+            .context("scip-csharp helper not available")?;
+        let solution = Self::find_solution(repo_path)
+            .with_context(|| format!("no solution under {}", repo_path.display()))?;
+        self.pool.prewarm(&helper, &solution, repo_path)
+    }
+}
+
+/// True for the scip-csharp helper's own transient filtered solutions
+/// (`<base>-filtered-<32-hex-guid>.sln`, written by
+/// `OpenSolutionFilteredAsync` next to the real solution for the entire
+/// minutes-long workspace load). `find_solution` must never return one:
+/// while a load is in flight the file IS on disk and sorts before the real
+/// `.sln` on NTFS, so discovering it chains another filter generation —
+/// each generation is a distinct workspace-pool key, and every concurrent
+/// lookup then left a ~600 MB resident `scip-csharp serve` behind.
+pub(crate) fn is_transient_filtered_solution(path: &Path) -> bool {
+    match path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|stem| stem.rsplit_once("-filtered-"))
+    {
+        Some((_, guid)) => guid.len() == 32 && guid.chars().all(|c| c.is_ascii_hexdigit()),
+        None => false,
+    }
 }
 
 /// Fuzzy matching heuristic for symbol names.
@@ -2285,7 +2624,7 @@ fn fuzzy_symbol_match(query: &str, candidate: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2726,6 +3065,9 @@ mod tests {
     /// that flavour, plus `CS_FAKE_EXTRA_KEY` (when set) defined in
     /// `src/Long.cs` and referenced once; with `CS_FAKE_MARKER` set, every
     /// other subcommand except `--version` appends its name to that file first.
+    /// With `CS_FAKE_CONCURRENCY_DIR` set, `index` and `find-refs` run for 400 ms
+    /// and append the number of such runs live at their start to `peak.log` there.
+    /// With `CS_FAKE_INDEX_LOG` set, every `index` run appends a line to that file.
     const FAKE_HELPER_SRC: &str = r##"fn main() {
     if std::env::var("CS_FAKE_HELPER_MODE").as_deref() == Ok("exit75") {
         std::process::exit(75);
@@ -2751,7 +3093,33 @@ mod tests {
         .iter()
         .position(|a| a == "--output")
         .and_then(|i| args.get(i + 1));
+    if let (Ok(dir), true) = (
+        std::env::var("CS_FAKE_CONCURRENCY_DIR"),
+        sub == "index" || sub == "find-refs",
+    ) {
+        use std::io::Write;
+        let mine = format!("{dir}/running-{}", std::process::id());
+        std::fs::write(&mine, "").unwrap();
+        let running = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("running-"))
+            .count();
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{dir}/peak.log"))
+            .unwrap();
+        writeln!(log, "{running}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::fs::remove_file(&mine).unwrap();
+    }
     if sub == "index" {
+        if let Ok(log) = std::env::var("CS_FAKE_INDEX_LOG") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+            writeln!(f, "index").unwrap();
+        }
         let flavour = std::env::var("CS_FAKE_INDEX").expect("index needs CS_FAKE_INDEX");
         let (docs, rows) = match std::env::var("CS_FAKE_EXTRA_KEY") {
             Ok(key) => (
@@ -2809,10 +3177,10 @@ mod tests {
         {"symbol": "csharp Ns . A#Run().", "file": "src/A.cs", "start_line": 1, "end_line": 1, "kind": "definition"},
         {"symbol": "csharp Ns . Gone#Away().", "file": "src/B.cs", "start_line": 9, "end_line": 9, "kind": "reference"}]"#;
 
-    const FAKE_REFERENCED: &str = "csharp Ns . A#Run().";
+    pub(crate) const FAKE_REFERENCED: &str = "csharp Ns . A#Run().";
     const FAKE_UNREFERENCED: &str = "csharp Ns . A#Idle().";
 
-    fn build_fake_csharp_helper(dir: &Path) -> PathBuf {
+    pub(crate) fn build_fake_csharp_helper(dir: &Path) -> PathBuf {
         let src_path = dir.join("fake_helper.rs");
         let src = format!(
             "{FAKE_HELPER_SRC}\nconst DOCS: &str = r#\"{FAKE_INDEX_DOCUMENTS}\"#;\n\
@@ -2836,6 +3204,90 @@ mod tests {
         exe_path
     }
 
+    const LAZY_KEY: &str = "csharp Ns . V#Validate().";
+
+    /// Cache-miss fixture: one DEFINITION-only entry (no cached refs, no
+    /// legacy reference kinds), so the lazy find-refs path runs.
+    fn seed_definition_only_key(db: &Path) {
+        let env = crate::symbols::get_shared_scip_env(db).unwrap();
+        let symbols = open_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        symbols
+            .put(
+                &mut wtxn,
+                LAZY_KEY,
+                &serialize_refs(&[StoredReference {
+                    file: PathBuf::from("src/v.cs"),
+                    start_line: 1,
+                    end_line: 1,
+                    kind: "definition".into(),
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rebuild_and_lazy_find_refs_on_one_worktree_never_run_helpers_concurrently() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // The lazy path's repo_path is db_path.parent() — the rebuild's
+        // repo_path too, so both jobs target one worktree.
+        std::fs::write(dir.path().join("FakeSolution.sln"), "").unwrap();
+        let lazy_db = dir.path().join("db");
+        let rebuild_db = dir.path().join("db-rebuild");
+        seed_definition_only_key(&lazy_db);
+
+        let helper_dir = dir.path().join("helper");
+        std::fs::create_dir(&helper_dir).unwrap();
+        let helper = build_fake_csharp_helper(&helper_dir);
+        let runs = dir.path().join("runs");
+        std::fs::create_dir(&runs).unwrap();
+        let _guard = crate::testing::EnvRestore::set(&[
+            (HELPER_ENV_VAR, helper.to_string_lossy().as_ref()),
+            ("CS_FAKE_INDEX", "2.1"),
+            ("CS_FAKE_CONCURRENCY_DIR", runs.to_string_lossy().as_ref()),
+        ]);
+
+        let indexer = CSharpSymbolIndexer::new();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let rebuild = scope.spawn(|| {
+                start.wait();
+                indexer
+                    .rebuild(dir.path(), &rebuild_db, RebuildScope::Full)
+                    .map(drop)
+            });
+            let lazy = scope.spawn(|| {
+                start.wait();
+                indexer
+                    .find_references_for_key(&lazy_db, LAZY_KEY)
+                    .map(drop)
+            });
+            rebuild.join().unwrap().unwrap();
+            lazy.join().unwrap().unwrap();
+        });
+
+        let live_at_start: Vec<usize> = std::fs::read_to_string(runs.join("peak.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect();
+        assert_eq!(
+            live_at_start.len(),
+            2,
+            "one index run and one find-refs run"
+        );
+        assert_eq!(
+            live_at_start.iter().max(),
+            Some(&1),
+            "a rebuild and a lazy find-refs ran helpers on one worktree at once"
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn lazy_cache_miss_persists_helper_warnings_alongside_the_cached_refs() {
@@ -2844,31 +3296,8 @@ mod tests {
         // The .sln sits at db_path.parent() — the repo_path the lazy path
         // falls back to when scip_meta carries no META_REPO_PATH.
         std::fs::write(dir.path().join("FakeSolution.sln"), "").unwrap();
-
-        // Cache-miss fixture: one DEFINITION-only entry (no cached refs, no
-        // legacy reference kinds), so the lazy find-refs path runs.
-        let key = "csharp Ns . V#Validate().";
-        {
-            let env = crate::symbols::get_shared_scip_env(&db).unwrap();
-            let symbols = open_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)
-                .unwrap()
-                .unwrap();
-            let mut wtxn = env.write_txn().unwrap();
-            symbols
-                .put(
-                    &mut wtxn,
-                    key,
-                    &serialize_refs(&[StoredReference {
-                        file: PathBuf::from("src/v.cs"),
-                        start_line: 1,
-                        end_line: 1,
-                        kind: "definition".into(),
-                    }])
-                    .unwrap(),
-                )
-                .unwrap();
-            wtxn.commit().unwrap();
-        }
+        let key = LAZY_KEY;
+        seed_definition_only_key(&db);
 
         let helper_dir = dir.path().join("helper");
         std::fs::create_dir(&helper_dir).unwrap();
@@ -2914,6 +3343,19 @@ mod tests {
     /// Rebuild `dir` against the fake helper's `index` output in `flavour`,
     /// after seeding a stale per-symbol warning for [`FAKE_REFERENCED`].
     fn rebuild_with_fake_index(dir: &Path, flavour: &str, scope: RebuildScope) -> FakeIndexRun {
+        let helper_dir = dir.join("helper");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        let helper = build_fake_csharp_helper(&helper_dir);
+        rebuild_with_fake_helper(&helper, dir, flavour, scope)
+    }
+
+    /// [`rebuild_with_fake_index`] against an already-built fake helper.
+    fn rebuild_with_fake_helper(
+        helper: &Path,
+        dir: &Path,
+        flavour: &str,
+        scope: RebuildScope,
+    ) -> FakeIndexRun {
         let db = dir.join("db");
         std::fs::write(dir.join("FakeSolution.sln"), "").unwrap();
         {
@@ -2926,9 +3368,6 @@ mod tests {
                 .unwrap();
             wtxn.commit().unwrap();
         }
-        let helper_dir = dir.join("helper");
-        std::fs::create_dir_all(&helper_dir).unwrap();
-        let helper = build_fake_csharp_helper(&helper_dir);
         let marker = dir.join("non-index-calls.txt");
         let guard = crate::testing::EnvRestore::set(&[
             (HELPER_ENV_VAR, helper.to_string_lossy().as_ref()),
@@ -2946,7 +3385,7 @@ mod tests {
         }
     }
 
-    fn ref_cache_keys(db: &Path) -> Vec<String> {
+    pub(crate) fn ref_cache_keys(db: &Path) -> Vec<String> {
         table_keys(db, SCIP_REF_CACHE_DB_NAME)
     }
 
@@ -3038,40 +3477,220 @@ mod tests {
         );
     }
 
-    /// An incremental rebuild clears the WHOLE precomputed ref cache —
-    /// including entries for symbols untouched by the changed files — so
-    /// no stale pre-change entry can survive an unrelated file's rebuild.
-    /// This is the pin that moved here from the deleted
-    /// `test_incremental_rebuild_clears_the_reference_cache` (its probe
-    /// `collect_uncached_symbol_keys` was removed with the lazy pre-warm).
+    const FAKE_CTOR: &str = "csharp Ns . A#.ctor().";
+
+    /// Caches [`FAKE_CTOR`] (referenced from an untouched file) and gives
+    /// every cached key a warning, so a removal shows in both tables.
+    fn seed_ctor_and_warnings(db: &Path) {
+        let env = crate::symbols::get_shared_scip_env(db).unwrap();
+        let cache_db = open_named_db::<Str, Bytes>(&env, SCIP_REF_CACHE_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let warnings_db = open_named_db::<Str, Bytes>(&env, SCIP_REF_WARNINGS_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        let ctor_refs = serialize_refs(&[StoredReference {
+            file: PathBuf::from("src/D.cs"),
+            start_line: 2,
+            end_line: 2,
+            kind: "reference".into(),
+        }])
+        .unwrap();
+        cache_db.put(&mut wtxn, FAKE_CTOR, &ctor_refs).unwrap();
+        for key in [FAKE_REFERENCED, FAKE_UNREFERENCED, FAKE_CTOR] {
+            store_ref_warnings(&warnings_db, &mut wtxn, key, &["partial".into()]).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    const FAKE_ATTRIBUTE_CTOR: &str = "csharp Ns . FooAttribute#.ctor().";
+    const FAKE_DISPOSE: &str = "csharp Ns . Res#Dispose().";
+    const FAKE_OPERATOR: &str = "csharp Ns . Money#op_Addition().";
+    const FAKE_WIDGET_CTOR: &str = "csharp Ns . Widget#.ctor().";
+
+    /// Like [`seed_ctor_and_warnings`] for `keys`, referenced from an untouched file.
+    fn seed_extra_ref_cache_keys(db: &Path, keys: &[&str]) {
+        let env = crate::symbols::get_shared_scip_env(db).unwrap();
+        let cache_db = open_named_db::<Str, Bytes>(&env, SCIP_REF_CACHE_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let warnings_db = open_named_db::<Str, Bytes>(&env, SCIP_REF_WARNINGS_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let refs = serialize_refs(&[StoredReference {
+            file: PathBuf::from("src/D.cs"),
+            start_line: 2,
+            end_line: 2,
+            kind: "reference".into(),
+        }])
+        .unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        for key in keys {
+            cache_db.put(&mut wtxn, key, &refs).unwrap();
+            store_ref_warnings(&warnings_db, &mut wtxn, key, &["partial".into()]).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    /// A `Files` rebuild drops only the ref-cache keys the edit can affect,
+    /// each from `scip_ref_cache` and `scip_ref_warnings` alike.
     #[test]
     #[serial_test::serial]
-    fn incremental_rebuild_clears_the_precomputed_ref_cache() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let full = rebuild_with_fake_index(dir.path(), "2.1", RebuildScope::Full);
-        assert_eq!(full.summary.references_stored, 4);
-        assert_eq!(ref_cache_keys(&full.db).len(), 2);
+    fn incremental_rebuild_invalidates_only_affected_ref_cache_keys() {
+        // (case, changed files with content — `None` = absent on disk,
+        // deleted files, keys expected gone, extra keys seeded into the cache)
+        type Case = (
+            &'static str,
+            &'static [(&'static str, Option<&'static str>)],
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        const NEUTRAL: Option<&str> = Some("class Unrelated { void Other() { } }");
+        let cases: &[Case] = &[
+            (
+                "unrelated file keeps the cache",
+                &[("src/Unrelated.cs", NEUTRAL)],
+                &[],
+                &[],
+                &[],
+            ),
+            (
+                "rule a: definition file changed",
+                &[("src/A.cs", Some("// emptied"))],
+                &[],
+                &[FAKE_UNREFERENCED, FAKE_REFERENCED],
+                &[],
+            ),
+            (
+                "rule b: referencing file changed",
+                &[("src/C.cs", NEUTRAL)],
+                &[],
+                &[FAKE_REFERENCED],
+                &[],
+            ),
+            (
+                "rule b: referencing file deleted",
+                &[("src/Unrelated.cs", NEUTRAL)],
+                &["src/B.cs"],
+                &[FAKE_REFERENCED],
+                &[],
+            ),
+            (
+                "rule c: changed file names a cached symbol",
+                &[("src/Unrelated.cs", Some("class U { void M() { Idle(); } }"))],
+                &[],
+                &[FAKE_UNREFERENCED],
+                &[],
+            ),
+            (
+                "ctor: changed file names the containing type",
+                &[(
+                    "src/Unrelated.cs",
+                    Some("class U { object M() => new A(); }"),
+                )],
+                &[],
+                &[FAKE_CTOR],
+                &[],
+            ),
+            (
+                "attribute ctor: changed file uses the suffix-stripped name",
+                &[("src/Unrelated.cs", Some("[Foo] class U { }"))],
+                &[],
+                &[FAKE_ATTRIBUTE_CTOR],
+                &[FAKE_ATTRIBUTE_CTOR],
+            ),
+            (
+                "attribute ctor: an unrelated attribute keeps the cache",
+                &[("src/Unrelated.cs", Some("[Bar] class U { }"))],
+                &[],
+                &[],
+                &[FAKE_ATTRIBUTE_CTOR],
+            ),
+            (
+                "implicit pattern member: any changed file",
+                &[("src/Unrelated.cs", NEUTRAL)],
+                &[],
+                &[FAKE_DISPOSE],
+                &[FAKE_DISPOSE],
+            ),
+            (
+                "operator: any changed file",
+                &[("src/Unrelated.cs", NEUTRAL)],
+                &[],
+                &[FAKE_OPERATOR],
+                &[FAKE_OPERATOR],
+            ),
+            (
+                "target-typed new: changed file contains `new(`",
+                &[("src/Unrelated.cs", Some("class U { Other M() => new(); }"))],
+                &[],
+                &[FAKE_CTOR, FAKE_WIDGET_CTOR],
+                &[FAKE_WIDGET_CTOR],
+            ),
+            (
+                "target-typed new: a typed `new Other()` keeps unnamed ctors",
+                &[(
+                    "src/Unrelated.cs",
+                    Some("class U { object M() => new Other(); }"),
+                )],
+                &[],
+                &[],
+                &[FAKE_WIDGET_CTOR],
+            ),
+            (
+                "unreadable changed file clears everything",
+                &[("src/Missing.cs", None)],
+                &[],
+                &[FAKE_CTOR, FAKE_UNREFERENCED, FAKE_REFERENCED],
+                &[],
+            ),
+        ];
+        let helper_home = tempfile::TempDir::new().unwrap();
+        let helper = build_fake_csharp_helper(helper_home.path());
+        for (case, changed, deleted, removed, extra) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            drop(rebuild_with_fake_helper(
+                &helper,
+                dir.path(),
+                "2.1",
+                RebuildScope::Full,
+            ));
+            seed_ctor_and_warnings(&dir.path().join("db"));
+            seed_extra_ref_cache_keys(&dir.path().join("db"), extra);
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            for (file, content) in *changed {
+                if let Some(content) = content {
+                    std::fs::write(dir.path().join(file), content).unwrap();
+                }
+            }
+            // Absolute, as the watcher reports them.
+            let scope = RebuildScope::Files {
+                changed: changed.iter().map(|(f, _)| dir.path().join(f)).collect(),
+                deleted: deleted.iter().map(|f| dir.path().join(f)).collect(),
+            };
+            let run = rebuild_with_fake_helper(&helper, dir.path(), "2.1", scope);
 
-        let run = rebuild_with_fake_index(
-            dir.path(),
-            "2.1",
-            RebuildScope::Files {
-                changed: vec![PathBuf::from("src/Unrelated.cs")],
-                deleted: vec![],
-            },
-        );
-        assert!(
-            ref_cache_keys(&run.db).is_empty(),
-            "an incremental rebuild must clear scip_ref_cache in full, got {:?}",
-            ref_cache_keys(&run.db)
-        );
-        // The cleared cache stamps `incremental`: fresh (project-scoped
-        // truth, queries resolve misses on demand) — NOT lazy, which is
-        // reserved for full-scope runs without references and reads stale.
-        assert_eq!(
-            run.indexer.refs_coverage(&run.db).as_deref(),
-            Some(crate::constants::SCIP_REFS_COVERAGE_INCREMENTAL)
-        );
+            let mut kept: Vec<String> = [FAKE_REFERENCED, FAKE_UNREFERENCED, FAKE_CTOR]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .filter(|k| !removed.contains(k))
+                .map(str::to_string)
+                .collect();
+            kept.sort();
+            assert_eq!(ref_cache_keys(&run.db), kept, "{case}: scip_ref_cache");
+            assert_eq!(
+                table_keys(&run.db, SCIP_REF_WARNINGS_DB_NAME),
+                kept,
+                "{case}: scip_ref_warnings"
+            );
+            assert_eq!(
+                run.indexer.refs_coverage(&run.db).as_deref(),
+                Some(crate::constants::SCIP_REFS_COVERAGE_INCREMENTAL),
+                "{case}"
+            );
+        }
     }
 
     #[test]
