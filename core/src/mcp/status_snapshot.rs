@@ -59,6 +59,20 @@ impl RepoStateLabel {
     }
 }
 
+/// Human token for a snapshot `RepoInfo.lock_status` — the TUI info overlay
+/// renders this for an unopened store, where a bare "0 chunks" would read as
+/// an empty index while the real story is an index run or a cold open in
+/// progress. `available`/`unknown` map to `None` (nothing to show).
+pub fn lock_status_label(lock_status: &str) -> Option<&'static str> {
+    match lock_status {
+        super::status::LOCK_STATUS_INDEXING => Some("indexing"),
+        super::status::LOCK_STATUS_HELD_IN_PROCESS => Some("opening"),
+        super::status::LOCK_STATUS_BUSY => Some("busy"),
+        super::status::LOCK_STATUS_LOCKED_EXTERNALLY => Some("locked"),
+        _ => None,
+    }
+}
+
 /// Lightweight repo status derived from DashMap state only (no DB opens).
 pub struct RepoStatusInfo {
     pub status: RepoStateLabel,
@@ -131,5 +145,35 @@ pub fn refresh_interval() -> Duration {
     {
         Some(secs) if secs > 0 => Duration::from_secs(secs),
         _ => Duration::from_secs(2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_status_label_maps_lock_states_to_human_tokens() {
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_INDEXING),
+            Some("indexing")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_HELD_IN_PROCESS),
+            Some("opening")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_BUSY),
+            Some("busy")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_LOCKED_EXTERNALLY),
+            Some("locked")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_AVAILABLE),
+            None
+        );
+        assert_eq!(lock_status_label("unknown"), None);
     }
 }

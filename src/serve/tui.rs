@@ -1179,6 +1179,15 @@ pub(crate) fn build_info_overlay(alias: &str, state: &Arc<ServeState>) -> Option
         } else {
             "write".to_string()
         };
+    } else if let Some(snap) = state.latest_status_snapshot() {
+        // Unopened store: the snapshot's lock probe explains the missing
+        // live stats — indexing, cold open in progress, externally locked.
+        // A bare "0 chunks" reads as an empty index otherwise.
+        if let Some(r) = snap.projects.iter().find(|r| r.alias == alias) {
+            if let Some(label) = crate::mcp::status_snapshot::lock_status_label(&r.lock_status) {
+                lock = label.to_string();
+            }
+        }
     }
 
     // DB size on disk

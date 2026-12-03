@@ -5563,6 +5563,76 @@ fn build_info_overlay_reads_symbol_warnings_from_meta() {
     }
 }
 
+/// The serve-tui `i` overlay explains a bare 0/0 for an unopened store: the
+/// snapshot's lock probe renders as a human token (indexing/opening/busy/
+/// locked), and an available lock leaves the "—" placeholder.
+#[test]
+fn build_info_overlay_renders_snapshot_lock_state_for_unopened_store() {
+    use crate::mcp::status_snapshot::{
+        CSharpIndexStatus, RepoStateLabel, RepoStatusInfo, StatusSnapshot,
+    };
+    use crate::mcp::types::RepoInfo;
+    use crate::serve::tui::build_info_overlay;
+
+    let (_tmp, _repo_path, bare) = state_with_repo("overlayrepo");
+    let state = std::sync::Arc::new(bare);
+
+    let repo_info = |lock_status: &str| RepoInfo {
+        alias: "overlayrepo".to_string(),
+        project_path: "/repos/overlayrepo".to_string(),
+        database_path: "/repos/overlayrepo/.codesearch.db".to_string(),
+        total_chunks: 0,
+        total_files: 0,
+        model: "minilm-l6-q".to_string(),
+        lock_status: lock_status.to_string(),
+        groups: vec![],
+        error: None,
+    };
+    let snapshot = |lock_status: &str| StatusSnapshot {
+        repos: vec![(
+            "overlayrepo".to_string(),
+            RepoStatusInfo {
+                status: RepoStateLabel::Idle,
+                changes: 0,
+                last_tool_call: None,
+                tool_call_count: 0,
+                csharp_index: CSharpIndexStatus::None,
+                csharp_error: None,
+                typescript_index: CSharpIndexStatus::None,
+            },
+        )],
+        projects: vec![repo_info(lock_status)],
+        projects_warnings: vec![],
+        active_sessions: 0,
+        cpu_percent: "0".to_string(),
+        csharp_helper: false,
+        ts_helper: false,
+        generated_at: std::time::Instant::now(),
+    };
+
+    // Indexing in progress: the lock column says why the counts are 0/0.
+    state.status_snapshot.store(snapshot("indexing"));
+    let overlay = build_info_overlay("overlayrepo", &state).expect("overlay");
+    match overlay {
+        crate::serve::tui_common::OverlayState::Info { lock, .. } => assert_eq!(
+            lock, "indexing",
+            "unopened store with an indexing lock must say so, got: {lock}"
+        ),
+        other => panic!("expected Info overlay, got {other:?}"),
+    }
+
+    // Available lock: the "—" placeholder stays.
+    state.status_snapshot.store(snapshot("available"));
+    let overlay = build_info_overlay("overlayrepo", &state).expect("overlay");
+    match overlay {
+        crate::serve::tui_common::OverlayState::Info { lock, .. } => assert_eq!(
+            lock, "—",
+            "an available lock must keep the placeholder, got: {lock}"
+        ),
+        other => panic!("expected Info overlay, got {other:?}"),
+    }
+}
+
 /// A failed first build must KEEP the registration and release the marker:
 /// the old rollback unregistered the alias and let self-cleanup delete the
 /// DB dir — the vanishing-repo defect (a 202 was the operator's last

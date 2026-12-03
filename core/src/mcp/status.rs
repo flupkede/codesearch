@@ -10,11 +10,11 @@ use rmcp::{
     tool, tool_router, ErrorData as McpError,
 };
 
-const LOCK_STATUS_INDEXING: &str = "indexing";
-const LOCK_STATUS_BUSY: &str = "busy";
-const LOCK_STATUS_HELD_IN_PROCESS: &str = "held-in-process";
-const LOCK_STATUS_LOCKED_EXTERNALLY: &str = "locked-externally";
-const LOCK_STATUS_AVAILABLE: &str = "available";
+pub(crate) const LOCK_STATUS_INDEXING: &str = "indexing";
+pub(crate) const LOCK_STATUS_BUSY: &str = "busy";
+pub(crate) const LOCK_STATUS_HELD_IN_PROCESS: &str = "held-in-process";
+pub(crate) const LOCK_STATUS_LOCKED_EXTERNALLY: &str = "locked-externally";
+pub(crate) const LOCK_STATUS_AVAILABLE: &str = "available";
 
 /// One full projects-measure pass for the background status-snapshot task
 /// — the ONLY place these per-repo probes (metadata reads, try_read stats,
