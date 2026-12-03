@@ -7995,7 +7995,11 @@ async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
 
 #[tokio::test]
 async fn mcp_status_unknown_project_falls_through_to_routing() {
-    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    // Hermetic config (one registered repo) so the dispatch's
+    // config_snapshot() never reads the machine's real repos.json; "ghost"
+    // is deliberately NOT that repo, exercising the fall-through.
+    let (_tmp, _repo_path, bare) = state_with_repo("realrepo");
+    let state = Arc::new(bare);
     state.status_snapshot.store(state.compute_status_snapshot());
     let service = crate::mcp::CodesearchService::new_for_serve(state).unwrap();
 

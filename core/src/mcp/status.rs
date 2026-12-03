@@ -67,11 +67,11 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
                 )
             } else {
                 // Not opened, or its store is busy — persisted stats from
-                // metadata.json; do NOT open the DB. Recorded stats only:
-                // read_metadata_stats's live-count fallback would full-scan
-                // a large LMDB inside this cycle and stall every repo's
-                // refresh. Our own holders are checked before the file-lock
-                // probe, which cannot tell this process apart from another.
+                // metadata.json; do NOT open the DB. Recorded stats only: a
+                // live-count fallback would full-scan a large LMDB inside
+                // this cycle and stall every repo's refresh. Our own holders
+                // are checked before the file-lock probe, which cannot tell
+                // this process apart from another.
                 let (md_chunks, md_files) = read_metadata_stats_recorded(&db_path);
                 let lock_status = if serve_state.is_indexing(alias) {
                     LOCK_STATUS_INDEXING
