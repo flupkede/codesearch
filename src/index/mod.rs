@@ -1584,10 +1584,10 @@ fn read_recorded_stats(db_path: &Path) -> Option<(usize, usize)> {
     let json = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
     let total_chunks = json.get("total_chunks")?.as_u64()? as usize;
     let total_files = json.get("total_files")?.as_u64()? as usize;
-    // Recorded 0 chunks is the clobbered-stats state core's read_metadata_stats
-    // documents (core/src/mcp/responses.rs) — return None so the caller
-    // re-derives the live count instead of printing "0 chunks in 0 files"
-    // until the next index run.
+    // Recorded 0 chunks is the clobbered-stats state core's
+    // read_metadata_stats_recorded documents (core/src/mcp/responses.rs) —
+    // return None so the caller re-derives the live count instead of printing
+    // "0 chunks in 0 files" until the next index run.
     if total_chunks == 0 {
         return None;
     }
@@ -3937,7 +3937,7 @@ mod index_model_resolution_tests {
         assert_eq!(read_recorded_stats(&db), None);
 
         // Clobbered stats (keys present, chunks 0): None, mirroring core's
-        // read_metadata_stats, so the live count is re-derived.
+        // read_metadata_stats_recorded, so the live count is re-derived.
         std::fs::write(
             db.join("metadata.json"),
             r#"{"total_chunks":0,"total_files":0}"#,

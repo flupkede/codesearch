@@ -7963,12 +7963,8 @@ async fn mcp_status_and_projects_answer_starting_pre_first_pass() {
 
 #[tokio::test]
 async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
-    let mut config = ReposConfig::default();
-    config.repos.insert(
-        "opencode".to_string(),
-        std::env::temp_dir().join("codesearch-status-test-nonexistent"),
-    );
-    let state = Arc::new(ServeState::new(config, None));
+    let (_tmp, _repo_path, bare) = state_with_repo("opencode");
+    let state = Arc::new(bare);
     state.status_snapshot.store(state.compute_status_snapshot());
     let service = crate::mcp::CodesearchService::new_for_serve(state.clone()).unwrap();
 
@@ -8020,6 +8016,75 @@ async fn mcp_status_unknown_project_falls_through_to_routing() {
     assert!(
         !text.contains("not_indexed") && !text.contains("status snapshot"),
         "unknown alias must fall through to resolve_routing, not answer from the snapshot, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_status_single_project_answers_starting_without_a_measured_snapshot() {
+    let (_tmp, _repo_path, bare) = state_with_repo("laterepo");
+    let state = Arc::new(bare);
+    let service = crate::mcp::CodesearchService::new_for_serve(state.clone()).unwrap();
+
+    // Half 1 — no snapshot at all: the startup window must answer "starting"
+    // immediately, never fall through to a blocking store open.
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("laterepo".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("\"starting\""),
+        "registered repo with no snapshot must answer starting, got: {text}"
+    );
+    assert!(
+        state.get_opened_stores("laterepo").is_none(),
+        "the starting answer must not open the store"
+    );
+
+    // Half 2 — a snapshot that predates the alias's registration: same
+    // not-yet-measured answer, still no store open.
+    state
+        .status_snapshot
+        .store(crate::mcp::status_snapshot::StatusSnapshot {
+            repos: vec![],
+            projects: vec![],
+            projects_warnings: vec![],
+            active_sessions: 0,
+            cpu_percent: "0".to_string(),
+            csharp_helper: false,
+            ts_helper: false,
+            generated_at: std::time::Instant::now(),
+        });
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("laterepo".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("has not measured"),
+        "snapshot without the alias must answer not-yet-measured, got: {text}"
+    );
+    assert!(
+        state.get_opened_stores("laterepo").is_none(),
+        "the not-yet-measured answer must not open the store"
     );
 }
 

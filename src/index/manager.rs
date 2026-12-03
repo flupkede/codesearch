@@ -1456,9 +1456,8 @@ impl IndexManager {
         // metadata.json containing only `schema_version`. That defeats the
         // `else` branch above (which only stamps a default when the whole file is
         // absent), so without this guard the index is left with no
-        // `model_short_name` — every reader then shows `model: unknown` AND the
-        // live-chunk-count fallback (`live_chunk_count`) bails on that string,
-        // making a perfectly-good index look empty. Only runs when no explicit
+        // `model_short_name` — every reader then shows `model: unknown`.
+        // Only runs when no explicit
         // override was given (the override block above already populated these).
         if preserved_metadata.get("model_short_name").is_none() {
             let default_model = EmbeddingModel::default();
