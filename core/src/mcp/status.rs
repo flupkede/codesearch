@@ -67,10 +67,12 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
                 )
             } else {
                 // Not opened, or its store is busy — persisted stats from
-                // metadata.json; do NOT open the DB. Our own holders are
-                // checked before the file-lock probe, which cannot tell
-                // this process apart from another one.
-                let (md_chunks, md_files) = read_metadata_stats(&db_path);
+                // metadata.json; do NOT open the DB. Recorded stats only:
+                // read_metadata_stats's live-count fallback would full-scan
+                // a large LMDB inside this cycle and stall every repo's
+                // refresh. Our own holders are checked before the file-lock
+                // probe, which cannot tell this process apart from another.
+                let (md_chunks, md_files) = read_metadata_stats_recorded(&db_path);
                 let lock_status = if serve_state.is_indexing(alias) {
                     LOCK_STATUS_INDEXING
                 } else if opened.is_some() {
@@ -159,6 +161,91 @@ impl CodesearchService {
             .unwrap_or_else(|| self.query_model(None))
             .short_name()
             .to_string()
+    }
+
+    /// Single-project status in serve mode, answered entirely from the latest
+    /// background snapshot — never opens a store and never waits on the open
+    /// lock (the cold open can hold it for minutes under startup symbol
+    /// rebuilds; the caller used to get "still being opened" instead of a
+    /// status). The snapshot task is the only prober; the message carries the
+    /// snapshot age so the caller knows how stale the answer is.
+    fn snapshot_project_status_response(
+        serve_state: &dyn ServeHandle,
+        alias: &str,
+        repo_path: &std::path::Path,
+        mode: Option<String>,
+    ) -> CallToolResult {
+        fn starting_response(
+            mode: Option<String>,
+            db_path: &str,
+            project_path: &str,
+            message: &str,
+        ) -> CallToolResult {
+            let response = IndexStatusResponse {
+                indexed: true,
+                status: "starting".to_string(),
+                status_message: message.to_string(),
+                total_chunks: 0,
+                total_files: 0,
+                model: "unknown".to_string(),
+                dimensions: 0,
+                max_chunk_id: 0,
+                db_path: db_path.to_string(),
+                project_path: project_path.to_string(),
+                error_message: None,
+                mode,
+            };
+            let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+            CallToolResult::success(vec![ContentBlock::text(json)])
+        }
+        let db_path = repo_path.join(crate::constants::DB_DIR_NAME);
+        let Some(snap) = serve_state.latest_status_snapshot() else {
+            return starting_response(
+                mode,
+                &db_path.display().to_string(),
+                &repo_path.display().to_string(),
+                "serve is computing its first status snapshot; retry in a few seconds",
+            );
+        };
+        let info = snap.projects.iter().find(|r| r.alias == alias);
+        let label = snap
+            .repos
+            .iter()
+            .find(|(a, _)| a == alias)
+            .map(|(_, r)| r.status);
+        let Some((info, label)) = info.zip(label) else {
+            return starting_response(
+                mode,
+                &db_path.display().to_string(),
+                &repo_path.display().to_string(),
+                "registered; the status snapshot has not measured this repo yet",
+            );
+        };
+        let (indexed, status, status_message) =
+            snapshot_status_fields(info, label, snap.age_secs());
+        let (total_chunks, total_files, model, error_message) = (
+            info.total_chunks,
+            info.total_files,
+            info.model.clone(),
+            info.error.clone(),
+        );
+        let dimensions = read_model_metadata(&db_path).1;
+        let response = IndexStatusResponse {
+            indexed,
+            status,
+            status_message,
+            total_chunks,
+            total_files,
+            model,
+            dimensions,
+            max_chunk_id: 0,
+            db_path: db_path.display().to_string(),
+            project_path: repo_path.display().to_string(),
+            error_message,
+            mode,
+        };
+        let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+        CallToolResult::success(vec![ContentBlock::text(json)])
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -250,6 +337,28 @@ impl CodesearchService {
 
                 let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
                 return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+            }
+        }
+
+        // Serve mode + a specific local project: answer from the background
+        // snapshot. A status call must never trigger or await a store open —
+        // under startup symbol rebuilds the cold open holds the open lock for
+        // minutes, and the caller got "still being opened" instead of a
+        // status. Remote-routed and unknown names fall through to
+        // resolve_routing, which owns their error messages.
+        if group.is_none() {
+            if let Some(alias) = project.as_ref() {
+                if let Some(serve_state) = self.serve_state.as_deref() {
+                    let config = serve_state.config_snapshot();
+                    if let Some(path) = config.repos.get(alias) {
+                        return Ok(Self::snapshot_project_status_response(
+                            serve_state,
+                            alias,
+                            path,
+                            self.mcp_mode(),
+                        ));
+                    }
+                }
             }
         }
 
@@ -575,5 +684,165 @@ impl CodesearchService {
 
         let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+}
+
+/// Map one snapshot entry to the index-status `(indexed, status, message)`
+/// triple. Pure so the serve wiring above stays a thin lookup.
+fn snapshot_status_fields(
+    info: &RepoInfo,
+    label: super::status_snapshot::RepoStateLabel,
+    age_secs: u64,
+) -> (bool, String, String) {
+    let (indexed, status, mut message) = match label {
+        super::status_snapshot::RepoStateLabel::NoIndex => (
+            false,
+            "not_indexed".to_string(),
+            "No index found. Run 'codesearch index' to create one.".to_string(),
+        ),
+        super::status_snapshot::RepoStateLabel::Error => (
+            true,
+            "error".to_string(),
+            info.error
+                .clone()
+                .unwrap_or_else(|| "store failed to report stats".to_string()),
+        ),
+        super::status_snapshot::RepoStateLabel::Indexing => (
+            true,
+            "indexing".to_string(),
+            "index run in progress; counts appear when the run records stats".to_string(),
+        ),
+        super::status_snapshot::RepoStateLabel::Open
+        | super::status_snapshot::RepoStateLabel::Warm
+        | super::status_snapshot::RepoStateLabel::Readonly
+        | super::status_snapshot::RepoStateLabel::Idle => {
+            if info.total_chunks > 0 {
+                (
+                    true,
+                    "ready".to_string(),
+                    "Index is ready for searching.".to_string(),
+                )
+            } else {
+                (
+                    true,
+                    "ready".to_string(),
+                    "index present; recorded stats not yet written by an index run".to_string(),
+                )
+            }
+        }
+    };
+    if label != super::status_snapshot::RepoStateLabel::NoIndex
+        && info.lock_status != LOCK_STATUS_AVAILABLE
+    {
+        message.push_str(&format!("; store {}", info.lock_status));
+    }
+    message.push_str(&format!(" (status snapshot {age_secs}s old)"));
+    (indexed, status, message)
+}
+
+#[cfg(test)]
+mod snapshot_status_tests {
+    use super::*;
+    use crate::mcp::status_snapshot::RepoStateLabel;
+
+    fn repo_info(chunks: usize, lock_status: &str, error: Option<String>) -> RepoInfo {
+        RepoInfo {
+            alias: "opencode".to_string(),
+            project_path: "/repos/opencode".to_string(),
+            database_path: "/repos/opencode/.codesearch.db".to_string(),
+            total_chunks: chunks,
+            total_files: chunks,
+            model: "minilm-l6-q".to_string(),
+            lock_status: lock_status.to_string(),
+            groups: vec![],
+            error,
+        }
+    }
+
+    #[test]
+    fn no_index_reports_not_indexed_without_lock_note() {
+        let (indexed, status, msg) = snapshot_status_fields(
+            &repo_info(0, LOCK_STATUS_INDEXING, None),
+            RepoStateLabel::NoIndex,
+            4,
+        );
+        assert!(!indexed);
+        assert_eq!(status, "not_indexed");
+        assert!(!msg.contains("store indexing"));
+    }
+
+    #[test]
+    fn indexing_reports_in_progress_and_carries_the_lock() {
+        let (indexed, status, msg) = snapshot_status_fields(
+            &repo_info(0, LOCK_STATUS_INDEXING, None),
+            RepoStateLabel::Indexing,
+            4,
+        );
+        assert!(indexed);
+        assert_eq!(status, "indexing");
+        assert!(msg.contains("index run in progress"));
+        assert!(msg.contains("store indexing"));
+    }
+
+    #[test]
+    fn ready_with_counts_and_zero_counts_get_distinct_messages() {
+        let (_, status, msg) = snapshot_status_fields(
+            &repo_info(137303, LOCK_STATUS_AVAILABLE, None),
+            RepoStateLabel::Idle,
+            2,
+        );
+        assert_eq!(status, "ready");
+        assert!(msg.contains("ready for searching"));
+
+        let (_, _, msg) = snapshot_status_fields(
+            &repo_info(0, LOCK_STATUS_AVAILABLE, None),
+            RepoStateLabel::Idle,
+            2,
+        );
+        assert!(msg.contains("recorded stats not yet written"));
+    }
+
+    #[test]
+    fn error_surfaces_the_store_error() {
+        let (_, status, msg) = snapshot_status_fields(
+            &repo_info(0, LOCK_STATUS_AVAILABLE, Some("env failed".to_string())),
+            RepoStateLabel::Error,
+            2,
+        );
+        assert_eq!(status, "error");
+        assert!(msg.contains("env failed"));
+    }
+
+    #[test]
+    fn recorded_stats_reader_never_touches_the_database() {
+        let base = std::env::temp_dir().join(format!(
+            "codesearch-md-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        // Missing metadata.json → (0, 0), no live-count attempt.
+        assert_eq!(read_metadata_stats_recorded(&base.join("missing")), (0, 0));
+        // Recorded counts win verbatim.
+        let full = base.join("full");
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(
+            full.join("metadata.json"),
+            r#"{"total_chunks": 137303, "total_files": 5043}"#,
+        )
+        .unwrap();
+        assert_eq!(read_metadata_stats_recorded(&full), (137303, 5043));
+        // Zeroed counts count as absent (the clobbered-stats defense).
+        let zeroed = base.join("zeroed");
+        std::fs::create_dir_all(&zeroed).unwrap();
+        std::fs::write(
+            zeroed.join("metadata.json"),
+            r#"{"total_chunks": 0, "total_files": 0}"#,
+        )
+        .unwrap();
+        assert_eq!(read_metadata_stats_recorded(&zeroed), (0, 0));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

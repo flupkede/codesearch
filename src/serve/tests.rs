@@ -7892,6 +7892,68 @@ async fn mcp_status_and_projects_answer_starting_pre_first_pass() {
 }
 
 #[tokio::test]
+async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
+    let mut config = ReposConfig::default();
+    config.repos.insert(
+        "opencode".to_string(),
+        std::env::temp_dir().join("codesearch-status-test-nonexistent"),
+    );
+    let state = Arc::new(ServeState::new(config, None));
+    state.status_snapshot.store(state.compute_status_snapshot());
+    let service = crate::mcp::CodesearchService::new_for_serve(state.clone()).unwrap();
+
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("opencode".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("\"indexed\":false") && text.contains("not_indexed"),
+        "registered repo with a NoIndex snapshot must answer not_indexed from the snapshot, got: {text}"
+    );
+    // The whole point of the snapshot path: a status call never opens the store.
+    assert!(
+        state.get_opened_stores("opencode").is_none(),
+        "status(project) must not trigger a store open"
+    );
+}
+
+#[tokio::test]
+async fn mcp_status_unknown_project_falls_through_to_routing() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    state.status_snapshot.store(state.compute_status_snapshot());
+    let service = crate::mcp::CodesearchService::new_for_serve(state).unwrap();
+
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("ghost".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        !text.contains("not_indexed") && !text.contains("status snapshot"),
+        "unknown alias must fall through to resolve_routing, not answer from the snapshot, got: {text}"
+    );
+}
+
+#[tokio::test]
 async fn finish_force_reindex_starts_fsw_and_keeps_guard_contract() {
     // Seam pin for the shared FORCE tail (HTTP force branch + TUI `n` both
     // end here). The harness has no SCIP helpers, so the forced symbol
