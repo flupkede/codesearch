@@ -1584,39 +1584,43 @@ fn read_recorded_stats(db_path: &Path) -> Option<(usize, usize)> {
     let json = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
     let total_chunks = json.get("total_chunks")?.as_u64()? as usize;
     let total_files = json.get("total_files")?.as_u64()? as usize;
+    // Recorded 0 chunks is the clobbered-stats state core's read_metadata_stats
+    // documents (core/src/mcp/responses.rs) — return None so the caller
+    // re-derives the live count instead of printing "0 chunks in 0 files"
+    // until the next index run.
+    if total_chunks == 0 {
+        return None;
+    }
     Some((total_chunks, total_files))
+}
+
+/// One repo's stats line: recorded counts when metadata.json carries them
+/// (no LMDB open at all), otherwise a read-only store open — listing never
+/// takes LMDB write transactions against a live serve; the full scan in
+/// `stats()` remains the price of counting unique files on legacy stores.
+fn repo_stats_line(db_path: &Path) -> String {
+    if let Some((total_chunks, total_files)) = read_recorded_stats(db_path) {
+        return format!("      {} chunks in {} files", total_chunks, total_files);
+    }
+    match VectorStore::open_readonly(db_path, recorded_dimensions(db_path)) {
+        Ok(store) => match store.stats() {
+            Ok(stats) => {
+                format!(
+                    "      {} chunks in {} files",
+                    stats.total_chunks, stats.total_files
+                )
+            }
+            Err(_) => format!("      {}", "Could not load stats".dimmed()),
+        },
+        Err(_) => format!("      {}", "Could not open database".dimmed()),
+    }
 }
 
 /// Helper to print repository stats
 #[allow(dead_code)] // Used by list() function
 fn print_repo_stats(repo_path: &Path, db_path: &Path) -> Result<()> {
     println!("   📂 {}", repo_path.display());
-
-    if let Some((total_chunks, total_files)) = read_recorded_stats(db_path) {
-        println!("      {} chunks in {} files", total_chunks, total_files);
-        return Ok(());
-    }
-
-    // Legacy store without recorded stats: open read-only so listing never
-    // takes LMDB write transactions against a live serve; the full scan in
-    // `stats()` remains the price of counting unique files.
-    match VectorStore::open_readonly(db_path, recorded_dimensions(db_path)) {
-        Ok(store) => match store.stats() {
-            Ok(stats) => {
-                println!(
-                    "      {} chunks in {} files",
-                    stats.total_chunks, stats.total_files
-                );
-            }
-            Err(_) => {
-                println!("      {}", "Could not load stats".dimmed());
-            }
-        },
-        Err(_) => {
-            println!("      {}", "Could not open database".dimmed());
-        }
-    }
-
+    println!("{}", repo_stats_line(db_path));
     Ok(())
 }
 
@@ -3931,6 +3935,44 @@ mod index_model_resolution_tests {
         std::fs::create_dir_all(&db).unwrap();
         std::fs::write(db.join("metadata.json"), r#"{"dimensions":384}"#).unwrap();
         assert_eq!(read_recorded_stats(&db), None);
+
+        // Clobbered stats (keys present, chunks 0): None, mirroring core's
+        // read_metadata_stats, so the live count is re-derived.
+        std::fs::write(
+            db.join("metadata.json"),
+            r#"{"total_chunks":0,"total_files":0}"#,
+        )
+        .unwrap();
+        assert_eq!(read_recorded_stats(&db), None);
+    }
+
+    #[test]
+    fn repo_stats_line_prefers_recorded_stats_without_lmdb() {
+        // metadata.json with counts and NO LMDB files in the dir: the line
+        // must come from the recorded stats. If the early return were dropped,
+        // open_readonly would fail (no data.mdb) and the unavailable message
+        // would print instead — so this pins the short-circuit itself.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".codesearch.db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            db.join("metadata.json"),
+            r#"{"total_chunks":41121,"total_files":3175}"#,
+        )
+        .unwrap();
+        let line = repo_stats_line(&db);
+        assert!(
+            line.contains("41121 chunks in 3175 files"),
+            "line: {}",
+            line
+        );
+    }
+
+    #[test]
+    fn repo_stats_line_reports_unavailable_without_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = repo_stats_line(&dir.path().join(".codesearch.db"));
+        assert!(line.contains("Could not open database"), "line: {}", line);
     }
 
     #[test]
