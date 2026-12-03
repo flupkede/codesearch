@@ -1573,13 +1573,34 @@ pub async fn clear(path: Option<PathBuf>, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// Chunk/file counts recorded in an index's `metadata.json`.
+///
+/// `update_metadata_stats` writes these on every index run and incremental
+/// refresh precisely so callers can report counts without opening LMDB — a
+/// full `stats()` scan deserializes every chunk record and takes minutes on
+/// multi-GB stores.
+fn read_recorded_stats(db_path: &Path) -> Option<(usize, usize)> {
+    let contents = std::fs::read_to_string(db_path.join("metadata.json")).ok()?;
+    let json = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
+    let total_chunks = json.get("total_chunks")?.as_u64()? as usize;
+    let total_files = json.get("total_files")?.as_u64()? as usize;
+    Some((total_chunks, total_files))
+}
+
 /// Helper to print repository stats
 #[allow(dead_code)] // Used by list() function
 fn print_repo_stats(repo_path: &Path, db_path: &Path) -> Result<()> {
     println!("   📂 {}", repo_path.display());
 
-    // Try to load stats
-    match VectorStore::new(db_path, recorded_dimensions(db_path)) {
+    if let Some((total_chunks, total_files)) = read_recorded_stats(db_path) {
+        println!("      {} chunks in {} files", total_chunks, total_files);
+        return Ok(());
+    }
+
+    // Legacy store without recorded stats: open read-only so listing never
+    // takes LMDB write transactions against a live serve; the full scan in
+    // `stats()` remains the price of counting unique files.
+    match VectorStore::open_readonly(db_path, recorded_dimensions(db_path)) {
         Ok(store) => match store.stats() {
             Ok(stats) => {
                 println!(
@@ -3884,6 +3905,32 @@ mod index_model_resolution_tests {
             recorded_dimensions(&dir.path().join(".codesearch.db")),
             crate::constants::DEFAULT_EMBEDDING_DIMENSIONS
         );
+    }
+
+    #[test]
+    fn read_recorded_stats_parses_metadata_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".codesearch.db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            db.join("metadata.json"),
+            r#"{"total_chunks":41121,"total_files":3175,"dimensions":384}"#,
+        )
+        .unwrap();
+        assert_eq!(read_recorded_stats(&db), Some((41121, 3175)));
+    }
+
+    #[test]
+    fn read_recorded_stats_none_without_counts() {
+        // No metadata at all, and metadata missing the keys: both None so
+        // callers fall back to opening the store.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".codesearch.db");
+        assert_eq!(read_recorded_stats(&db), None);
+
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(db.join("metadata.json"), r#"{"dimensions":384}"#).unwrap();
+        assert_eq!(read_recorded_stats(&db), None);
     }
 
     #[test]
