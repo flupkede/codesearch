@@ -36,6 +36,19 @@ pub fn is_quiet() -> bool {
     QUIET_MODE.load(Ordering::SeqCst)
 }
 
+/// Human text for an elapsed-seconds count ("45s", "1m 12s", "1h 03m").
+/// Shared by the TUI info overlay and the `index status` CLI output so the
+/// two cannot drift.
+pub fn format_elapsed_secs(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Print a message only if not in quiet mode (non-macro version for better compatibility)
 /// Uses stderr to avoid corrupting stdout-based protocols (MCP, JSON output)
 pub fn print_info(args: std::fmt::Arguments<'_>) {

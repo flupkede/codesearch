@@ -2300,7 +2300,7 @@ async fn healthz_is_unauthenticated_on_network_bind() {
 /// `project_path.join(DB_DIR_NAME)` derivation the serve readers use.
 #[tokio::test]
 async fn indexing_progress_surfaces_on_status_and_info_then_disappears() {
-    let (_tmp, repo_path, bare) = state_with_repo("progressrepo");
+    let (_tmp, _repo_path, bare) = state_with_repo("progressrepo");
     let state = Arc::new(bare);
 
     // /status answers "starting" until a snapshot exists; the real pass

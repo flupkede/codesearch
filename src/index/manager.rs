@@ -5217,6 +5217,95 @@ mod tests {
         );
     }
 
+    /// The manager publishes live progress for a batch it owns (FSW shape:
+    /// no entry registered beforehand) and leaves a caller-owned entry
+    /// (refresh-pass shape) intact, advancing its counters. Both shapes run
+    /// on 0-chunk files, so no model is loaded — same CI-safety as the test
+    /// above.
+    #[tokio::test]
+    async fn index_files_in_batches_publishes_and_unregisters_progress() {
+        use crate::embed::EmbeddingServicePool;
+
+        let temp = tempdir().unwrap();
+        let codebase_path = temp.path().join("codebase");
+        let db_path = temp.path().join("db");
+        std::fs::create_dir_all(&codebase_path).unwrap();
+        std::fs::create_dir_all(&db_path).unwrap();
+        create_metadata_json(&db_path, 4);
+
+        let unreadable = codebase_path.join("blocked.rs");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let empty = codebase_path.join("empty.rs");
+        std::fs::write(&empty, "").unwrap();
+        let files = vec![
+            crate::file::FileInfo {
+                path: unreadable.clone(),
+                language: crate::file::Language::from_path(&unreadable),
+                size: 0,
+            },
+            crate::file::FileInfo {
+                path: empty.clone(),
+                language: crate::file::Language::from_path(&empty),
+                size: 0,
+            },
+        ];
+        let stores = create_test_stores(&db_path, 4).await;
+        let pool = Arc::new(EmbeddingServicePool::new(Some(temp.path().join("models"))));
+        let mut file_meta = FileMetaStore::load_or_create(&db_path, "test-model", 4).unwrap();
+
+        // FSW-batch shape: no entry beforehand — the call registers its own
+        // and unregisters it on completion.
+        assert!(
+            crate::index::progress::snapshot(&db_path).is_none(),
+            "precondition: no live entry"
+        );
+        IndexManager::index_files_in_batches(
+            &codebase_path,
+            &db_path,
+            &stores,
+            &files,
+            &mut file_meta,
+            crate::embed::EmbeddingModel::Local(crate::embed::ModelType::AllMiniLML6V2Q),
+            &CancellationToken::new(),
+            Some(&pool),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::index::progress::snapshot(&db_path).is_none(),
+            "owned entry must be unregistered once the batch ends"
+        );
+
+        // Refresh-pass shape: the caller registered and owns the entry; the
+        // batch advances it instead of replacing it, and it survives.
+        let guard = crate::index::progress::begin(&db_path);
+        IndexManager::index_files_in_batches(
+            &codebase_path,
+            &db_path,
+            &stores,
+            &files,
+            &mut file_meta,
+            crate::embed::EmbeddingModel::Local(crate::embed::ModelType::AllMiniLML6V2Q),
+            &CancellationToken::new(),
+            Some(&pool),
+            None,
+        )
+        .await
+        .unwrap();
+        let snap = crate::index::progress::snapshot(&db_path)
+            .expect("caller-owned entry must survive the batch");
+        assert_eq!(snap.files_total, 2, "files_total set from the batch size");
+        assert_eq!(
+            snap.files_done, 2,
+            "every file advances, including unreadable ones (counted before the read)"
+        );
+        assert_eq!(snap.chunks_done, 0, "no embeddable chunks in this fixture");
+        assert_eq!(snap.phase, "embedding");
+        drop(guard);
+        assert!(crate::index::progress::snapshot(&db_path).is_none());
+    }
+
     /// A removals-only FSW batch clears the tracked entries AND their chunks
     /// from the vector store, without any embedding (no additions in the
     /// batch) — the batched removal path's happy shape.

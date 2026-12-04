@@ -83,6 +83,13 @@ pub enum IndexCommands {
         json: bool,
     },
 
+    /// Show live indexing progress for a repository (from a running serve;
+    /// falls back to on-disk stats without one)
+    Status {
+        /// Repository alias (required — use "index list" to see aliases)
+        alias: String,
+    },
+
     /// Rebuild symbol index (C# via scip-csharp) for a repository
     Symbol {
         /// Repository alias (required — use "index list" to see aliases)
@@ -703,7 +710,7 @@ pub enum Commands {
 
 /// Base URL for the codesearch serve instance.
 /// Override via `CODESEARCH_SERVE_HOST` and `CODESEARCH_SERVE_PORT` env vars.
-fn serve_base_url() -> String {
+pub(crate) fn serve_base_url() -> String {
     use crate::constants::{resolve_serve_host, DEFAULT_SERVE_PORT};
     let host = resolve_serve_host();
     let port = std::env::var(SERVE_PORT_ENV)
@@ -1341,6 +1348,7 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
                     IndexCommands::Symbol { alias, force } => {
                         trigger_symbol_reindex_via_api(&alias, force).await
                     }
+                    IndexCommands::Status { alias } => crate::index::index_status(&alias).await,
                     IndexCommands::Reindex {
                         alias,
                         force,

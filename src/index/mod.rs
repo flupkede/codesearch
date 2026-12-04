@@ -2216,6 +2216,213 @@ pub async fn list_index_status() -> Result<()> {
 
     Ok(())
 }
+
+/// `codesearch index status <alias>`: live indexing progress from the running
+/// serve's in-process registry; without a reachable serve, the on-disk
+/// totals plus the writer-lock state. Progress exists only while a pass
+/// runs, so an absent key is the normal idle answer, not an error.
+/// What `index status` should render after consulting the serve.
+#[derive(Debug)]
+enum IndexStatusAnswer {
+    /// Serve answered and knows the alias: render this /status entry.
+    Live(serde_json::Value),
+    /// Serve unreachable or failed benignly: render on-disk state. The
+    /// option is a stderr note explaining why (None for a plain
+    /// connection failure — nothing to explain).
+    Local(Option<String>),
+}
+
+/// Ask the running serve what `index status` should show for `alias`.
+/// Decouples the dispatch decisions (serve-first, auth-abort, fallback)
+/// from the printing so tests can pin them without stdout capture.
+async fn fetch_index_status_answer(alias: &str) -> Result<IndexStatusAnswer> {
+    let base_url = crate::cli::serve_base_url();
+
+    // build_serve_client attaches the CODESEARCH_SERVE_API_KEY header when
+    // set — a network-bound serve rejects bare clients (issue #132).
+    let client =
+        build_serve_client(std::time::Duration::from_secs(5)).map_err(|e| anyhow::anyhow!(e))?;
+    let resp = client
+        .get(format!("{base_url}{}", crate::constants::STATUS_PATH))
+        .send()
+        .await;
+
+    match resp {
+        Ok(resp) if resp.status().is_success() => {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| anyhow::anyhow!("serve /status returned invalid JSON: {e}"))?;
+            let entry = body
+                .get("repos")
+                .and_then(|v| v.as_array())
+                .and_then(|repos| {
+                    repos
+                        .iter()
+                        .find(|r| r.get("alias").and_then(|a| a.as_str()) == Some(alias))
+                });
+            match entry {
+                Some(entry) => Ok(IndexStatusAnswer::Live(entry.clone())),
+                None => anyhow::bail!(
+                    "Unknown alias '{alias}' on serve at {base_url} — use `codesearch index list` to see registered repos"
+                ),
+            }
+        }
+        Ok(resp) => {
+            // A reachable serve that rejects us is NOT a fallback case: the
+            // local view would silently hide a running pass.
+            if let Some(hint) = auth_failure_hint(resp.status()) {
+                return Err(anyhow::anyhow!(hint));
+            }
+            Ok(IndexStatusAnswer::Local(Some(format!(
+                "serve returned {}",
+                resp.status()
+            ))))
+        }
+        // Serve down (refused/timeout): the on-disk view is the honest answer.
+        Err(_) => Ok(IndexStatusAnswer::Local(None)),
+    }
+}
+
+pub async fn index_status(alias: &str) -> Result<()> {
+    match fetch_index_status_answer(alias).await? {
+        IndexStatusAnswer::Live(entry) => print_index_status_entry(alias, &entry),
+        IndexStatusAnswer::Local(note) => {
+            if let Some(note) = note {
+                eprintln!("{}", format!("⚠️  {note} — showing on-disk state").yellow());
+            }
+            print_local_index_status(alias).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The live-indexing counters a /status entry carries, parsed from the
+/// untyped JSON. `None` when the entry has no `indexing_progress` key —
+/// the normal idle answer.
+struct StatusProgress {
+    phase: String,
+    files_done: u64,
+    files_total: u64,
+    files_percent: Option<u64>,
+    chunks_done: u64,
+    elapsed_secs: u64,
+}
+
+fn status_progress_fields(entry: &serde_json::Value) -> Option<StatusProgress> {
+    let p = entry.get("indexing_progress")?;
+    Some(StatusProgress {
+        phase: p
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("indexing")
+            .to_string(),
+        files_done: p.get("files_done").and_then(|v| v.as_u64()).unwrap_or(0),
+        files_total: p.get("files_total").and_then(|v| v.as_u64()).unwrap_or(0),
+        files_percent: p.get("files_percent").and_then(|v| v.as_u64()),
+        chunks_done: p.get("chunks_done").and_then(|v| v.as_u64()).unwrap_or(0),
+        elapsed_secs: p.get("elapsed_secs").and_then(|v| v.as_u64()).unwrap_or(0),
+    })
+}
+
+/// Render one /status repo entry: live counters while a pass runs, the
+/// repo's state label otherwise.
+fn print_index_status_entry(alias: &str, entry: &serde_json::Value) {
+    let status = entry
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    println!(
+        "{}",
+        format!("📊 Index status — {alias}").bright_cyan().bold()
+    );
+    match status_progress_fields(entry) {
+        Some(p) => {
+            let files_txt = if p.files_total > 0 {
+                format!("{}/{} files", p.files_done, p.files_total)
+            } else {
+                format!("{} files", p.files_done)
+            };
+            let pct_txt = p
+                .files_percent
+                .map(|pct| format!(" ({pct}%)"))
+                .unwrap_or_default();
+            println!("  Status:     {}", "indexing".bright_yellow());
+            println!("  Phase:      {}", p.phase);
+            println!("  Files:      {files_txt}{pct_txt}");
+            println!("  Embeddings: {} chunks embedded", p.chunks_done);
+            println!(
+                "  Elapsed:    {}",
+                crate::output::format_elapsed_secs(p.elapsed_secs)
+            );
+        }
+        None => {
+            println!("  Status:     {status}");
+            println!("  No indexing pass running.");
+            println!("  Start one with `codesearch index reindex {alias}` and rerun to watch live progress.");
+        }
+    }
+}
+
+/// Serve-less fallback for `index status`: what metadata.json knows plus the
+/// writer-lock state. Deliberately opens no LMDB handle — the lock probe is
+/// a file-lock try, so this cannot contend with a live writer.
+async fn print_local_index_status(alias: &str) -> Result<()> {
+    let config = crate::db_discovery::repos::ReposConfig::load().unwrap_or_default();
+    let Some(project_path) = config.resolve(alias) else {
+        anyhow::bail!(
+            "Unknown alias '{alias}' — use `codesearch index list` to see registered repos"
+        );
+    };
+    let db_path = project_path.join(crate::constants::DB_DIR_NAME);
+
+    println!(
+        "{}",
+        format!("📊 Index status — {alias} (serve not running)")
+            .bright_cyan()
+            .bold()
+    );
+    if !db_path.exists() {
+        println!("  No index database at {}", db_path.display());
+        println!("  Index it with: codesearch index add");
+        return Ok(());
+    }
+
+    let mut chunks = 0u64;
+    let mut files = 0u64;
+    let mut model = String::from("unknown");
+    if let Ok(content) = std::fs::read_to_string(db_path.join("metadata.json")) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+            model = json
+                .get("model_short_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            chunks = json
+                .get("total_chunks")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            files = json
+                .get("total_files")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+        }
+    }
+    let locked = codesearch_core::index::is_database_locked(&db_path);
+    println!("  Chunks:     {chunks}");
+    println!("  Files:      {files}");
+    println!("  Model:      {model}");
+    println!(
+        "  Lock:       {}",
+        if locked {
+            "held (an indexing pass or writer is active)"
+        } else {
+            "free"
+        }
+    );
+    println!("  Live progress is only visible while `codesearch serve` runs.");
+    Ok(())
+}
 #[allow(dead_code)]
 async fn get_db_stats(db_path: &Path) -> Result<DbStats> {
     use crate::vectordb::VectorStore;
@@ -4065,5 +4272,158 @@ mod index_model_resolution_tests {
             resolve_index_model(&db, false, None).unwrap(),
             EmbeddingModel::default()
         );
+    }
+}
+
+/// Tests for the `index status` dispatch decisions (serve-first, auth
+/// abort, benign-failure fallback, unreachable fallback) and the
+/// untyped-JSON progress parse — the orchestration layer between the
+/// tested wire contract (serve tests) and the printers.
+#[cfg(test)]
+mod index_status_tests {
+    use super::{fetch_index_status_answer, status_progress_fields, IndexStatusAnswer};
+    use crate::testing::EnvRestore;
+    use serial_test::serial;
+    use std::time::Duration;
+
+    // Every test here is `#[serial]`: they repoint the process-global serve
+    // address (port + host env vars) the fetch reads.
+
+    fn serve_env_guard(port: u16) -> EnvRestore {
+        EnvRestore::set(&[
+            (crate::constants::SERVE_PORT_ENV, port.to_string().as_str()),
+            (crate::constants::SERVE_HOST_ENV, "127.0.0.1"),
+        ])
+    }
+
+    /// Bind an ephemeral serve answering GET /status with `status`/`body`.
+    async fn spawn_status_server(status: u16, body: serde_json::Value) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/status",
+                axum::routing::get(move || async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(body),
+                    )
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        port
+    }
+
+    /// Bind an ephemeral listener whose connections are accepted and closed
+    /// immediately (TCP RST) — the hermetic "serve is down" shape: the reset
+    /// surfaces as a non-timeout connect error, classified as unreachable.
+    async fn spawn_reset_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        port
+    }
+
+    fn live_body() -> serde_json::Value {
+        serde_json::json!({
+            "repos": [{
+                "alias": "demo",
+                "status": "idle",
+                "indexing_progress": {
+                    "phase": "embedding",
+                    "files_done": 3,
+                    "files_total": 4,
+                    "files_percent": 75,
+                    "chunks_done": 42,
+                    "elapsed_secs": 65
+                }
+            }]
+        })
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn live_entry_from_a_healthy_serve_is_parsed() {
+        let port = spawn_status_server(200, live_body()).await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Live(entry) => {
+                let p = status_progress_fields(&entry).expect("progress present");
+                assert_eq!(p.phase, "embedding");
+                assert_eq!(p.files_done, 3);
+                assert_eq!(p.files_total, 4);
+                assert_eq!(p.files_percent, Some(75));
+                assert_eq!(p.chunks_done, 42);
+                assert_eq!(p.elapsed_secs, 65);
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
+    }
+
+    /// An entry without `indexing_progress` is the idle answer, not an error:
+    /// the parse must yield None so the renderer takes the idle branch.
+    #[tokio::test]
+    #[serial]
+    async fn idle_entry_parses_to_none() {
+        let body = serde_json::json!({"repos": [{"alias": "demo", "status": "idle"}]});
+        let port = spawn_status_server(200, body).await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Live(entry) => {
+                assert!(status_progress_fields(&entry).is_none());
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unknown_alias_on_a_healthy_serve_errors() {
+        let port = spawn_status_server(200, serde_json::json!({"repos": []})).await;
+        let _guard = serve_env_guard(port);
+        let err = fetch_index_status_answer("nope").await.unwrap_err();
+        assert!(err.to_string().contains("Unknown alias"), "{err}");
+    }
+
+    /// A reachable serve that rejects us is NOT a fallback case: the local
+    /// view would silently hide a running pass.
+    #[tokio::test]
+    #[serial]
+    async fn auth_rejection_aborts_instead_of_falling_back() {
+        let port = spawn_status_server(401, serde_json::json!({"error": "unauthorized"})).await;
+        let _guard = serve_env_guard(port);
+        let err = fetch_index_status_answer("demo").await.unwrap_err();
+        assert!(err.to_string().contains("401"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn benign_serve_failure_falls_back_with_a_note() {
+        let port = spawn_status_server(503, serde_json::json!({"error": "busy"})).await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Local(Some(note)) => assert!(note.contains("503"), "{note}"),
+            other => panic!("expected Local with note, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unreachable_serve_falls_back_without_a_note() {
+        let port = spawn_reset_server().await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Local(None) => {}
+            other => panic!("expected Local(None), got {other:?}"),
+        }
     }
 }

@@ -1098,17 +1098,6 @@ pub fn render_footer(
 // Overlay rendering
 // ---------------------------------------------------------------------------
 
-/// Human text for an elapsed-seconds count ("45s", "1m 12s", "1h 03m").
-pub(crate) fn format_elapsed_secs(secs: u64) -> String {
-    if secs >= 3600 {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
 /// Peer-reported progress converts into the same snapshot shape the local
 /// registry produces, so both overlays render through one text builder.
 impl From<codesearch_core::federation::RemoteIndexingProgress>
@@ -1146,7 +1135,7 @@ pub(crate) fn indexing_progress_text(
         .unwrap_or_default();
     format!(
         "{phase} · {files}{pct} · {chunks_done} chunks · {}",
-        format_elapsed_secs(elapsed_secs)
+        crate::output::format_elapsed_secs(elapsed_secs)
     )
 }
 
