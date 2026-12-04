@@ -5773,6 +5773,45 @@ async fn phase_2_never_marks_a_missing_repo_indexing() {
     );
 }
 
+/// The shared progress-line renderer both info overlays lean on: the
+/// composed line shape and its two shapes (with and without a known total)
+/// are pinned here so the TUI and CLI outputs cannot silently drift apart.
+#[test]
+fn indexing_progress_text_composes_the_shared_line() {
+    use crate::serve::tui_common::indexing_progress_text;
+
+    assert_eq!(
+        indexing_progress_text("embedding", 3, 120, Some(3), 42, 72),
+        "embedding · 3/120 files (3%) · 42 chunks · 1m 12s"
+    );
+    // No total yet (scanning phase): bare count, no percent segment.
+    assert_eq!(
+        indexing_progress_text("scanning", 0, 0, None, 0, 45),
+        "scanning · 0 files · 0 chunks · 45s"
+    );
+}
+
+/// The peer-reported progress type converts into the same snapshot shape
+/// the local registry produces — the bridge that lets both overlays render
+/// through one text builder.
+#[test]
+fn remote_progress_converts_into_the_shared_snapshot_shape() {
+    let remote = codesearch_core::federation::RemoteIndexingProgress {
+        phase: "embedding".to_string(),
+        files_done: 3,
+        files_total: 120,
+        files_percent: Some(3),
+        chunks_done: 42,
+        elapsed_secs: 72,
+    };
+    let snap: crate::index::progress::IndexProgressSnapshot = remote.into();
+    assert_eq!(snap.phase, "embedding");
+    assert_eq!(snap.files_done, 3);
+    assert_eq!(snap.files_total, 120);
+    assert_eq!(snap.chunks_done, 42);
+    assert_eq!(snap.elapsed_secs, 72);
+}
+
 /// The serve-tui `i` overlay reads the DURABLE warnings from the on-disk
 /// meta (survives a restart, unlike the in-memory status) and prefixes them
 /// with the language. A repo whose meta carries no warnings yields none.

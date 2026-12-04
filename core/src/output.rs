@@ -49,6 +49,19 @@ pub fn format_elapsed_secs(secs: u64) -> String {
     }
 }
 
+#[cfg(test)]
+mod elapsed_tests {
+    use super::format_elapsed_secs;
+
+    #[test]
+    fn format_elapsed_secs_renders_the_three_branches() {
+        assert_eq!(format_elapsed_secs(45), "45s");
+        assert_eq!(format_elapsed_secs(72), "1m 12s");
+        assert_eq!(format_elapsed_secs(3723), "1h 02m");
+        assert_eq!(format_elapsed_secs(3780), "1h 03m");
+    }
+}
+
 /// Print a message only if not in quiet mode (non-macro version for better compatibility)
 /// Uses stderr to avoid corrupting stdout-based protocols (MCP, JSON output)
 pub fn print_info(args: std::fmt::Arguments<'_>) {

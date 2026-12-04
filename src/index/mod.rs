@@ -2288,10 +2288,10 @@ pub async fn index_status(alias: &str) -> Result<()> {
     match fetch_index_status_answer(alias).await? {
         IndexStatusAnswer::Live(entry) => print_index_status_entry(alias, &entry),
         IndexStatusAnswer::Local(note) => {
-            if let Some(note) = note {
+            if let Some(note) = &note {
                 eprintln!("{}", format!("⚠️  {note} — showing on-disk state").yellow());
             }
-            print_local_index_status(alias).await?;
+            print_local_index_status(alias, note.as_deref()).await?;
         }
     }
     Ok(())
@@ -2366,8 +2366,10 @@ fn print_index_status_entry(alias: &str, entry: &serde_json::Value) {
 
 /// Serve-less fallback for `index status`: what metadata.json knows plus the
 /// writer-lock state. Deliberately opens no LMDB handle — the lock probe is
-/// a file-lock try, so this cannot contend with a live writer.
-async fn print_local_index_status(alias: &str) -> Result<()> {
+/// a file-lock try, so this cannot contend with a live writer. `serve_note`
+/// explains why the serve path was not taken ("serve returned 503"); None
+/// means the serve is simply not running.
+async fn print_local_index_status(alias: &str, serve_note: Option<&str>) -> Result<()> {
     let config = crate::db_discovery::repos::ReposConfig::load().unwrap_or_default();
     let Some(project_path) = config.resolve(alias) else {
         anyhow::bail!(
@@ -2376,9 +2378,10 @@ async fn print_local_index_status(alias: &str) -> Result<()> {
     };
     let db_path = project_path.join(crate::constants::DB_DIR_NAME);
 
+    let reason = serve_note.unwrap_or("serve not running");
     println!(
         "{}",
-        format!("📊 Index status — {alias} (serve not running)")
+        format!("📊 Index status — {alias} ({reason})")
             .bright_cyan()
             .bold()
     );
@@ -2420,7 +2423,11 @@ async fn print_local_index_status(alias: &str) -> Result<()> {
             "free"
         }
     );
-    println!("  Live progress is only visible while `codesearch serve` runs.");
+    if serve_note.is_some() {
+        println!("  Live progress will reappear once the serve answers normally.");
+    } else {
+        println!("  Live progress is only visible while `codesearch serve` runs.");
+    }
     Ok(())
 }
 #[allow(dead_code)]
