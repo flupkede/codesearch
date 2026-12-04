@@ -683,8 +683,16 @@ impl IndexManager {
         db_path: &Path,
         cancel_token: &CancellationToken,
     ) -> Result<Option<crate::limits::JobPermit>> {
-        let queued = crate::index::progress::begin(db_path);
-        queued.set_phase(crate::index::progress::PHASE_QUEUED);
+        // Only label the wait when no live pass holds the entry: a same-repo
+        // pass already embedding must not be relabeled as waiting by a second
+        // pass queuing behind the gate (begin() would replace its entry).
+        let queued = if crate::index::progress::lookup(db_path).is_none() {
+            let guard = crate::index::progress::begin(db_path);
+            guard.set_phase(crate::index::progress::PHASE_QUEUED);
+            Some(guard)
+        } else {
+            None
+        };
         let permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
             crate::limits::JobAcquire::Ready(permit) => permit,
             crate::limits::JobAcquire::Cancelled => {
@@ -3938,6 +3946,81 @@ mod tests {
             crate::limits::JobAcquire::Cancelled
         ));
         drop(held);
+    }
+
+    /// The queued-phase publication: with the only heavy-job slot held, the
+    /// wait registers a `queued` entry that is gone once the grant lands; a
+    /// free slot publishes nothing; and a live pass's entry is never
+    /// relabeled by a same-repo pass queuing behind the gate.
+    #[tokio::test]
+    async fn acquire_job_permit_publishing_queue_labels_only_a_real_wait() {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("db");
+        let gate = crate::limits::JobGate::with_config(1, 0);
+        let gated = Arc::new(
+            create_test_stores(&db, 4)
+                .await
+                .with_job_gate(Arc::clone(&gate)),
+        );
+        let held = gate.acquire().await;
+
+        // Slot held: the wait publishes the queued phase.
+        let waiter = CancellationToken::new();
+        let (gated2, db2, waiter2) = (gated.clone(), db.clone(), waiter.clone());
+        let task = tokio::spawn(async move {
+            IndexManager::acquire_job_permit_publishing_queue(&gated2, &db2, &waiter2).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            crate::index::progress::snapshot(&db)
+                .expect("queued entry live")
+                .phase,
+            "queued"
+        );
+
+        // Grant: the queued entry is unregistered, the permit delivered.
+        drop(held);
+        let permit = task.await.unwrap().expect("granted");
+        assert!(permit.is_some());
+        assert!(crate::index::progress::snapshot(&db).is_none());
+        drop(permit);
+
+        // Free slot: nothing is published at all.
+        IndexManager::acquire_job_permit_publishing_queue(&gated, &db, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(crate::index::progress::snapshot(&db).is_none());
+
+        // A live pass's entry is never relabeled: with an embedding entry
+        // present, a queued wait publishes nothing and leaves it intact.
+        let live = crate::index::progress::begin(&db);
+        live.set_phase(crate::index::progress::PHASE_EMBEDDING);
+        let held2 = gate.acquire().await;
+        let (gated3, db3) = (gated.clone(), db.clone());
+        let task = tokio::spawn(async move {
+            IndexManager::acquire_job_permit_publishing_queue(
+                &gated3,
+                &db3,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            crate::index::progress::snapshot(&db)
+                .expect("live entry")
+                .phase,
+            "embedding",
+            "a live pass must not be relabeled as queued"
+        );
+        drop(held2);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            crate::index::progress::snapshot(&db)
+                .expect("still live")
+                .phase,
+            "embedding"
+        );
     }
 
     /// A gated refresh must (a) wait while the only slot is held and (b)
