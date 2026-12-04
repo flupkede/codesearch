@@ -4609,6 +4609,50 @@ async fn self_clean_keeps_the_db_dir_of_a_still_registered_repo() {
     );
 }
 
+/// End-to-end guard over the cold-open FSW task: a token cancelled by idle
+/// eviction (repo stays registered) must NOT delete the DB dir, and the repo
+/// must reopen cleanly afterwards. The task guard used to decide on the token
+/// alone and wiped the live index, leaving serve answering "no index" until a
+/// full reindex.
+#[tokio::test]
+async fn eviction_cancelled_cold_open_keeps_registered_db_dir() {
+    let (_tmp, repo_path, state) = state_with_repo("evictkeep");
+    // Seed an openable DB (same recipe as concurrent_cold_opens_share_one_stores_arc,
+    // plus the file_meta marker `needs_initial_indexing` requires — without it
+    // the IndexManager takes the Err branch and no FSW task is spawned at all).
+    let db_path = repo_path.join(DB_DIR_NAME);
+    std::fs::create_dir(&db_path).unwrap();
+    let mut f = std::fs::File::create(db_path.join("metadata.json")).unwrap();
+    write!(f, "{{\"dimensions\":384}}").unwrap();
+    drop(f);
+    std::fs::File::create(db_path.join(crate::constants::FILE_META_DB_NAME)).unwrap();
+
+    let stores = state.get_or_open_stores("evictkeep", true).await.unwrap();
+
+    // Idle eviction: drop the RepoState and cancel the FSW token while the
+    // config entry stays. Direct cancel rather than `evict_idle_repos` so the
+    // task handle stays in `fsw_tasks` and the test can join it — eviction
+    // detaches (drops) the handle instead.
+    if let Some((_, RepoState::Write { cancel_token, .. })) = state.repos.remove("evictkeep") {
+        cancel_token.cancel();
+    }
+    drop(stores); // the task is now the last LMDB holder, like in production
+    let (_, handle) = state
+        .fsw_tasks
+        .remove("evictkeep")
+        .expect("cold open must have spawned the FSW task");
+    handle.await.unwrap();
+
+    assert!(
+        db_path.exists(),
+        "eviction-cancelled cold-open task deleted the DB dir of a still-registered repo"
+    );
+    state
+        .get_or_open_stores("evictkeep", true)
+        .await
+        .expect("a kept DB dir must let the repo reopen after eviction");
+}
+
 #[tokio::test]
 #[serial]
 async fn own_lmdb_holder_and_indexing_count_as_held_in_process() {

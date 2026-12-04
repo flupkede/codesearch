@@ -14,6 +14,12 @@ more PRs land; when the release is actually tagged, the same section is
 finalized in place with a date — no renaming/migration step needed.
 -->
 
+## [1.9.1]
+
+### Fixed
+
+- **Idle eviction no longer deletes a live repo's `.codesearch.db`.** The cold-open FSW task's post-build guard treated "cancel token cancelled" as "the repo was removed" and deleted the DB directory unconditionally — but idle eviction cancels that same token while the repo stays registered, so a healthy index could be wiped mid-serve: the next query reopened a missing database and the repo answered "no index" until a full force reindex. The guard now shares the other post-build guards' `self_clean_if_unregistered` decision — the registration check, not the token, decides — reached through an `Arc` clone of the config lock captured into the task, with a regression test that drives the real cold-open task through an eviction cancellation and asserts the directory survives and the repo reopens.
+
 ## [1.9.0] - 2026-12-02
 
 ### Added

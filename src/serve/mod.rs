@@ -350,7 +350,12 @@ pub(crate) struct ServeState {
     /// enqueue racing the worker's exit re-spawns cleanly (no lost wake-up).
     format_recovery_worker_started: std::sync::atomic::AtomicBool,
     /// Loaded repos config (alias → path).
-    config: std::sync::RwLock<ReposConfig>,
+    ///
+    /// `Arc` so the cold-open FSW task — which outlives the `&self` borrow
+    /// that spawned it — can consult registration at cleanup time and decide
+    /// whether a cancelled build's DB dir is truly orphaned. Same
+    /// cheap-clone-for-detached-tasks pattern as `csharp_index_status`.
+    config: Arc<std::sync::RwLock<ReposConfig>>,
     /// Last observed mtime of the repos config file.
     config_mtime: std::sync::RwLock<Option<std::time::SystemTime>>,
     /// Optional override for the repos config path (used in tests to avoid env vars).
@@ -546,7 +551,7 @@ impl ServeState {
             format_recovery_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             format_recovery_done: DashMap::new(),
             format_recovery_worker_started: std::sync::atomic::AtomicBool::new(false),
-            config: std::sync::RwLock::new(config),
+            config: Arc::new(std::sync::RwLock::new(config)),
             config_mtime: std::sync::RwLock::new(None),
             config_path_override,
             active_reindexes: Arc::new(DashMap::new()),
@@ -3225,11 +3230,20 @@ impl ServeState {
     /// the index of a live repo — the very symptom these paths exist to avoid
     /// — so the registration check, not the token, decides.
     fn self_clean_if_unregistered(&self, alias: &str, db_path: &std::path::Path) {
+        Self::self_clean_if_unregistered_with(&self.config, alias, db_path);
+    }
+
+    /// [`Self::self_clean_if_unregistered`] for callers holding only a clone
+    /// of the config lock (the cold-open FSW task), not `&self`.
+    fn self_clean_if_unregistered_with(
+        config: &std::sync::RwLock<ReposConfig>,
+        alias: &str,
+        db_path: &std::path::Path,
+    ) {
         // Poisoned lock defaults to "registered": here the fallback decides
         // whether to DELETE, so it must fail towards keeping the directory —
         // unlike `is_alias_live`, whose `false` merely means "stop".
-        let registered = self
-            .config
+        let registered = config
             .read()
             .map(|c| c.resolve(alias).is_some())
             .unwrap_or(true);
@@ -3791,6 +3805,7 @@ impl ServeState {
                     let stores_for_task = stores_arc.clone();
                     let im_for_task = im_arc.clone();
                     let token_for_task = token.clone();
+                    let config_for_task = self.config.clone();
                     let notifier = self.make_csharp_notifier(alias);
                     let indexing_cb = self.make_indexing_status_callback(alias);
 
@@ -3826,12 +3841,16 @@ impl ServeState {
                             // in `await_fsw_shutdown` actually holds.
                             drop(im_for_task);
                             drop(stores_for_task);
-                            // NOTE: this cold-open FSW task cannot reach the
-                            // config (`get_or_open_stores` takes `&self`), so
-                            // it keeps the token-only rule. Its token is the
-                            // FSW one, which the stale-marker cleanup never
-                            // cancels.
-                            ServeState::remove_orphaned_db_dir(&alias_clone, &db_path_clone);
+                            // The token alone does not imply removal: idle
+                            // eviction cancels this same token while the repo
+                            // stays registered, so the registration check —
+                            // not the token — decides whether the dir is
+                            // truly orphaned.
+                            Self::self_clean_if_unregistered_with(
+                                &config_for_task,
+                                &alias_clone,
+                                &db_path_clone,
+                            );
                             return;
                         }
 
