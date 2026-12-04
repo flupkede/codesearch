@@ -5856,6 +5856,99 @@ fn remote_progress_converts_into_the_shared_snapshot_shape() {
     assert_eq!(snap.elapsed_secs, 72);
 }
 
+/// A live progress refresh updates only the overlay whose alias matches: the
+/// local Info overlay's Indexing line (set AND cleared on `None`), the
+/// mounted-remote overlay's Ready stats — and never a different alias or a
+/// non-info overlay, so a late refresh cannot clobber what is on screen.
+#[test]
+fn apply_progress_update_targets_only_the_matching_overlay() {
+    use crate::serve::tui_common::{
+        apply_progress_update, OverlayState, RemoteIndexStats, RemoteStatsState,
+    };
+    let snap = || crate::index::progress::IndexProgressSnapshot {
+        phase: "embedding".to_string(),
+        files_done: 3,
+        files_total: 10,
+        chunks_done: 7,
+        elapsed_secs: 65,
+    };
+
+    let mut ov = Some(OverlayState::Info {
+        alias: "demo.app".to_string(),
+        path: String::new(),
+        chunks: 0,
+        files: 0,
+        max_chunk_id: 0,
+        db_size_human: String::new(),
+        model: String::new(),
+        dims: 0,
+        lock: "write".to_string(),
+        index_age: String::new(),
+        last_compact: "never".to_string(),
+        symbol_warnings: vec![],
+        symbol_index: Vec::new(),
+        indexing_progress: None,
+        copy_feedback: None,
+    });
+    assert!(apply_progress_update(&mut ov, "demo.app", Some(snap())));
+    match &ov {
+        Some(OverlayState::Info {
+            indexing_progress, ..
+        }) => {
+            assert_eq!(indexing_progress.as_ref().expect("set").files_done, 3)
+        }
+        _ => panic!("expected Info overlay"),
+    }
+    // Pass ended: the line clears.
+    assert!(apply_progress_update(&mut ov, "demo.app", None));
+    match &ov {
+        Some(OverlayState::Info {
+            indexing_progress, ..
+        }) => {
+            assert!(indexing_progress.is_none())
+        }
+        _ => panic!("expected Info overlay"),
+    }
+
+    let mut remote = Some(OverlayState::RemoteInfo {
+        alias: "mount".to_string(),
+        peer_url: String::new(),
+        status: String::new(),
+        lock: String::new(),
+        changes: 0,
+        tool_call_count: 0,
+        last_tool_call: None,
+        stats: RemoteStatsState::Ready(RemoteIndexStats {
+            path: String::new(),
+            chunks: 1,
+            files: 1,
+            db_size_human: String::new(),
+            model: String::new(),
+            indexing_progress: None,
+        }),
+    });
+    assert!(apply_progress_update(&mut remote, "mount", Some(snap())));
+    match &remote {
+        Some(OverlayState::RemoteInfo {
+            stats: RemoteStatsState::Ready(s),
+            ..
+        }) => assert_eq!(s.indexing_progress.as_ref().expect("set").chunks_done, 7),
+        _ => panic!("expected RemoteInfo overlay"),
+    }
+    // A different alias (the previous overlay's refresh arriving late) is
+    // ignored.
+    assert!(!apply_progress_update(
+        &mut remote,
+        "demo.app",
+        Some(snap())
+    ));
+
+    let mut doc = Some(OverlayState::DoctorRunning {
+        alias: "demo.app".to_string(),
+    });
+    assert!(!apply_progress_update(&mut doc, "demo.app", Some(snap())));
+}
+
 /// The serve-tui `i` overlay reads the DURABLE warnings from the on-disk
 /// meta (survives a restart, unlike the in-memory status) and prefixes them
 /// with the language. A repo whose meta carries no warnings yields none.

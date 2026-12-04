@@ -61,7 +61,6 @@ use crate::index::{
     CSharpRebuildNotifier, IndexManager, IndexingHeartbeat, IndexingStatusCallback, SharedStores,
     SymbolRebuildSignal,
 };
-use crate::limits::JobAcquire;
 use crate::mcp::types::HealthResponse;
 use crate::symbols::{csharp, RebuildScope, SymbolIndexerRegistry};
 
@@ -7348,9 +7347,17 @@ async fn add_repo_handler(
         // cancellation-aware: a repo removed while queued behind another build
         // must not keep its stores (and a queue position) parked.
         if !adopt_existing {
-            let _job_permit = match stores.acquire_job_permit_or_cancel(&token_for_task).await {
-                JobAcquire::Ready(permit) => permit,
-                JobAcquire::Cancelled => {
+            // Publish the queue wait (same helper as every manager path) so
+            // the TUI/`index status` show "waiting", not an active indexer.
+            let _job_permit = match IndexManager::acquire_job_permit_publishing_queue(
+                &stores,
+                &db_path,
+                &token_for_task,
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(_) => {
                     state_bg.end_indexing(&alias_bg, IndexingOwner::Reindex);
                     return;
                 }

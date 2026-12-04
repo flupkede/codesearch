@@ -672,6 +672,29 @@ impl IndexManager {
     /// and once per batch. Callers tracking an `active_reindexes` marker pass
     /// a closure that renews it; without renewal a refresh running past
     /// `MAX_INDEXING_SECS` loses the marker and races the reaper/FSW.
+    /// Acquire the heavy-job permit, publishing a `queued`-phase progress
+    /// entry for the wait: the TUI and `index status` then show "waiting"
+    /// instead of an active-looking indexer. Dropping the guard right after
+    /// the grant unregisters the entry; the running pass's own `begin()`
+    /// publishes the live one. Cancellation unregisters via the guard.
+    /// `pub(crate)`: the serve's force-reindex build_index wait uses it too.
+    pub(crate) async fn acquire_job_permit_publishing_queue(
+        stores: &SharedStores,
+        db_path: &Path,
+        cancel_token: &CancellationToken,
+    ) -> Result<Option<crate::limits::JobPermit>> {
+        let queued = crate::index::progress::begin(db_path);
+        queued.set_phase(crate::index::progress::PHASE_QUEUED);
+        let permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
+            crate::limits::JobAcquire::Ready(permit) => permit,
+            crate::limits::JobAcquire::Cancelled => {
+                return Err(anyhow::anyhow!("indexing cancelled"));
+            }
+        };
+        drop(queued);
+        Ok(permit)
+    }
+
     pub async fn perform_incremental_refresh_with_stores(
         codebase_path: &Path,
         db_path: &Path,
@@ -686,12 +709,8 @@ impl IndexManager {
         // `CODESEARCH_INDEX_JOBS` repos do this at once. Queries never take it.
         // Cancellation-aware: a queued job that was cancelled aborts here and
         // drops its stores instead of parking for the holder's whole run.
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
         Self::perform_incremental_refresh_inner(
             codebase_path,
             db_path,
@@ -1418,12 +1437,8 @@ impl IndexManager {
         // the permit is not re-acquired (which would deadlock under
         // `CODESEARCH_INDEX_JOBS=1`). The wait is cancellation-aware so a repo
         // removed while queued aborts before the destructive clear.
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
         // Re-check after the (possibly long) wait: a cancellation that landed
         // while queued must not start the clear, and the stores are still
         // intact at this point.
@@ -2703,12 +2718,8 @@ impl IndexManager {
         // One permit for the whole watcher batch: a batch can hold hundreds of
         // files, each re-embedded and followed by an HNSW rebuild, and every
         // repo's watcher would otherwise run one at the same time.
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
 
         // Enable quiet mode during FSW batch processing to suppress verbose embedding output
         set_quiet(true);
@@ -2850,12 +2861,8 @@ impl IndexManager {
         Self::ensure_indexing_active(cancel_token)?;
 
         // One permit for the whole branch-refresh pass (walk, delete, re-index).
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
 
         let result: Result<()> = async {
             // Phase 1: Discover current files on disk.

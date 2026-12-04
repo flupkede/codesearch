@@ -2338,6 +2338,19 @@ fn print_index_status_entry(alias: &str, entry: &serde_json::Value) {
     );
     match status_progress_fields(entry) {
         Some(p) => {
+            let queued_phase =
+                crate::index::progress::phase_name(crate::index::progress::PHASE_QUEUED);
+            if p.phase == queued_phase {
+                // The pass is registered but parked on the heavy-job gate —
+                // the queue state, not an active indexer.
+                println!("  Status:     {}", "waiting".bright_yellow());
+                println!("  Queue:      waiting for a free indexing slot (CODESEARCH_INDEX_JOBS)");
+                println!(
+                    "  Queued for: {}",
+                    crate::output::format_elapsed_secs(p.elapsed_secs)
+                );
+                return;
+            }
             let files_txt = if p.files_total > 0 {
                 format!("{}/{} files", p.files_done, p.files_total)
             } else {

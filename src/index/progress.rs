@@ -24,6 +24,11 @@ pub const PHASE_SCANNING: u8 = 0;
 pub const PHASE_EMBEDDING: u8 = 1;
 /// Phase `AtomicU8` encoding: HNSW build + metadata commit after the files.
 pub const PHASE_FINALIZING: u8 = 2;
+/// Phase `AtomicU8` encoding: registered but waiting for a heavy-job slot
+/// (`CODESEARCH_INDEX_JOBS`). Published by the permit-wait so the TUI and
+/// `index status` can show "waiting" instead of an active-looking indexer;
+/// the running pass's own `begin()` replaces the entry.
+pub const PHASE_QUEUED: u8 = 3;
 
 /// Human token for a phase value.
 pub fn phase_name(phase: u8) -> &'static str {
@@ -31,6 +36,7 @@ pub fn phase_name(phase: u8) -> &'static str {
         PHASE_SCANNING => "scanning",
         PHASE_EMBEDDING => "embedding",
         PHASE_FINALIZING => "finalizing",
+        PHASE_QUEUED => "queued",
         _ => "indexing",
     }
 }
@@ -205,6 +211,8 @@ mod tests {
         assert_eq!(snapshot(&db).unwrap().phase, "embedding");
         guard.set_phase(PHASE_FINALIZING);
         assert_eq!(snapshot(&db).unwrap().phase, "finalizing");
+        guard.set_phase(PHASE_QUEUED);
+        assert_eq!(snapshot(&db).unwrap().phase, "queued");
     }
 
     #[test]

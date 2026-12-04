@@ -146,8 +146,10 @@ pub struct RemoteIndexStats {
     pub db_size_human: String,
     pub model: String,
     /// Live indexing counters reported by the peer, `None` when the peer
-    /// runs no indexing pass (or an older serve without the key).
-    pub indexing_progress: Option<codesearch_core::federation::RemoteIndexingProgress>,
+    /// runs no indexing pass (or an older serve without the key). Converted
+    /// into the shared snapshot shape at fetch time so both overlays render
+    /// through one code path.
+    pub indexing_progress: Option<crate::index::progress::IndexProgressSnapshot>,
 }
 
 /// Fetch state of a mounted remote project's index stats, so the info panel can
@@ -1114,6 +1116,37 @@ impl From<codesearch_core::federation::RemoteIndexingProgress>
     }
 }
 
+/// Apply a live progress update to the open info overlay, in place. Only the
+/// overlay whose alias matches is touched — a late refresh for a closed or
+/// replaced overlay must never clobber the one now on screen. `None` clears
+/// the Indexing line (the pass ended); remote fetch failures never send, so
+/// the overlay keeps its last known line on a network hiccup.
+pub(crate) fn apply_progress_update(
+    overlay: &mut Option<OverlayState>,
+    alias: &str,
+    snap: Option<crate::index::progress::IndexProgressSnapshot>,
+) -> bool {
+    match overlay {
+        Some(OverlayState::Info {
+            alias: a,
+            indexing_progress,
+            ..
+        }) if a == alias => {
+            *indexing_progress = snap;
+            true
+        }
+        Some(OverlayState::RemoteInfo {
+            alias: a,
+            stats: RemoteStatsState::Ready(s),
+            ..
+        }) if a == alias => {
+            s.indexing_progress = snap;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// One overlay line for live indexing progress, e.g.
 /// "embedding · 3/120 files (3%) · 42 chunks · 1m 12s". Shared by the local
 /// info overlay and the remote-mount variant so the two cannot drift.
@@ -1356,7 +1389,7 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                                     &p.phase,
                                     p.files_done,
                                     p.files_total,
-                                    p.files_percent,
+                                    p.files_percent(),
                                     p.chunks_done,
                                     p.elapsed_secs,
                                 ),
@@ -1770,6 +1803,10 @@ fn status_cell_spec(status: &str, csharp: &str) -> (String, Style) {
                 }
             }
         }
+        "wait" => (
+            "⏳ wait       ".to_string(),
+            Style::default().fg(Color::Yellow),
+        ),
         "idle" | "closed" => (
             "○ idle       ".to_string(),
             Style::default().fg(Color::Gray),
@@ -1851,6 +1888,7 @@ fn detail_status_style(status: &str, csharp: &str) -> (String, Color) {
             _ => ("Warm".to_string(), Color::Yellow),
         },
         "readonly" => ("Readonly".to_string(), Color::Cyan),
+        "wait" => ("Queued…".to_string(), Color::Yellow),
         "idle" | "closed" => ("Idle".to_string(), Color::Gray),
         "indexing" => match csharp {
             "indexing" => (
@@ -1939,6 +1977,19 @@ mod tests {
         );
         assert_eq!(status_cell_spec("idle", "ready"), expected);
         assert_eq!(status_cell_spec("closed", ""), expected);
+    }
+
+    #[test]
+    fn status_cell_renders_a_queued_pass_as_wait() {
+        let expected = (
+            "⏳ wait       ".to_string(),
+            Style::default().fg(Color::Yellow),
+        );
+        assert_eq!(status_cell_spec("wait", ""), expected);
+        assert_eq!(
+            detail_status_style("wait", ""),
+            ("Queued…".to_string(), Color::Yellow)
+        );
     }
 
     #[test]
