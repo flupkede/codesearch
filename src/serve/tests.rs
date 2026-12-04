@@ -8914,6 +8914,41 @@ fn access_times_sidecar_round_trip_and_corruption_tolerance() {
     assert!(ServeState::load_access_times_from(&path).is_empty());
 }
 
+/// The boot-time seed must survive the reaper's first persist: without it,
+/// `last_access_wall` starts empty at boot and the reaper writes `{}` over
+/// the sidecar — the next boot then marks every repo stale and phase-1
+/// warms nothing.
+#[test]
+fn seeded_access_times_survive_the_reapers_persist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("access_times.json");
+    let now = ServeState::unix_now_ms();
+    crate::vectordb::atomic_write_json(&path, &serde_json::json!({"seededrepo": now - 1000u64}))
+        .unwrap();
+
+    let (_tmp2, _repo, state) = state_with_repo("seededrepo");
+    state.seed_access_times_from(&path);
+    // The reaper's persist (the same call its interval loop makes) must
+    // write the seeded entry back, not an empty object.
+    state.persist_access_times_to(&path);
+    let loaded = ServeState::load_access_times_from(&path);
+    assert_eq!(
+        loaded.get("seededrepo"),
+        Some(&(now - 1000)),
+        "the reaper's first persist must not wipe the persisted last-use map"
+    );
+
+    // A real query between construction and the seed keeps the fresher stamp.
+    state.touch_access("seededrepo");
+    state.seed_access_times_from(&path);
+    state.persist_access_times_to(&path);
+    let loaded = ServeState::load_access_times_from(&path);
+    assert!(
+        loaded["seededrepo"] >= now,
+        "a real query's fresher stamp must win over the sidecar value"
+    );
+}
+
 #[test]
 fn touch_access_feeds_persisted_warmup_order() {
     let tmp = tempfile::tempdir().unwrap();

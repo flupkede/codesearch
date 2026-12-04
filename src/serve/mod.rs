@@ -4494,6 +4494,30 @@ impl ServeState {
         }
     }
 
+    /// Seed `last_access_wall` from the persisted sidecar, once at startup.
+    ///
+    /// The reaper persists `last_access_wall` verbatim every interval, and
+    /// that map starts empty at boot: without this seed its first tick
+    /// writes an empty object over access_times.json, erasing the warmup
+    /// age gate's input — the next boot then marks every repo stale and
+    /// phase-1 warms nothing. A real query may already have stamped a
+    /// fresher value between construction and this seed, so the max wins.
+    fn seed_access_times_from(&self, path: &std::path::Path) {
+        for (alias, ts) in Self::load_access_times_from(path) {
+            let current = self.last_access_wall.get(&alias).map(|v| *v).unwrap_or(0);
+            if ts > current {
+                self.last_access_wall.insert(alias, ts);
+            }
+        }
+    }
+
+    /// [`Self::seed_access_times_from`] against the default sidecar.
+    fn seed_access_times_from_disk(&self) {
+        if let Some(path) = Self::access_times_path() {
+            self.seed_access_times_from(&path);
+        }
+    }
+
     /// Record a tool call for a specific repo (for dashboard display).
     pub(crate) fn record_tool_call(&self, alias: &str, tool_name: &str) {
         self.last_tool_call.insert(
@@ -8597,6 +8621,10 @@ pub async fn run_serve(
     {
         let phase_state = serve_state.clone();
         let phase_cancel = cancel_token.clone();
+        // Seed the persisted last-use map BEFORE the reaper's first tick can
+        // persist the still-empty in-memory one over it (see
+        // seed_access_times_from_disk).
+        serve_state.seed_access_times_from_disk();
         tokio::spawn(async move {
             // reconcile_all_paths spawns git subprocesses and traverses the
             // filesystem while holding the config RwLock write-guard.  Running
