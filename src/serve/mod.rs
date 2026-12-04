@@ -4025,6 +4025,13 @@ impl ServeState {
                         alias, write_err
                     ));
                 }
+                // The fallback used to swallow this error — a startup window
+                // losing the lock race to a CLI index run or a standalone MCP
+                // process looked identical to a corrupt DB in the logs.
+                warn!(
+                    "Write open failed for {} ({}); falling back to readonly — recovers to write mode once the lock is released",
+                    alias, write_err
+                );
                 match SharedStores::new_readonly(db_path, dims) {
                     Ok(s) => {
                         info!("Opened repo in readonly mode: {}", alias);
@@ -5127,6 +5134,75 @@ impl ServeState {
             );
         }
         to_evict
+    }
+
+    /// Recover repos that were opened readonly by the lock-contention fallback
+    /// (`try_open_stores` write-open failure) rather than by config: once the
+    /// external writer lock is released, drop the cached readonly stores so
+    /// the next query reopens in write mode. Without this, a repo that lost
+    /// the startup open race stays readonly for the whole serve lifetime
+    /// whenever it is queried often enough to never go idle — the idle reaper
+    /// is the only other path that drops the cached readonly entry.
+    ///
+    /// Config-forced readonly repos are never touched. The probe is the
+    /// `.writer.lock` flock check (`is_database_locked`) — no LMDB open; if a
+    /// non-codesearch holder keeps the LMDB files locked anyway, the next
+    /// open simply falls back to readonly again.
+    ///
+    /// Returns the recovered aliases.
+    pub(crate) fn recover_readonly_fallbacks(&self) -> Vec<String> {
+        // Snapshot first: removing entries during iteration deadlocks a
+        // DashMap shard (same rule as evict_idle_repos).
+        let readonly_aliases: Vec<String> = self
+            .repos
+            .iter()
+            .filter_map(|entry| {
+                matches!(entry.value(), RepoState::Readonly { .. }).then(|| entry.key().clone())
+            })
+            .collect();
+        if readonly_aliases.is_empty() {
+            return Vec::new();
+        }
+
+        let candidates: Vec<(String, std::path::PathBuf)> = {
+            let config = match self.config.read() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("Config lock poisoned: {}", e);
+                    return Vec::new();
+                }
+            };
+            readonly_aliases
+                .into_iter()
+                .filter(|alias| config.repo_read_only.get(alias) != Some(&true))
+                .filter_map(|alias| config.resolve(&alias).map(|p| (alias, p.join(DB_DIR_NAME))))
+                .collect()
+        };
+
+        let mut recovered = Vec::new();
+        for (alias, db_path) in candidates {
+            if codesearch_core::index::is_database_locked(&db_path) {
+                continue;
+            }
+            // Match the removed value like the idle reaper: an external
+            // remover (reload_if_changed, remove_repo, compact) may have
+            // dropped the alias inside the snapshot window and a concurrent
+            // cold open may have inserted a live Write entry — that entry
+            // owns the writer lock and a running FSW task and must be left
+            // untouched (dropping it would leak the FSW task and strand its
+            // writer lock, making the repo permanently readonly).
+            if let Some((_, RepoState::Readonly { .. })) = self.repos.remove(&alias) {
+                self.fsw_tasks.remove(&alias); // no-op for Readonly, mirrors the reaper
+                self.clear_csharp_index_state(&alias);
+                self.last_access.remove(&alias);
+                info!(
+                    "🔓 Repo '{}' was opened readonly only because its write lock was held at the time; the lock is free now — dropping the readonly stores so the next query reopens in write mode",
+                    alias
+                );
+                recovered.push(alias);
+            }
+        }
+        recovered
     }
 }
 
@@ -8486,6 +8562,7 @@ pub async fn run_serve(
                     _ = tokio::time::sleep(interval) => {
                         let evicted = reaper_state.evict_idle_repos();
                         reaper_state.sweep_index_tasks();
+                        reaper_state.recover_readonly_fallbacks();
                         reaper_state.spawn_auto_compacts(&evicted).await;
                         // Persist last-use times (unix-ms sidecar) so the next
                         // boot's phase-1 warmup orders most-recently-used first.

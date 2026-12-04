@@ -3781,6 +3781,150 @@ fn evicting_idle_repo_clears_frozen_csharp_error_state() {
     );
 }
 
+/// Child-process helper for the readonly-recovery sweep tests: builds a full
+/// store stack (vector + FTS) at `$CODESEARCH_TEST_SWEEP_DB`. heed refuses a
+/// read-only reopen of a path this process opened read-write, so the build
+/// must happen in a child (same pattern as tests/readonly_reopen.rs).
+#[test]
+#[ignore]
+fn build_sweep_db_child() {
+    let Ok(path) = std::env::var("CODESEARCH_TEST_SWEEP_DB") else {
+        eprintln!("skip: CODESEARCH_TEST_SWEEP_DB not set — driven by the parent test");
+        return;
+    };
+    SharedStores::new(std::path::Path::new(&path), 4).expect("child must build the store stack");
+}
+
+/// Build a small store stack in a child process, open it readonly in this one,
+/// and wire it into a hermetic ServeState under `alias` as a
+/// `RepoState::Readonly` entry — the shape the recovery sweep targets.
+fn readonly_sweep_state(alias: &str, force_readonly: bool) -> (tempfile::TempDir, Arc<ServeState>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join(alias);
+    std::fs::create_dir(&repo_dir).expect("repo dir");
+    let db_path = repo_dir.join(DB_DIR_NAME);
+
+    let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "serve::tests::build_sweep_db_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CODESEARCH_TEST_SWEEP_DB", &db_path)
+        .status()
+        .expect("spawn child to build the store stack");
+    assert!(
+        status.success(),
+        "child failed to build the store stack: {status}"
+    );
+    assert!(
+        db_path.exists(),
+        "child did not create {} — the --exact name must match the full test path",
+        db_path.display()
+    );
+
+    let stores = Arc::new(SharedStores::new_readonly(&db_path, 4).expect("readonly open"));
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_dir, Some(alias.to_string()))
+        .expect("register repo");
+    if force_readonly {
+        config.repo_read_only.insert(alias.to_string(), true);
+    }
+    let config_file = tmp.path().join("repos.json");
+    config.save_to(&config_file).expect("save config");
+    let state = Arc::new(ServeState::new(config, Some(config_file)));
+    state
+        .repos
+        .insert(alias.to_string(), RepoState::Readonly { stores });
+    state
+        .last_access
+        .insert(alias.to_string(), std::time::Instant::now());
+    (tmp, state)
+}
+
+/// The startup lock-race fallback must not be a life sentence: while an
+/// external process holds the writer lock the sweep keeps the readonly
+/// stores, and once the lock is released the sweep drops them so the next
+/// query reopens in write mode.
+#[test]
+fn readonly_fallback_recovers_once_the_writer_lock_releases() {
+    let (tmp, state) = readonly_sweep_state("rorec", false);
+    let db_path = tmp.path().join("rorec").join(DB_DIR_NAME);
+
+    // Phase A — an external process holds the writer lock: the sweep must
+    // keep the readonly entry (the lock is genuinely unavailable).
+    let held = codesearch_core::index::acquire_writer_lock(&db_path)
+        .expect("the writer lock must be free right now");
+    let recovered = state.recover_readonly_fallbacks();
+    assert!(
+        recovered.is_empty() && state.repos.contains_key("rorec"),
+        "a held writer lock must keep the readonly fallback in place"
+    );
+
+    // Phase B — the holder exits: the sweep drops the readonly entry so the
+    // next query reopens in write mode.
+    drop(held);
+    let recovered = state.recover_readonly_fallbacks();
+    assert_eq!(recovered, vec!["rorec".to_string()]);
+    assert!(
+        !state.repos.contains_key("rorec"),
+        "a free writer lock must drop the readonly fallback for re-open"
+    );
+}
+
+/// A repo made readonly by config (`repo_read_only`) is a permanent operating
+/// mode, not a lost race — the recovery sweep must never touch it, even with
+/// the writer lock completely free.
+#[test]
+fn config_forced_readonly_is_never_recovered() {
+    let (_tmp, state) = readonly_sweep_state("forced", true);
+
+    let recovered = state.recover_readonly_fallbacks();
+    assert!(
+        recovered.is_empty() && state.repos.contains_key("forced"),
+        "config-forced readonly must survive the recovery sweep"
+    );
+}
+
+/// A Write entry that raced into the DashMap during the sweep's snapshot
+/// window (external remover + concurrent cold open) owns the writer lock and
+/// a running FSW task — the sweep must match the removed value and leave it
+/// untouched, exactly like the idle reaper does.
+#[test]
+fn sweep_never_drops_a_write_entry_that_raced_in() {
+    let (_tmp, state) = readonly_sweep_state("raced", false);
+    // Reuse the fixture's stores Arc: the registry refuses a second open of
+    // the same path in one process. The variant is what the sweep matches on.
+    let stores = match state.repos.get("raced") {
+        Some(entry) => match entry.value() {
+            RepoState::Readonly { stores } => stores.clone(),
+            other => panic!("fixture must insert Readonly, got {other:?}"),
+        },
+        None => panic!("fixture must insert the alias"),
+    };
+    state.repos.insert(
+        "raced".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    let recovered = state.recover_readonly_fallbacks();
+    assert!(
+        recovered.is_empty(),
+        "a raced-in Write entry must not be reported as recovered"
+    );
+    assert!(
+        state.repos.contains_key("raced"),
+        "a raced-in Write entry must survive the sweep"
+    );
+}
+
 /// A build longer than the idle timeout must not leave the repo "idle" the
 /// instant it finishes: the reaper skips an indexing repo AND restarts its idle
 /// clock, so the first sweep after the build still finds it fresh.
