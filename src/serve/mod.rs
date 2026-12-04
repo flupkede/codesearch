@@ -931,6 +931,20 @@ impl ServeState {
         self.indexing_notify.notify_waiters();
     }
 
+    /// Live indexing progress for `alias`, from the in-process registry the
+    /// indexing loops publish to. Registry reads are atomic loads keyed by a
+    /// DashMap lookup — no store lock, no LMDB — so this is safe to call from
+    /// any request path. Takes the caller's config snapshot so a handler
+    /// answering for many repos resolves once, not per repo.
+    pub(crate) fn indexing_progress_from(
+        &self,
+        config: &ReposConfig,
+        alias: &str,
+    ) -> Option<crate::index::progress::IndexProgressSnapshot> {
+        let project_path = config.resolve(alias)?;
+        crate::index::progress::snapshot(&project_path.join(DB_DIR_NAME))
+    }
+
     /// Renew `owner`'s indexing marker for `alias` — the per-batch heartbeat a
     /// long refresh uses to stay alive past the stale-marker threshold
     /// (`is_indexing` would otherwise evict it mid-run and let the reaper and
@@ -5439,6 +5453,27 @@ fn indexing_answer(
     })
 }
 
+/// The `indexing_progress` JSON object for a live pass, `None` when no pass
+/// runs. The key is OMITTED rather than nulled so "absent = idle" holds for
+/// presence-checking consumers; both wire surfaces share this builder so
+/// their wire format cannot drift.
+fn indexing_progress_json(
+    state: &ServeState,
+    config: &ReposConfig,
+    alias: &str,
+) -> Option<serde_json::Value> {
+    state.indexing_progress_from(config, alias).map(|p| {
+        json!({
+            "phase": p.phase,
+            "files_done": p.files_done,
+            "files_total": p.files_total,
+            "files_percent": p.files_percent(),
+            "chunks_done": p.chunks_done,
+            "elapsed_secs": p.elapsed_secs,
+        })
+    })
+}
+
 /// Status handler: GET /status
 ///
 /// Answers from the precomputed [`status_snapshot::StatusSnapshot`] — the
@@ -5475,6 +5510,9 @@ async fn status_handler(
         Ok(c) => c.worktree_family_map(),
         Err(_) => std::collections::HashMap::new(),
     };
+    // One config snapshot for the whole answer: live indexing progress is
+    // resolved per repo from it (a DashMap probe per entry, no store locks).
+    let config = state.config_snapshot();
     let repo_json: Vec<serde_json::Value> = snap
         .repos
         .iter()
@@ -5522,6 +5560,11 @@ async fn status_handler(
             // missing main as an explicit `null`.
             if let Some(main) = worktree_of.get(alias.as_str()) {
                 entry["worktree_of"] = json!(main);
+            }
+            // Live indexing counters, only while a pass is actually running —
+            // the key is omitted (not null) when idle.
+            if let Some(progress) = indexing_progress_json(&state, &config, alias) {
+                entry["indexing_progress"] = progress;
             }
             entry
         })
@@ -5716,7 +5759,7 @@ async fn info_handler(
     // symbol index from an absent/stale/degraded one before trusting it.
     let symbol_index = state.collect_symbol_index_status(&project_path, &db_path);
 
-    AxumJson(json!({
+    let mut response = json!({
         "path": db_path.display().to_string(),
         "chunks": chunks,
         "files": files,
@@ -5745,8 +5788,13 @@ async fn info_handler(
         // read-only serve replica can never build the graph itself.
         // `null` = repo not currently open, so the graph state is unknown.
         "indexed": indexed,
-    }))
-    .into_response()
+    });
+    // Live indexing counters from the in-process registry — the key is
+    // omitted (not null) while no pass runs, matching /status.
+    if let Some(progress) = indexing_progress_json(&state, &config, &alias) {
+        response["indexing_progress"] = progress;
+    }
+    AxumJson(response).into_response()
 }
 
 /// Doctor handler: POST /repos/{alias}/doctor

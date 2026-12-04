@@ -145,6 +145,9 @@ pub struct RemoteIndexStats {
     pub files: usize,
     pub db_size_human: String,
     pub model: String,
+    /// Live indexing counters reported by the peer, `None` when the peer
+    /// runs no indexing pass (or an older serve without the key).
+    pub indexing_progress: Option<codesearch_core::federation::RemoteIndexingProgress>,
 }
 
 /// Fetch state of a mounted remote project's index stats, so the info panel can
@@ -189,6 +192,9 @@ pub enum OverlayState {
         /// [`crate::symbols::symbol_index_status`] collector, so the TUI,
         /// REST info and find_impact answers cannot disagree.
         symbol_index: Vec<crate::symbols::SymbolIndexStatus>,
+        /// Live indexing counters from the serve's in-process registry,
+        /// `None` when no indexing pass is running for this repo.
+        indexing_progress: Option<crate::index::progress::IndexProgressSnapshot>,
         /// Transient result of the `c` (copy warnings) key, shown as the
         /// overlay's last content line until it closes.
         copy_feedback: Option<String>,
@@ -1092,6 +1098,58 @@ pub fn render_footer(
 // Overlay rendering
 // ---------------------------------------------------------------------------
 
+/// Human text for an elapsed-seconds count ("45s", "1m 12s", "1h 03m").
+pub(crate) fn format_elapsed_secs(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Peer-reported progress converts into the same snapshot shape the local
+/// registry produces, so both overlays render through one text builder.
+impl From<codesearch_core::federation::RemoteIndexingProgress>
+    for crate::index::progress::IndexProgressSnapshot
+{
+    fn from(p: codesearch_core::federation::RemoteIndexingProgress) -> Self {
+        crate::index::progress::IndexProgressSnapshot {
+            phase: p.phase,
+            files_done: p.files_done,
+            files_total: p.files_total,
+            chunks_done: p.chunks_done,
+            elapsed_secs: p.elapsed_secs,
+        }
+    }
+}
+
+/// One overlay line for live indexing progress, e.g.
+/// "embedding · 3/120 files (3%) · 42 chunks · 1m 12s". Shared by the local
+/// info overlay and the remote-mount variant so the two cannot drift.
+pub(crate) fn indexing_progress_text(
+    phase: &str,
+    files_done: usize,
+    files_total: usize,
+    files_percent: Option<u8>,
+    chunks_done: usize,
+    elapsed_secs: u64,
+) -> String {
+    let files = if files_total > 0 {
+        format!("{files_done}/{files_total} files")
+    } else {
+        format!("{files_done} files")
+    };
+    let pct = files_percent
+        .map(|p| format!(" ({p}%)"))
+        .unwrap_or_default();
+    format!(
+        "{phase} · {files}{pct} · {chunks_done} chunks · {}",
+        format_elapsed_secs(elapsed_secs)
+    )
+}
+
 /// Render the current overlay on top of the frame.
 /// The table/footer remain visible outside the modal — only the modal area itself is cleared.
 pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState) {
@@ -1110,6 +1168,7 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
             last_compact,
             symbol_warnings,
             symbol_index,
+            indexing_progress,
             copy_feedback,
         } => {
             let title = format!(" {} — Index Info ", alias);
@@ -1166,6 +1225,24 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                 ]),
             ];
             let mut lines = lines;
+            // Live indexing progress from the serve's in-process registry —
+            // only rendered while a pass is actually running.
+            if let Some(p) = indexing_progress {
+                lines.push(Line::from(vec![
+                    Span::styled("  Indexing:   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        indexing_progress_text(
+                            &p.phase,
+                            p.files_done,
+                            p.files_total,
+                            p.files_percent(),
+                            p.chunks_done,
+                            p.elapsed_secs,
+                        ),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]));
+            }
             // Per-language symbol-index status — the same shared collector
             // find_impact answers carry. The chunk stats above say nothing
             // about the SCIP index; this line-up does.
@@ -1251,28 +1328,55 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
             // after the status line so remote mounts get the same chunk/file/
             // db-size/model detail a local repo shows in its Info overlay.
             let stat_lines: Vec<Line> = match stats {
-                RemoteStatsState::Ready(s) => vec![
-                    Line::from(vec![
-                        Span::styled("  Path (peer): ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(s.path.clone(), Style::default().fg(Color::White)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  Chunks:      ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(format!("{}", s.chunks), Style::default().fg(Color::White)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  Files:       ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(format!("{}", s.files), Style::default().fg(Color::White)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  DB size:     ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(s.db_size_human.clone(), Style::default().fg(Color::White)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  Model:       ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(s.model.clone(), Style::default().fg(Color::White)),
-                    ]),
-                ],
+                RemoteStatsState::Ready(s) => {
+                    let mut lines = vec![
+                        Line::from(vec![
+                            Span::styled("  Path (peer): ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(s.path.clone(), Style::default().fg(Color::White)),
+                        ]),
+                        Line::from(vec![
+                            Span::styled("  Chunks:      ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                format!("{}", s.chunks),
+                                Style::default().fg(Color::White),
+                            ),
+                        ]),
+                        Line::from(vec![
+                            Span::styled("  Files:       ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(format!("{}", s.files), Style::default().fg(Color::White)),
+                        ]),
+                        Line::from(vec![
+                            Span::styled("  DB size:     ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                s.db_size_human.clone(),
+                                Style::default().fg(Color::White),
+                            ),
+                        ]),
+                        Line::from(vec![
+                            Span::styled("  Model:       ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(s.model.clone(), Style::default().fg(Color::White)),
+                        ]),
+                    ];
+                    // Peer-reported live indexing progress, same line format
+                    // as the local info overlay.
+                    if let Some(p) = &s.indexing_progress {
+                        lines.push(Line::from(vec![
+                            Span::styled("  Indexing:   ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                indexing_progress_text(
+                                    &p.phase,
+                                    p.files_done,
+                                    p.files_total,
+                                    p.files_percent,
+                                    p.chunks_done,
+                                    p.elapsed_secs,
+                                ),
+                                Style::default().fg(Color::Cyan),
+                            ),
+                        ]));
+                    }
+                    lines
+                }
                 RemoteStatsState::Loading => vec![Line::from(vec![
                     Span::styled("  Index:       ", Style::default().fg(Color::DarkGray)),
                     Span::styled(

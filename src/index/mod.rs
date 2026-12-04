@@ -32,6 +32,9 @@ pub use build_log::BuildLog;
 mod key_migration;
 pub(crate) use key_migration::repair_legacy_index;
 
+/// Live indexing-progress registry (serve-state only; see module docs).
+pub mod progress;
+
 /// Ensure the HNSW vector index is built if it was never built in a previous
 /// (possibly cancelled) run.
 ///

@@ -723,6 +723,10 @@ impl IndexManager {
         info!("🔄 Performing incremental refresh with shared stores...");
         let start = std::time::Instant::now();
 
+        // Publish live progress for `index status` / the TUI info overlay.
+        // The guard unregisters on every exit path (return, error, unwind).
+        let progress = crate::index::progress::begin(db_path);
+
         // Bail out before reading/deriving anything if a cancellation already
         // arrived (e.g. remove_repo ran while this task was scheduled).
         Self::ensure_indexing_active(cancel_token)?;
@@ -826,6 +830,7 @@ impl IndexManager {
             changed_files.len(),
             deleted_files.len()
         );
+        progress.set_files_total(changed_files.len());
 
         // If no changes, we're done
         if changed_files.is_empty() && deleted_files.is_empty() {
@@ -976,6 +981,20 @@ impl IndexManager {
         if changed_files.is_empty() {
             return Ok(0);
         }
+
+        // Attach to the live progress registry. The refresh pass registered
+        // the entry (and owns its lifecycle); the FSW-batch and branch-refresh
+        // paths call this directly, so fall back to an owned entry spanning
+        // this call. Chunk totals are unknown until each batch has chunked.
+        let existing = crate::index::progress::lookup(db_path);
+        let owned_guard = existing
+            .is_none()
+            .then(|| crate::index::progress::begin(db_path));
+        let progress =
+            existing.unwrap_or_else(|| owned_guard.as_ref().expect("just created").handle());
+        progress.set_phase(crate::index::progress::PHASE_EMBEDDING);
+        progress.set_files_total(changed_files.len());
+
         let batch_size = std::env::var(crate::constants::INCREMENTAL_REFRESH_BATCH_SIZE_ENV)
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1034,6 +1053,9 @@ impl IndexManager {
             // per-file, not only once the whole batch returns.
             let batch_cancel = cancel_token.clone();
             let embed_source = embed_service_choice(embedding_pool);
+            // Per-file progress from inside the blocking closure: a batch can
+            // run minutes, and the counter should move per file, not per batch.
+            let progress_for_batch = progress.clone();
             let (embedded_chunks, consumed, skipped_keys) = tokio::task::spawn_blocking(
                 move || -> Result<(Vec<crate::embed::EmbeddedChunk>, usize, Vec<String>)> {
                     let mut chunker = SemanticChunker::new(100, 2000, 10);
@@ -1059,6 +1081,7 @@ impl IndexManager {
                         // still advances the outer cursor, so the loop can
                         // never stall on an unreadable file.
                         consumed += 1;
+                        progress_for_batch.advance_files(1);
                         let content = match std::fs::read_to_string(&file.path) {
                             Ok(c) => c,
                             // One unreadable file must not fail the whole
@@ -1121,6 +1144,9 @@ impl IndexManager {
             let file_batch = &changed_files[cursor..cursor + consumed];
             cursor += consumed;
             batch_idx += 1;
+            // Embedded chunks are the "embeddings" counter: it advances once
+            // per completed batch embed, the unit the embedding work runs in.
+            progress.add_chunks(embedded_chunks.len());
 
             // A cancel arriving after embed completed but before we commit
             // the batch to the stores must skip the insert + the final
@@ -1235,6 +1261,7 @@ impl IndexManager {
 
         // Build the HNSW index once, after every batch has been inserted.
         if total_indexed > 0 {
+            progress.set_phase(crate::index::progress::PHASE_FINALIZING);
             // Don't rebuild the graph for a repo that was removed mid-index.
             Self::ensure_indexing_active(cancel_token)?;
             let vector_store = Arc::clone(&stores.vector_store);

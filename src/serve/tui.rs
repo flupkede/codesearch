@@ -1214,6 +1214,7 @@ pub(crate) fn build_info_overlay(alias: &str, state: &Arc<ServeState>) -> Option
         last_compact,
         symbol_warnings,
         symbol_index,
+        indexing_progress: state.indexing_progress_from(&config, alias),
         copy_feedback: None,
     })
 }
@@ -1449,6 +1450,7 @@ fn spawn_remote_info(
                     files: info.files,
                     db_size_human: info.db_size_human,
                     model: info.model,
+                    indexing_progress: info.indexing_progress,
                 }),
                 // Peer unreachable / non-2xx / unparseable — surface as unavailable.
                 _ => RemoteStatsState::Unavailable,

@@ -2293,6 +2293,119 @@ async fn healthz_is_unauthenticated_on_network_bind() {
     );
 }
 
+/// The wire contract of live indexing progress: a running pass surfaces on
+/// GET /status and GET /repos/{alias}/info with the published counters, and
+/// the key DISAPPEARS (omitted, not null) once the pass ends. Also pins the
+/// publisher/reader key agreement: the manager registers under the same
+/// `project_path.join(DB_DIR_NAME)` derivation the serve readers use.
+#[tokio::test]
+async fn indexing_progress_surfaces_on_status_and_info_then_disappears() {
+    let (_tmp, repo_path, bare) = state_with_repo("progressrepo");
+    let state = Arc::new(bare);
+
+    // /status answers "starting" until a snapshot exists; the real pass
+    // computes one on a background task, so store it here directly.
+    state.status_snapshot.store(state.compute_status_snapshot());
+
+    // Register under the exact derivation the serve readers use (the manager
+    // receives db_path FROM serve in production) — never a hand-built path.
+    let db_path = state
+        .config_snapshot()
+        .resolve("progressrepo")
+        .expect("registered alias resolves")
+        .join(crate::constants::DB_DIR_NAME);
+    let guard = crate::index::progress::begin(&db_path);
+    guard.set_files_total(4);
+    guard.advance_files(1);
+    guard.add_chunks(9);
+
+    let status = crate::serve::status_handler(axum::extract::State(state.clone())).await;
+    let entry = status
+        .0
+        .get("repos")
+        .and_then(|v| v.as_array())
+        .and_then(|repos| {
+            repos
+                .iter()
+                .find(|r| r.get("alias").and_then(|a| a.as_str()) == Some("progressrepo"))
+        })
+        .expect("registered alias must appear in /status");
+    let progress = entry
+        .get("indexing_progress")
+        .expect("/status must carry indexing_progress while a pass runs");
+    assert_eq!(
+        progress.get("phase").and_then(|v| v.as_str()),
+        Some("scanning")
+    );
+    assert_eq!(progress.get("files_done").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        progress.get("files_total").and_then(|v| v.as_u64()),
+        Some(4)
+    );
+    assert_eq!(
+        progress.get("files_percent").and_then(|v| v.as_u64()),
+        Some(25)
+    );
+    assert_eq!(
+        progress.get("chunks_done").and_then(|v| v.as_u64()),
+        Some(9)
+    );
+
+    let info = crate::serve::info_handler(
+        axum::extract::Path("progressrepo".to_string()),
+        axum::extract::State(state.clone()),
+    )
+    .await;
+    let info_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(info.into_body(), usize::MAX)
+            .await
+            .expect("info body"),
+    )
+    .expect("info JSON body");
+    let info_progress = info_json
+        .get("indexing_progress")
+        .expect("/info must carry indexing_progress while a pass runs");
+    assert_eq!(
+        info_progress.get("files_percent").and_then(|v| v.as_u64()),
+        Some(25),
+        "/info and /status must report the same counters"
+    );
+
+    // Pass ends (guard drop): the key must be OMITTED on both surfaces —
+    // presence-checking consumers must read idle, never "indexing: null".
+    drop(guard);
+    let status = crate::serve::status_handler(axum::extract::State(state.clone())).await;
+    let entry = status
+        .0
+        .get("repos")
+        .and_then(|v| v.as_array())
+        .and_then(|repos| {
+            repos
+                .iter()
+                .find(|r| r.get("alias").and_then(|a| a.as_str()) == Some("progressrepo"))
+        })
+        .expect("registered alias must still appear in /status");
+    assert!(
+        entry.get("indexing_progress").is_none(),
+        "indexing_progress must be omitted, not null, once the pass ends: {entry}"
+    );
+    let info = crate::serve::info_handler(
+        axum::extract::Path("progressrepo".to_string()),
+        axum::extract::State(state.clone()),
+    )
+    .await;
+    let info_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(info.into_body(), usize::MAX)
+            .await
+            .expect("info body"),
+    )
+    .expect("info JSON body");
+    assert!(
+        info_json.get("indexing_progress").is_none(),
+        "indexing_progress must be omitted, not null, once the pass ends"
+    );
+}
+
 /// Verify that the /repos/{alias}/info and /repos/{alias}/doctor routes are
 /// registered and reachable. Starts a real axum server on a random port and
 /// asserts that an unknown alias yields our handler's 404 (not axum's 404).
@@ -5937,6 +6050,7 @@ fn overlay_copy_key_only_fires_on_info_overlays() {
         last_compact: "never".to_string(),
         symbol_warnings: vec!["w1".to_string()],
         symbol_index: Vec::new(),
+        indexing_progress: None,
         copy_feedback: None,
     };
     let copy_key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
@@ -5990,6 +6104,7 @@ fn apply_copy_warnings_reports_when_nothing_is_recorded() {
         last_compact: "never".to_string(),
         symbol_warnings: vec![],
         symbol_index: Vec::new(),
+        indexing_progress: None,
         copy_feedback: None,
     };
     crate::serve::tui_common::apply_copy_warnings(&mut info);
@@ -6024,6 +6139,7 @@ fn apply_copy_warnings_feedback_covers_success_and_failure() {
             last_compact: "never".to_string(),
             symbol_warnings: vec!["summary".to_string()],
             symbol_index: Vec::new(),
+            indexing_progress: None,
             copy_feedback: None,
         }
     }
