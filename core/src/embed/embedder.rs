@@ -1,6 +1,10 @@
 use anyhow::{anyhow, Result};
 use fastembed::{EmbeddingModel as FastEmbedModel, TextEmbedding, TextInitOptions};
 use ort::ep::CPU;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(all(target_os = "windows", feature = "directml"))]
+use ort::ep::DirectML;
 
 use crate::file::Language;
 
@@ -298,6 +302,16 @@ impl ModelType {
     }
 }
 
+/// Set when a GPU execution provider was selected at init. Read by
+/// [`FastEmbedder::effective_batch_size`] so the serve pool's group sizing
+/// matches the embedder's actual mini-batch without threading device state
+/// through every call site.
+static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Mini-batch cap when embedding on GPU: activations scale with
+/// batch × seq², and a 6 GB laptop GPU with ~2.4 GB free OOMs at 256 × 512.
+const GPU_BATCH_CAP: usize = 128;
+
 /// Fast embedding model using fastembed library
 pub struct FastEmbedder {
     model: TextEmbedding,
@@ -352,13 +366,34 @@ impl FastEmbedder {
             );
         }
 
+        let device = crate::limits::embed_device()?;
+
+        // GPU first, CPU last: ONNX Runtime walks the list in order and falls
+        // back to the next provider when one cannot claim the session.
+        let mut eps: Vec<ort::ep::ExecutionProviderDispatch> = Vec::new();
+        let mut gpu_active = false;
+        if device == crate::limits::EmbedDevice::Gpu {
+            #[cfg(all(target_os = "windows", feature = "directml"))]
+            {
+                eps.push(DirectML::default().build());
+                gpu_active = true;
+            }
+            if !gpu_active {
+                tracing::warn!(
+                    "CODESEARCH_DEVICE=gpu requested but no GPU execution provider is \
+                     available on this platform or in this build; embedding on CPU"
+                );
+            }
+        }
+
         // Use CPU execution provider WITH arena allocator for speed.
         // Arena allocator provides fast memory reuse during inference.
         let cpu_ep = CPU::default().with_arena_allocator(true).build();
+        eps.push(cpu_ep);
 
         let options = TextInitOptions::new(model_type.to_fastembed_model())
             .with_show_download_progress(show_download_progress)
-            .with_execution_providers(vec![cpu_ep]);
+            .with_execution_providers(eps);
 
         // Cap ONNX intra-op threads when CODESEARCH_EMBED_THREADS is set.
         // Unset leaves fastembed/ONNX Runtime at its default (all cores): one
@@ -372,6 +407,13 @@ impl FastEmbedder {
         let model = TextEmbedding::try_new(options)
             .map_err(|e| anyhow!("Failed to initialize embedding model: {}", e))?;
 
+        GPU_ACTIVE.store(gpu_active, Ordering::Relaxed);
+        if gpu_active {
+            tracing::info!(
+                "embedding on the GPU execution provider; adaptive mini-batch capped at {GPU_BATCH_CAP}"
+            );
+        }
+
         Ok(Self { model, model_type })
     }
     /// Mini-batch size for a single ONNX `embed` call: `CODESEARCH_BATCH_SIZE`
@@ -383,15 +425,23 @@ impl FastEmbedder {
     pub fn effective_batch_size(model_type: ModelType) -> usize {
         // Check for env var override (tune with CODESEARCH_BATCH_SIZE=N)
         if let Ok(env_size) = std::env::var("CODESEARCH_BATCH_SIZE") {
-            env_size.parse().unwrap_or(256)
+            return env_size.parse().unwrap_or(256);
+        }
+        // Adaptive batch size by model dimensions: bigger models get smaller
+        // batches to bound activation memory.
+        let adaptive = match model_type.dimensions() {
+            d if d <= 384 => 256, // Small models (MiniLM etc.)
+            d if d <= 768 => 128, // Medium models (BGE-base, Jina etc.)
+            _ => 64,              // Large models (BGE-large, MxBai etc.)
+        };
+        if GPU_ACTIVE.load(Ordering::Relaxed) {
+            // On GPU, activations scale with batch × seq² and the arena
+            // never returns memory; the cap protects the free VRAM window.
+            // An explicit CODESEARCH_BATCH_SIZE above still wins — the
+            // deliberate override for short-chunk corpora.
+            adaptive.min(GPU_BATCH_CAP)
         } else {
-            // Adaptive batch size: without arena allocator, ONNX frees buffers after each batch
-            // so larger batches are faster without accumulating memory.
-            match model_type.dimensions() {
-                d if d <= 384 => 256, // Small models (MiniLM etc.)
-                d if d <= 768 => 128, // Medium models (BGE-base, Jina etc.)
-                _ => 64,              // Large models (BGE-large, MxBai etc.)
-            }
+            adaptive
         }
     }
 
@@ -595,6 +645,30 @@ pub fn is_model_in_cache(model: ModelType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPU mini-batch cap: pins the VRAM guard on the adaptive default, and
+    /// pins that an explicit CODESEARCH_BATCH_SIZE still wins (the deliberate
+    /// experiment knob for short-chunk corpora).
+    #[test]
+    #[serial_test::serial]
+    fn gpu_active_caps_the_adaptive_batch_but_not_the_env_override() {
+        let _env = crate::testing::EnvRestore::remove(&["CODESEARCH_BATCH_SIZE"]);
+        let prev = GPU_ACTIVE.load(Ordering::Relaxed);
+        GPU_ACTIVE.store(true, Ordering::Relaxed);
+        assert_eq!(
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            GPU_BATCH_CAP,
+            "384-dim adaptive 256 must cap to 128 on GPU"
+        );
+        GPU_ACTIVE.store(prev, Ordering::Relaxed);
+
+        let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "7")]);
+        assert_eq!(
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            7,
+            "explicit CODESEARCH_BATCH_SIZE wins even on GPU"
+        );
+    }
 
     #[test]
     #[serial_test::serial]

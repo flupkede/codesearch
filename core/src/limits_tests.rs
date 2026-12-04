@@ -9,6 +9,7 @@ fn clear_env() -> EnvRestore {
     EnvRestore::remove(&[
         INDEX_JOBS_ENV,
         EMBED_THREADS_ENV,
+        EMBED_DEVICE_ENV,
         EMBED_PAUSE_MS_ENV,
         MIN_FREE_MB_ENV,
         MAX_CHUNKS_PER_BATCH_ENV,
@@ -88,6 +89,49 @@ fn invalid_values_fall_back() {
         max_chunks_per_batch(),
         DEFAULT_MAX_CHUNKS_PER_BATCH,
         "invalid values fall back to the default cap"
+    );
+}
+
+#[test]
+#[serial]
+fn embed_device_defaults_to_cpu() {
+    let _env = clear_env();
+    assert_eq!(
+        embed_device().unwrap(),
+        EmbedDevice::Cpu,
+        "unset means CPU — the behaviour every existing machine expects"
+    );
+}
+
+#[test]
+#[serial]
+fn embed_device_parses_case_insensitive_and_auto() {
+    for (value, expected) in [
+        ("gpu", EmbedDevice::Gpu),
+        ("GPU", EmbedDevice::Gpu),
+        (" gpu ", EmbedDevice::Gpu),
+        ("cpu", EmbedDevice::Cpu),
+        ("auto", EmbedDevice::Cpu),
+        ("", EmbedDevice::Cpu),
+    ] {
+        let _env = EnvRestore::set(&[(EMBED_DEVICE_ENV, value)]);
+        assert_eq!(
+            embed_device().unwrap(),
+            expected,
+            "CODESEARCH_DEVICE='{value}' must resolve to {expected:?}"
+        );
+    }
+}
+
+/// A typo must fail fast, not look like an offload that never happens.
+#[test]
+#[serial]
+fn embed_device_rejects_unknown_values() {
+    let _env = EnvRestore::set(&[(EMBED_DEVICE_ENV, "cuda")]);
+    let err = embed_device().unwrap_err().to_string();
+    assert!(
+        err.contains(EMBED_DEVICE_ENV) && err.contains("cuda"),
+        "the error must name the env var and the bad value: {err}"
     );
 }
 

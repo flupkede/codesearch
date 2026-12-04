@@ -116,6 +116,12 @@ rmcp = { path = "vendor/rmcp" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# DirectML EP on by default for Windows builds: CODESEARCH_DEVICE=gpu works in
+# the locally deployed binary without extra build flags. The EP is only used
+# when requested at runtime and falls back to CPU when unavailable.
+codesearch-core = { path = "core", features = ["directml"] }
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = { workspace = true }
@@ -148,6 +154,7 @@ default = []
 # GPU acceleration lives on codesearch-core (ort is a core dep); forwarded here
 cuda = ["codesearch-core/cuda"]        # Enable CUDA GPU acceleration (requires cuDNN)
 tensorrt = ["codesearch-core/tensorrt"] # Enable TensorRT acceleration (NVIDIA only)
+directml = ["codesearch-core/directml"] # Enable DirectML GPU acceleration (Windows, any DX12 GPU)
 # load-dynamic lives on codesearch-core too; forwarded so the documented
 # `--no-default-features --features load-dynamic` build command keeps working.
 load-dynamic = ["codesearch-core/load-dynamic"]

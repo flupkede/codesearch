@@ -14,6 +14,7 @@
 //! |---|---|---|
 //! | `CODESEARCH_INDEX_JOBS` | `1` | Max concurrent heavy repo jobs per process |
 //! | `CODESEARCH_EMBED_THREADS` | unset (ONNX default = all cores) | ONNX intra-op threads per session |
+//! | `CODESEARCH_DEVICE` | `cpu` | `gpu` runs local ONNX inference on a GPU execution provider (DirectML on Windows), CPU fallback |
 //! | `CODESEARCH_EMBED_PAUSE_MS` | `0` | Pause between background embedding mini-batches |
 //! | `CODESEARCH_MIN_FREE_MB` | `0` (off) | Free-memory floor before a job may start |
 //! | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | `0` (off) | Hard cap on chunks held per refresh batch |
@@ -35,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 pub const INDEX_JOBS_ENV: &str = "CODESEARCH_INDEX_JOBS";
 /// ONNX intra-op thread count per embedding session (>= 1; unset = all cores).
 pub const EMBED_THREADS_ENV: &str = "CODESEARCH_EMBED_THREADS";
+/// Embedding device selection: `cpu` (default) or `gpu`.
+pub const EMBED_DEVICE_ENV: &str = "CODESEARCH_DEVICE";
 /// Milliseconds to pause between background embedding mini-batches.
 pub const EMBED_PAUSE_MS_ENV: &str = "CODESEARCH_EMBED_PAUSE_MS";
 /// Free-memory floor (MB) before a heavy job may start (0 = disabled).
@@ -91,6 +94,37 @@ pub fn index_jobs() -> usize {
 /// on a shared machine.
 pub fn embed_threads() -> Option<usize> {
     env_parsed::<usize>(EMBED_THREADS_ENV).filter(|&n| n >= 1)
+}
+
+/// Where local ONNX embedding inference runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedDevice {
+    /// CPU execution provider (default; unchanged behaviour).
+    Cpu,
+    /// GPU execution provider (DirectML on Windows), with CPU fallback when
+    /// the provider is unavailable.
+    Gpu,
+}
+
+/// Parse [`EMBED_DEVICE_ENV`]. Unset, empty or `auto` means CPU — the
+/// behaviour every existing machine expects. An unrecognized value is an
+/// error, not a silent CPU fallback: a typo must not look like an offload
+/// that never happens.
+pub fn embed_device() -> anyhow::Result<EmbedDevice> {
+    let Ok(value) = std::env::var(EMBED_DEVICE_ENV) else {
+        return Ok(EmbedDevice::Cpu);
+    };
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return Ok(EmbedDevice::Cpu);
+    }
+    if value.eq_ignore_ascii_case("cpu") {
+        return Ok(EmbedDevice::Cpu);
+    }
+    if value.eq_ignore_ascii_case("gpu") {
+        return Ok(EmbedDevice::Gpu);
+    }
+    anyhow::bail!("Invalid {EMBED_DEVICE_ENV}='{value}'; use cpu, gpu or auto")
 }
 
 /// Duty-cycle pause between background embedding mini-batches.
