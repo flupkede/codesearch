@@ -289,7 +289,21 @@ restore_snapshot() {
   log "restoring snapshot from blob (if present)"
   if azcopy copy "$(snapshot_blob_url)" "${SNAPSHOT_LOCAL}" --overwrite=true 2>&1 | sed 's/^/[azcopy] /'; then
     if [ -f "${SNAPSHOT_LOCAL}" ]; then
-      tar xzf "${SNAPSHOT_LOCAL}" -C / 2>&1 | sed 's/^/[snapshot] /' || log "WARN: snapshot extract failed"
+      # tar restores every FILE with its original mtime — azcopy's sync compares
+      # size+mtime (no hash), so file mtimes are load-bearing for the next
+      # incremental sync. It then exits 2 trying to set the mtime of the
+      # root-owned top dirs (/data, /home): the container user may write INTO
+      # them but utime needs ownership. That failure is benign — everything
+      # needed was extracted. Any OTHER error (corrupt tarball, disk-full) is a
+      # real restore failure and must be logged as one, not silently swallowed.
+      if ! tar xzf "${SNAPSHOT_LOCAL}" -C / 2>"${SNAPSHOT_LOCAL}.err"; then
+        if [ -s "${SNAPSHOT_LOCAL}.err" ] && grep -qv 'Cannot utime' "${SNAPSHOT_LOCAL}.err"; then
+          log "WARN: snapshot extract failed: $(tr '\n' ' ' < "${SNAPSHOT_LOCAL}.err")"
+        else
+          log "note: snapshot extracted; directory-utime errors ignored (top dirs not owned by the container user)"
+        fi
+      fi
+      rm -f "${SNAPSHOT_LOCAL}.err"
       rm -f "${SNAPSHOT_LOCAL}"
       # Drop stale lock files a prior snapshot may have captured (the original
       # serve/indexer was killed while holding write locks, so .writer.lock /
