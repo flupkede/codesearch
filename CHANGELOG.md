@@ -16,6 +16,10 @@ finalized in place with a date — no renaming/migration step needed.
 
 ## [1.9.1]
 
+### Added
+
+- **GPU embedding via DirectML (Windows), on by default.** Local ONNX embedding inference now runs on the DirectML execution provider with CPU fallback — no configuration needed; `CODESEARCH_DEVICE=cpu` opts out, `gpu` forces with a warning when the build lacks the provider. Deployed builds need `DirectML.dll` next to the binary (the deploy script copies executables only). A VRAM guard shrinks each mini-batch by its longest text (`batch ≤ 64 × (512/est_tokens)²`): measured on a hybrid laptop, DirectML collapses to 5x-slower-than-CPU when a batch's fp32 attention footprint (batch × seq²) exceeds free VRAM (D3D12 system-memory heaps over PCIe — 128 × seq 512 took 31.9 s per batch on GPU vs 6.5 s on CPU), while below the limit the GPU is ~4x faster per chunk with near-zero CPU. With the guard, index runs of 10,562 chunks measured a consistent 11-18% less CPU time; wall time stayed within run-to-run noise. Default DirectML device 0 (the iGPU on hybrid laptops) measured better than forcing the discrete adapter, which pays PCIe per spill plus wake-up and session compile. An explicit `CODESEARCH_BATCH_SIZE` still wins over the static cap; the longest-text guard always applies.
+
 ### Fixed
 
 - **Idle eviction no longer deletes a live repo's `.codesearch.db`.** The cold-open FSW task's post-build guard treated "cancel token cancelled" as "the repo was removed" and deleted the DB directory unconditionally — but idle eviction cancels that same token while the repo stays registered, so a healthy index could be wiped mid-serve: the next query reopened a missing database and the repo answered "no index" until a full force reindex. The guard now shares the other post-build guards' `self_clean_if_unregistered` decision — the registration check, not the token, decides — reached through an `Arc` clone of the config lock captured into the task, with a regression test that drives the real cold-open task through an eviction cancellation and asserts the directory survives and the repo reopens.

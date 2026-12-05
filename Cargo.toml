@@ -117,9 +117,9 @@ rmcp = { path = "vendor/rmcp" }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# DirectML EP on by default for Windows builds: CODESEARCH_DEVICE=gpu works in
-# the locally deployed binary without extra build flags. The EP is only used
-# when requested at runtime and falls back to CPU when unavailable.
+# DirectML EP on by default for Windows builds: embedding offloads to the GPU
+# in the locally deployed binary without extra build flags or configuration
+# (CODESEARCH_DEVICE=cpu opts out). Falls back to CPU when unavailable.
 codesearch-core = { path = "core", features = ["directml"] }
 
 [dev-dependencies]

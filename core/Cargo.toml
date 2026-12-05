@@ -23,8 +23,8 @@ load-dynamic = ["ort/load-dynamic", "fastembed/ort-load-dynamic"]
 cuda = ["ort/cuda"]
 tensorrt = ["ort/tensorrt"]
 # DirectML EP (Windows, any DX12 GPU). Enabled by default for Windows CLI
-# builds via the root package's cfg(windows) dependency entry; runtime use is
-# opt-in through CODESEARCH_DEVICE=gpu with CPU fallback.
+# builds via the root package's cfg(windows) dependency entry; active by
+# default at runtime (CODESEARCH_DEVICE=cpu opts out) with CPU fallback.
 directml = ["ort/directml"]
 
 [dependencies]

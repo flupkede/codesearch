@@ -255,6 +255,30 @@ recording contract) is queried with the built-in 384-dim default rather than the
 serve default, and the search response carries a warning naming the assumed model
 and the re-index command.
 
+### GPU embedding (experimental)
+
+Local ONNX embedding inference runs on the DirectML execution provider
+(Windows, any DX12 adapter) by default, with CPU fallback when the provider
+is unavailable; set `CODESEARCH_DEVICE=cpu` to opt out (`gpu` warns instead
+of falling back silently when the build has no GPU provider). Deployed
+builds need `DirectML.dll` next to the binary — the deploy script copies
+executables only.
+
+On GPU the mini-batch is bounded twice: statically at 128, and dynamically by
+the batch's longest text (`batch ≤ 64 × (512/est_tokens)²`, ~4 chars per
+token). DirectML collapses when a batch's fp32 attention footprint
+(batch × seq²) exceeds free VRAM: D3D12 falls back to system-memory heaps and
+executes over PCIe. Measured on a hybrid laptop: 128 × seq 512 took 31.9 s
+per batch on GPU vs 6.5 s on CPU, while 32 × seq 512 ran 3.4 s vs 13.4 s —
+below the VRAM limit the GPU is ~4x faster per chunk with near-zero CPU.
+With the guard, back-to-back index runs of 10,562 chunks measured a
+consistent 11-18% less CPU time (218-235 vs 263-267 CPU-s — the offload
+goal); wall time stayed within run-to-run noise on a machine in active use.
+The default DirectML device 0 (integrated GPU on hybrid laptops) measured
+better than forcing the discrete adapter, which pays PCIe for every spill
+plus wake-up and session compile. An explicit `CODESEARCH_BATCH_SIZE` still
+wins over the static cap; the longest-text guard always applies.
+
 ## MCP Configuration
 
 codesearch connects to AI agents via MCP. Two modes:
@@ -735,6 +759,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_INCREMENTAL_BATCH_SIZE` | Files read/chunked per incremental-refresh batch (default: 200) |
 | `CODESEARCH_INDEX_JOBS` | Max concurrent heavy repo jobs — refresh / reindex / HNSW build — in one serve process (default: 1; queries are never gated). See [Indexing limits](#indexing-limits) |
 | `CODESEARCH_EMBED_THREADS` | ONNX intra-op threads per embedding session (unset = ONNX default, all cores) |
+| `CODESEARCH_DEVICE` | `auto` (default: GPU with CPU fallback), `cpu`, or `gpu` — see [GPU embedding](#gpu-embedding-experimental) |
 | `CODESEARCH_EMBED_PAUSE_MS` | Pause (ms) between background embedding mini-batches, a duty cycle for shared machines (default: 0) |
 | `CODESEARCH_MIN_FREE_MB` | Free-memory floor (MB) a heavy job waits for (max 30 s, then proceeds with a warning) before starting (default: 0 = disabled) |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | Hard cap on chunks held in memory per refresh batch; splits the batch early (default: 0 = disabled) |

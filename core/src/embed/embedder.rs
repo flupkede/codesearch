@@ -388,15 +388,11 @@ impl FastEmbedder {
         if device != crate::limits::EmbedDevice::Cpu {
             #[cfg(all(target_os = "windows", feature = "directml"))]
             {
-                // HighPerformance picks the discrete adapter over an iGPU:
-                // default device 0 is the integrated GPU on hybrid laptops.
-                eps.push(
-                    DirectML::default()
-                        .with_performance_preference(
-                            ort::ep::directml::PerformancePreference::HighPerformance,
-                        )
-                        .build(),
-                );
+                // Default device 0 measured faster than a HighPerformance
+                // (discrete) adapter on a hybrid laptop: the iGPU's native
+                // system-memory path suits MiniLM's small batches, while the
+                // dGPU pays PCIe for every spill plus wake-up and compile.
+                eps.push(DirectML::default().build());
                 gpu_active = true;
             }
             if !gpu_active && device == crate::limits::EmbedDevice::Gpu {

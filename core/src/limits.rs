@@ -14,7 +14,7 @@
 //! |---|---|---|
 //! | `CODESEARCH_INDEX_JOBS` | `1` | Max concurrent heavy repo jobs per process |
 //! | `CODESEARCH_EMBED_THREADS` | unset (ONNX default = all cores) | ONNX intra-op threads per session |
-//! | `CODESEARCH_DEVICE` | `cpu` | `gpu` runs local ONNX inference on a GPU execution provider (DirectML on Windows), CPU fallback |
+//! | `CODESEARCH_DEVICE` | `auto` (GPU with CPU fallback) | `cpu` forces CPU-only; `gpu` warns when no GPU provider is compiled in |
 //! | `CODESEARCH_EMBED_PAUSE_MS` | `0` | Pause between background embedding mini-batches |
 //! | `CODESEARCH_MIN_FREE_MB` | `0` (off) | Free-memory floor before a job may start |
 //! | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | `0` (off) | Hard cap on chunks held per refresh batch |
@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 pub const INDEX_JOBS_ENV: &str = "CODESEARCH_INDEX_JOBS";
 /// ONNX intra-op thread count per embedding session (>= 1; unset = all cores).
 pub const EMBED_THREADS_ENV: &str = "CODESEARCH_EMBED_THREADS";
-/// Embedding device selection: `cpu` (default) or `gpu`.
+/// Embedding device selection: `auto` (default: GPU with CPU fallback), `cpu` or `gpu`.
 pub const EMBED_DEVICE_ENV: &str = "CODESEARCH_DEVICE";
 /// Milliseconds to pause between background embedding mini-batches.
 pub const EMBED_PAUSE_MS_ENV: &str = "CODESEARCH_EMBED_PAUSE_MS";
