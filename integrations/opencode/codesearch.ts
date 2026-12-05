@@ -127,6 +127,7 @@ interface CodeSearchSettings {
     initialDelayMs: number
     maxBackoffMs: number
     reconnect: boolean
+    reloadMinIntervalMs: number
     autoStart: boolean
     startCommand: string
   }
@@ -203,6 +204,7 @@ const DEFAULTS: CodeSearchSettings = {
     initialDelayMs: 60_000,
     maxBackoffMs: 900_000,
     reconnect: true,
+    reloadMinIntervalMs: 300_000,
     autoStart: false,
     startCommand: "codesearch serve --quiet",
   },
@@ -1009,13 +1011,17 @@ function buildScopePrelude(scope: ScopeInfo, extra: string[]): string {
  * ------------------------------------------------------------------ */
 
 /**
- * Periodic `/healthz` probe with backoff and optional MCP reload. Exported for
- * `test/unit.ts`; the host consumes the default export only.
+ * Periodic `/healthz` probe with backoff and optional MCP reload. While the
+ * hub is down the reload re-attempts a dead connection; on recovery and while
+ * the hub is healthy it repairs the host-side MCP client, which never retries
+ * after a transport error on its own. Exported for `test/unit.ts`; the host
+ * consumes the default export only.
  */
 export class HealthRunner {
   private timer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private failures = 0
+  private lastReloadAt = 0
   state: "unknown" | "ok" | "down" = "unknown"
   lastError = ""
   private readonly ctx: PluginContext
@@ -1065,6 +1071,9 @@ export class HealthRunner {
     if (before === "down" && this.state === "ok") {
       this.log(`hub recovered at ${this.url}`)
       this.onRecovered()
+      // The MCP connection dies with the serve process, and the host never
+      // retries after a transport error — recovery must reload explicitly.
+      await this.tryReconnect()
     }
     let delay = this.settings.health.intervalMs
     if (this.state === "down") {
@@ -1074,6 +1083,7 @@ export class HealthRunner {
       if (this.settings.health.autoStart && this.failures === 1) await this.tryAutoStart()
     } else {
       this.failures = 0
+      await this.checkMcpServer()
     }
     this.schedule(delay)
   }
@@ -1100,6 +1110,7 @@ export class HealthRunner {
 
   private async tryReconnect(): Promise<void> {
     if (!this.settings.health.reconnect) return
+    this.lastReloadAt = Date.now()
     try {
       if (this.ctx.mcp && typeof this.ctx.mcp.reload === "function") {
         await this.ctx.mcp.reload()
@@ -1108,6 +1119,34 @@ export class HealthRunner {
     } catch (err) {
       this.warn(`MCP reload failed: ${err instanceof Error ? err.message : err}`)
     }
+  }
+
+  /**
+   * While the hub is healthy the `/healthz` probe cannot see a dead MCP
+   * connection (it probes the hub, not the host's MCP client), so a serve
+   * restart that kills the client leaves the tools gone until the session
+   * ends. Detect the configured server reporting "failed" and reload —
+   * rate-limited, and only on positive evidence; disabled/pending/needs_auth
+   * states are not ours to fix and an unreadable list fails open.
+   */
+  private async checkMcpServer(): Promise<void> {
+    // reconnect is the master switch for every reload path; without it the
+    // warn below would fire every tick without ever reloading.
+    if (!this.settings.health.reconnect) return
+    if (!this.ctx.mcp || typeof this.ctx.mcp.list !== "function") return
+    let listed: unknown
+    try {
+      listed = await this.ctx.mcp.list()
+    } catch {
+      return
+    }
+    const data = (listed as Loose)?.data
+    const entries: Loose[] = Array.isArray(data) ? data : Array.isArray(listed) ? (listed as Loose[]) : []
+    const entry = entries.find((s) => isPlainObject(s) && s.name === this.settings.mcpServer)
+    if (!isPlainObject(entry) || entry.status?.status !== "failed") return
+    if (Date.now() - this.lastReloadAt < this.settings.health.reloadMinIntervalMs) return
+    this.warn(`codesearch MCP server reports failed while the hub is healthy; reloading`)
+    await this.tryReconnect()
   }
 
   private async tryAutoStart(): Promise<void> {
