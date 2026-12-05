@@ -483,6 +483,10 @@ A call that stays undecided returns a `retry_with` array: one entry per candidat
 
 > **Note:** SCIP precision requires the `-with-csharp` release variant (or a separately installed `scip-csharp` helper) for C#, and `npx` (with `scip-typescript`, fetched on first use) on the host's PATH for TypeScript. Without a backend for a language, `find_impact` returns a clear message — use `find kind="usages"` as the lexical fallback. See [C# Semantic Search](#c-semantic-search).
 
+**TypeScript dependency auto-install.** `scip-typescript` drives `tsc`, so a repo without installed dependencies can never build a symbol index. When a TS rebuild starts and `node_modules` is missing or older than the lockfile, the adapter runs the lockfile-matched install itself: `bun install --frozen-lockfile` (`bun.lock`/`bun.lockb`), `pnpm install --frozen-lockfile` (`pnpm-lock.yaml`), `npm ci` (`package-lock.json`). One attempt per rebuild — no retry loop; a failure leaves the previous index in place and surfaces as an index warning (`install-pending` while the install runs), never a hard error. Repos without a recognized lockfile are never auto-installed. Postinstall scripts run (no `--ignore-scripts`): esbuild-class packages need them to place their native binary, and without it `tsc` cannot run — treat the committed lockfile as the supply-chain boundary.
+
+**Selective TypeScript indexing.** A repo-root `tsconfig.scip.json` (machine-local; keep it out of version control in your own repos) overrides the root `tsconfig.json` for the SCIP run. `tsc` follows imports, so a narrow `include` still pulls the transitive closure of what you point it at.
+
 On a running `codesearch serve` the same lookup is available over plain REST — `POST /find-impact` with the identical request body, no MCP session required (same auth class as the other read-only REST endpoints).
 
 ### `status` — Index Info
