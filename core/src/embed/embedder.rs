@@ -312,6 +312,19 @@ static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// batch × seq², and a 6 GB laptop GPU with ~2.4 GB free OOMs at 256 × 512.
 const GPU_BATCH_CAP: usize = 128;
 
+/// Chars per token for the longest-text estimate in [`FastEmbedder::gpu_batch_cap_for`]
+/// (~4 is the usual BPE ratio; over-estimating tokens only shrinks the batch
+/// further, never past the budget).
+const GPU_CHARS_PER_TOKEN: f64 = 4.0;
+
+/// Attention window the tokenizer pads a mini-batch to (MiniLM-class: 512).
+const GPU_MAX_SEQ_TOKENS: f64 = 512.0;
+
+/// Activation budget as the batch size that fits at the full attention window,
+/// proven safe on a 6 GB GPU with ~2.4 GB free: `64 × 512²` activation
+/// elements ≈ 800 MB fp32 for MiniLM-class models.
+const GPU_ACTIVATION_BUDGET: f64 = 64.0;
+
 /// Fast embedding model using fastembed library
 pub struct FastEmbedder {
     model: TextEmbedding,
@@ -372,13 +385,21 @@ impl FastEmbedder {
         // back to the next provider when one cannot claim the session.
         let mut eps: Vec<ort::ep::ExecutionProviderDispatch> = Vec::new();
         let mut gpu_active = false;
-        if device == crate::limits::EmbedDevice::Gpu {
+        if device != crate::limits::EmbedDevice::Cpu {
             #[cfg(all(target_os = "windows", feature = "directml"))]
             {
-                eps.push(DirectML::default().build());
+                // HighPerformance picks the discrete adapter over an iGPU:
+                // default device 0 is the integrated GPU on hybrid laptops.
+                eps.push(
+                    DirectML::default()
+                        .with_performance_preference(
+                            ort::ep::directml::PerformancePreference::HighPerformance,
+                        )
+                        .build(),
+                );
                 gpu_active = true;
             }
-            if !gpu_active {
+            if !gpu_active && device == crate::limits::EmbedDevice::Gpu {
                 tracing::warn!(
                     "CODESEARCH_DEVICE=gpu requested but no GPU execution provider is \
                      available on this platform or in this build; embedding on CPU"
@@ -450,7 +471,31 @@ impl FastEmbedder {
     /// Can be overridden with CODESEARCH_BATCH_SIZE environment variable
     pub fn embed_batch(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let batch_size = Self::effective_batch_size(self.model_type);
+        // On GPU the mini-batch must also respect the longest text: activations
+        // scale with batch × seq², and one long chunk pushes DirectML past free
+        // VRAM into system-memory heaps — measured 5x slower than CPU at
+        // 128 × 512. Shrinking by longest text keeps the GPU 4x faster per
+        // chunk than the CPU.
+        let batch_size = if GPU_ACTIVE.load(Ordering::Relaxed) {
+            Self::gpu_batch_cap_for(&texts, batch_size)
+        } else {
+            batch_size
+        };
         self.embed_batch_chunked(texts, batch_size)
+    }
+
+    /// Largest mini-batch that keeps the estimated attention footprint of the
+    /// batch's longest text within the VRAM budget proven safe on a 6 GB GPU
+    /// (`64 × 512²` activation elements ≈ 800 MB fp32 for MiniLM-class models;
+    /// heavier models want an explicit `CODESEARCH_BATCH_SIZE`).
+    fn gpu_batch_cap_for(texts: &[String], base: usize) -> usize {
+        // The tokenizer pads the batch to its longest text, so that text
+        // sets the sequence length.
+        let longest = texts.iter().map(String::len).max().unwrap_or(0) as f64;
+        let seq_est = (longest / GPU_CHARS_PER_TOKEN).clamp(1.0, GPU_MAX_SEQ_TOKENS);
+        let cap =
+            GPU_ACTIVATION_BUDGET * (GPU_MAX_SEQ_TOKENS / seq_est) * (GPU_MAX_SEQ_TOKENS / seq_est);
+        base.min(cap as usize)
     }
 
     /// Embed a batch of texts with configurable mini-batch size
@@ -668,6 +713,26 @@ mod tests {
             7,
             "explicit CODESEARCH_BATCH_SIZE wins even on GPU"
         );
+    }
+
+    /// The VRAM guard shrinks a mini-batch by its longest text (token
+    /// estimate) and leaves short-text batches at the full size.
+    #[test]
+    fn gpu_batch_cap_for_scales_with_the_longest_text() {
+        let short: Vec<String> = vec!["fn a() {}".to_string(); 128];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&short, 128), 128);
+
+        // 2048 chars ≈ 512 tokens → cap at 64.
+        let long: Vec<String> = vec!["x".repeat(2048), "y".repeat(2048)];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&long, 128), 64);
+
+        // 2000 chars ≈ 500 tokens → 64 * (512/500)² ≈ 67.
+        let mid: Vec<String> = vec!["x".repeat(2000)];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&mid, 128), 67);
+
+        // 1000 chars ≈ 250 tokens → cap 268 → still the full 128.
+        let mixed: Vec<String> = vec!["x".repeat(1000), "short".to_string()];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&mixed, 128), 128);
     }
 
     #[test]

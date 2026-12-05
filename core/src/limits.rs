@@ -99,24 +99,27 @@ pub fn embed_threads() -> Option<usize> {
 /// Where local ONNX embedding inference runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbedDevice {
-    /// CPU execution provider (default; unchanged behaviour).
+    /// CPU execution provider only.
     Cpu,
-    /// GPU execution provider (DirectML on Windows), with CPU fallback when
-    /// the provider is unavailable.
+    /// GPU execution provider (DirectML on Windows), with a CPU fallback
+    /// when the provider is unavailable. Warns when the build has none.
     Gpu,
+    /// GPU when a provider is compiled in, silent CPU fallback otherwise —
+    /// the default (`CODESEARCH_DEVICE` unset, empty or `auto`).
+    Auto,
 }
 
-/// Parse [`EMBED_DEVICE_ENV`]. Unset, empty or `auto` means CPU — the
-/// behaviour every existing machine expects. An unrecognized value is an
-/// error, not a silent CPU fallback: a typo must not look like an offload
-/// that never happens.
+/// Parse [`EMBED_DEVICE_ENV`]. Unset (or `auto`) means GPU with CPU fallback —
+/// what every Windows build with the DirectML EP compiled in picks up without
+/// configuration. An unrecognized value is an error, not a silent CPU
+/// fallback: a typo must not look like an offload that never happens.
 pub fn embed_device() -> anyhow::Result<EmbedDevice> {
     let Ok(value) = std::env::var(EMBED_DEVICE_ENV) else {
-        return Ok(EmbedDevice::Cpu);
+        return Ok(EmbedDevice::Auto);
     };
     let value = value.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("auto") {
-        return Ok(EmbedDevice::Cpu);
+        return Ok(EmbedDevice::Auto);
     }
     if value.eq_ignore_ascii_case("cpu") {
         return Ok(EmbedDevice::Cpu);

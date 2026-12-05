@@ -94,12 +94,12 @@ fn invalid_values_fall_back() {
 
 #[test]
 #[serial]
-fn embed_device_defaults_to_cpu() {
+fn embed_device_defaults_to_auto() {
     let _env = clear_env();
     assert_eq!(
         embed_device().unwrap(),
-        EmbedDevice::Cpu,
-        "unset means CPU — the behaviour every existing machine expects"
+        EmbedDevice::Auto,
+        "unset means GPU when available, CPU otherwise"
     );
 }
 
@@ -111,8 +111,8 @@ fn embed_device_parses_case_insensitive_and_auto() {
         ("GPU", EmbedDevice::Gpu),
         (" gpu ", EmbedDevice::Gpu),
         ("cpu", EmbedDevice::Cpu),
-        ("auto", EmbedDevice::Cpu),
-        ("", EmbedDevice::Cpu),
+        ("auto", EmbedDevice::Auto),
+        ("", EmbedDevice::Auto),
     ] {
         let _env = EnvRestore::set(&[(EMBED_DEVICE_ENV, value)]);
         assert_eq!(
