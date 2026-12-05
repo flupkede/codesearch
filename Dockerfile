@@ -42,6 +42,8 @@ COPY vendor ./vendor
 # MUST be present in the build context or the release compile fails with
 # "couldn't read ... No such file or directory". Only this subtree is needed.
 COPY integrations/claude-code/hooks ./integrations/claude-code/hooks
+# Same include_str! mechanism for the OpenCode plugin (src/cli/opencode_hooks.rs).
+COPY integrations/opencode/codesearch.ts ./integrations/opencode/codesearch.ts
 # build.rs sets CARGO_PKG_VERSION_FULL (consumed by env!() in main.rs/cli). It
 # shells out to git for the commit count/hash but falls back to "0"/"unknown"
 # when .git is absent (it is — excluded by .dockerignore), so the build is
