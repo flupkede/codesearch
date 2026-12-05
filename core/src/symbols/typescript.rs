@@ -1,8 +1,9 @@
 //! TypeScript symbol indexer adapter.
 //!
 //! Detects `scip-typescript` (Sourcegraph's Node CLI, invoked via `npx` unless
-//! overridden by `CODESEARCH_SCIP_TYPESCRIPT`), invokes it against a repo's root
-//! `tsconfig.json`, parses the standard SCIP protobuf output via
+//! overridden by `CODESEARCH_SCIP_TYPESCRIPT`), invokes it against a repo's
+//! root `tsconfig.json` — or a repo-root `tsconfig.scip.json` override when
+//! present — parses the standard SCIP protobuf output via
 //! [`super::scip_proto::parse_scip_protobuf`], and stores references in LMDB.
 //!
 //! ## Single-pass reference model (simpler than the C# two-phase model)
@@ -459,6 +460,16 @@ impl TypeScriptSymbolIndexer {
         }
     }
 
+    /// The tsconfig `scip-typescript` should index: a repo-root
+    /// `tsconfig.scip.json` override when present (machine-local, selective
+    /// — tsc follows imports, so a narrow include still pulls the
+    /// transitive closure), else `None` and the helper discovers the root
+    /// `tsconfig.json` itself (the historical invocation, byte-identical).
+    fn resolve_tsconfig_override(repo_path: &Path) -> Option<PathBuf> {
+        let candidate = repo_path.join("tsconfig.scip.json");
+        candidate.is_file().then_some(candidate)
+    }
+
     /// Open the shared SCIP LMDB environment for a given repo database path.
     ///
     /// Delegates to [`crate::symbols::get_shared_scip_env`] — TS shares the
@@ -517,7 +528,10 @@ impl TypeScriptSymbolIndexer {
     }
 
     /// Invoke `scip-typescript index` against `project_root`, writing the SCIP
-    /// protobuf index to `output_path`. Returns the completeness warning when
+    /// protobuf index to `output_path`. `tsconfig_override` (a repo-root
+    /// `tsconfig.scip.json`) is passed as the positional project argument;
+    /// `None` keeps the historical discovery-based invocation. Returns the
+    /// completeness warning when
     /// the run exited non-zero (partial output is acceptable, mirroring the
     /// C# adapter) — the caller persists it so the partial index stays honest.
     fn invoke_index_helper(
@@ -525,6 +539,7 @@ impl TypeScriptSymbolIndexer {
         invocation: &HelperInvocation,
         project_root: &Path,
         output_path: &Path,
+        tsconfig_override: Option<&Path>,
     ) -> Result<Option<String>> {
         let mut cmd = match invocation {
             HelperInvocation::Direct(path) => Command::new(path),
@@ -560,6 +575,11 @@ impl TypeScriptSymbolIndexer {
             .current_dir(project_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Positional project argument AFTER the flags — commander parses
+        // them in any order, this reads like the documented usage.
+        if let Some(tsconfig) = tsconfig_override {
+            cmd.arg(tsconfig);
+        }
 
         tracing::info!(
             "Running scip-typescript index in {:?}: {:?}",
@@ -683,8 +703,10 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
             anyhow::bail!("No tsconfig.json found in {}", repo_path.display());
         }
         // scip-typescript discovers tsconfig.json from project_root itself,
-        // so we only need to confirm one exists above - the path itself is
-        // never passed to the CLI.
+        // so we only need to confirm one exists above — the root path is
+        // never passed to the CLI. The one exception is the
+        // `tsconfig.scip.json` override, which travels as the positional
+        // project argument (see `resolve_tsconfig_override`).
 
         let start = std::time::Instant::now();
 
@@ -766,7 +788,20 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         }
         let _output_guard = TempFileGuard(output_path.clone());
 
-        let index_warning = self.invoke_index_helper(&invocation, repo_path, &output_path)?;
+        let tsconfig_override = Self::resolve_tsconfig_override(repo_path);
+        if tsconfig_override.is_some() {
+            tracing::info!(
+                "tsconfig.scip.json override present in {} — indexing the selective tsconfig",
+                repo_path.display()
+            );
+        }
+
+        let index_warning = self.invoke_index_helper(
+            &invocation,
+            repo_path,
+            &output_path,
+            tsconfig_override.as_deref(),
+        )?;
 
         let index_data = std::fs::read(&output_path)
             .with_context(|| format!("Failed to read SCIP index at {}", output_path.display()))?;
@@ -1231,6 +1266,91 @@ mod tests {
     #[test]
     fn test_deserialize_refs_rejects_bad_version() {
         assert!(deserialize_refs(&[99, 1, 2, 3]).is_err());
+    }
+
+    /// The `tsconfig.scip.json` override wins over the root tsconfig when
+    /// present; without it the helper keeps its discovery-based invocation.
+    #[test]
+    fn tsconfig_scip_json_preferred_over_root_tsconfig() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_eq!(
+            TypeScriptSymbolIndexer::resolve_tsconfig_override(dir),
+            None
+        );
+        std::fs::write(dir.join("tsconfig.scip.json"), "{}").unwrap();
+        assert_eq!(
+            TypeScriptSymbolIndexer::resolve_tsconfig_override(dir),
+            Some(dir.join("tsconfig.scip.json"))
+        );
+    }
+
+    const ARGV_HELPER_SRC: &str = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    std::fs::write("argv.txt", args.join("\n")).unwrap();
+}
+"#;
+
+    /// The override must actually REACH the helper as the positional project
+    /// argument — a resolver-only test stays green if the wiring is deleted.
+    /// A rustc-compiled fake helper captures its argv (the C# adapter's
+    /// `build_fake_csharp_helper` pattern); the child's cwd is the project
+    /// root, so it drops `argv.txt` there.
+    #[test]
+    fn override_tsconfig_reaches_the_helper_as_positional_arg() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let helper = {
+            let src = dir.join("argv_helper.rs");
+            std::fs::write(&src, ARGV_HELPER_SRC).unwrap();
+            let exe = dir.join(if cfg!(windows) {
+                "argv-helper.exe"
+            } else {
+                "argv-helper"
+            });
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .args(["--edition", "2021", "-Cdebuginfo=0"])
+                .arg("-o")
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .expect("spawn rustc to build the argv-capture helper");
+            assert!(status.success(), "rustc failed to compile the argv helper");
+            exe
+        };
+        std::fs::write(dir.join("tsconfig.scip.json"), "{}").unwrap();
+        let indexer = TypeScriptSymbolIndexer::new();
+        let invocation = HelperInvocation::Direct(helper);
+
+        // With the override: the positional arg carries the override path.
+        let out1 = dir.join("out1.scip");
+        indexer
+            .invoke_index_helper(
+                &invocation,
+                dir,
+                &out1,
+                Some(&dir.join("tsconfig.scip.json")),
+            )
+            .unwrap();
+        let argv1 = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+        assert!(
+            argv1.lines().any(|a| a.ends_with("tsconfig.scip.json")),
+            "override must reach the helper as the positional project arg: {argv1}"
+        );
+
+        // Without: the historical discovery invocation, no positional arg.
+        std::fs::remove_file(dir.join("argv.txt")).unwrap();
+        let out2 = dir.join("out2.scip");
+        indexer
+            .invoke_index_helper(&invocation, dir, &out2, None)
+            .unwrap();
+        let argv2 = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+        assert!(
+            !argv2.lines().any(|a| a.contains("tsconfig")),
+            "no override must mean no positional arg (discovery invocation): {argv2}"
+        );
     }
 
     #[test]

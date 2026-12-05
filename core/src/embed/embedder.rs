@@ -384,7 +384,13 @@ impl FastEmbedder {
         // GPU first, CPU last: ONNX Runtime walks the list in order and falls
         // back to the next provider when one cannot claim the session.
         let mut eps: Vec<ort::ep::ExecutionProviderDispatch> = Vec::new();
+        // `gpu_active` is only ever flipped under the DirectML feature;
+        // without it no GPU provider exists and the binding stays immutable
+        // (a plain `mut` trips unused_mut on non-DirectML builds).
+        #[cfg(all(target_os = "windows", feature = "directml"))]
         let mut gpu_active = false;
+        #[cfg(not(all(target_os = "windows", feature = "directml")))]
+        let gpu_active = false;
         if device != crate::limits::EmbedDevice::Cpu {
             #[cfg(all(target_os = "windows", feature = "directml"))]
             {
