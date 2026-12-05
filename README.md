@@ -174,9 +174,12 @@ codesearch index /path/to/my-project
 
 # Full rebuild
 codesearch index /path/to/my-project --force
+
+# Live indexing progress for a registered repo (from the running serve)
+codesearch index status my-project
 ```
 
-`codesearch index add` is intended to be run from inside the repo you want to register — pass the path explicitly if launched from elsewhere. First-time indexing takes 2–5 minutes; subsequent runs are incremental (10–30s) and branch switches re-index automatically. Use `codesearch index list/rm/prune` to manage registrations (see [Serve Mode](#serve-mode-multi-repo)).
+`codesearch index add` is intended to be run from inside the repo you want to register — pass the path explicitly if launched from elsewhere. First-time indexing takes 2–5 minutes; subsequent runs are incremental (10–30s) and branch switches re-index automatically. Use `codesearch index list/rm/prune` to manage registrations (see [Serve Mode](#serve-mode-multi-repo)). `codesearch index status <alias>` shows live progress (phase, files X/Y with %, embedded chunks) from the running serve, or on-disk totals plus the lock state when it is down.
 
 ### Embedding model
 
@@ -508,7 +511,7 @@ This starts a background HTTP server with:
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` | Navigate repo list |
-| `i` | Show info overlay (chunks, files, model, DB size) |
+| `i` | Show info overlay (chunks, files, model, DB size; live indexing progress while a pass runs) |
 | `d` | Run doctor diagnostics on selected repo |
 | `n` | Force reindex selected repo |
 | `c` | Compact selected repo's LMDB index (frees dead pages; see `codesearch index compact`) |
