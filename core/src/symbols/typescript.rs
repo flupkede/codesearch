@@ -35,7 +35,8 @@ use super::{ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, 
 use crate::constants::{
     LANG_TYPESCRIPT, SCIP_POSITION_DB_NAME, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
     SCIP_TYPESCRIPT_HEAD_SHA_KEY, SCIP_TYPESCRIPT_HELPER_ENV, SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY,
-    SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
+    SCIP_TYPESCRIPT_INSTALL_CMD_KEY, SCIP_TYPESCRIPT_INSTALL_MARKER_TS_KEY,
+    SCIP_TYPESCRIPT_INSTALL_STATE_KEY, SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
 };
 
 // ── Constants ─────────────────────────────────────────────────────
@@ -66,6 +67,184 @@ const META_INDEX_WARNINGS: &str = SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY;
 
 /// Key in the meta database storing the count of indexed symbols.
 const META_SYMBOL_COUNT: &str = "symbol_count:typescript";
+
+/// Meta keys for the dependency install gate (see `crate::constants`).
+const META_INSTALL_STATE: &str = SCIP_TYPESCRIPT_INSTALL_STATE_KEY;
+const META_INSTALL_CMD: &str = SCIP_TYPESCRIPT_INSTALL_CMD_KEY;
+const META_INSTALL_MARKER_TS: &str = SCIP_TYPESCRIPT_INSTALL_MARKER_TS_KEY;
+
+/// Caller-facing warning find_impact attaches to every answer from a repo
+/// whose dependency install is running (the TS analogue of C#'s
+/// restore-pending warning).
+pub const INSTALL_PENDING_INDEX_WARNING: &str =
+    "dependency install in progress — index refresh pending; this answer comes from the previous index.";
+
+// ── Dependency install gate ───────────────────────────────────────
+
+/// Marker file written inside `node_modules` after a successful
+/// codesearch-triggered install. Lives (and dies) with `node_modules`
+/// itself, so removing `node_modules` resets the gate to `Missing`.
+const INSTALL_MARKER_FILE: &str = ".codesearch-install";
+
+/// Dependency-install freshness for a TypeScript repo: `Missing` (no
+/// `node_modules` or no marker — install needed), `Stale` (a lockfile is
+/// newer than the marker — dependencies out of date), `Ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallState {
+    Ready,
+    Missing,
+    Stale,
+}
+
+/// The lockfile-matched package manager for a repo. `None` = no recognized
+/// lockfile: no auto-install (unpredictable what would resolve), the
+/// helper run below fails on its own and lands as an index warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallCommand {
+    Bun,
+    Pnpm,
+    Npm,
+}
+
+impl InstallCommand {
+    /// Map a repo's lockfile to its package manager. First match wins —
+    /// a repo with several lockfiles is driven by the first listed here
+    /// (bun, then pnpm, then npm), the order mirroring typical monorepo
+    /// migration direction.
+    fn detect(repo_path: &Path) -> Option<Self> {
+        if repo_path.join("bun.lock").is_file() || repo_path.join("bun.lockb").is_file() {
+            Some(Self::Bun)
+        } else if repo_path.join("pnpm-lock.yaml").is_file() {
+            Some(Self::Pnpm)
+        } else if repo_path.join("package-lock.json").is_file() {
+            Some(Self::Npm)
+        } else {
+            None
+        }
+    }
+
+    fn program(&self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+            Self::Pnpm => "pnpm",
+            Self::Npm => "npm",
+        }
+    }
+
+    fn args(&self) -> &'static [&'static str] {
+        match self {
+            // Frozen lockfile everywhere: the install must reproduce the
+            // committed resolution, never re-resolve.
+            Self::Bun | Self::Pnpm => &["install", "--frozen-lockfile"],
+            Self::Npm => &["ci"],
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("{} {}", self.program(), self.args().join(" "))
+    }
+}
+
+/// Newest mtime among the recognized lockfiles, as unix seconds.
+fn newest_lockfile_mtime(repo_path: &Path) -> Option<u64> {
+    [
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+    ]
+    .iter()
+    .filter_map(|f| file_mtime_secs(&repo_path.join(f)))
+    .max()
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn detect_install_state(repo_path: &Path) -> InstallState {
+    let node_modules = repo_path.join("node_modules");
+    if !node_modules.is_dir() {
+        return InstallState::Missing;
+    }
+    let Some(marker_ts) = file_mtime_secs(&node_modules.join(INSTALL_MARKER_FILE)) else {
+        return InstallState::Missing;
+    };
+    match newest_lockfile_mtime(repo_path) {
+        Some(lock_ts) if lock_ts > marker_ts => InstallState::Stale,
+        _ => InstallState::Ready,
+    }
+}
+
+/// Run the lockfile-matched install to completion. Output is captured and
+/// mirrored into the structured log (the same policy as the helper
+/// invocation above); the marker is written LAST, after a successful exit,
+/// so its mtime is the freshness stamp `detect_install_state` compares the
+/// lockfiles against. Postinstall scripts run (no `--ignore-scripts`):
+/// esbuild-class packages need them to place their native binary, and
+/// without it tsc cannot run — the supply-chain trade-off is documented in
+/// the README.
+fn run_install(cmd: InstallCommand, repo_path: &Path) -> Result<()> {
+    let mut c = if cfg!(windows) {
+        // Same shim problem as `npx` above: bun/pnpm/npm are `.cmd` shims
+        // on Windows; route through `cmd /C` so the shell resolves them.
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd.program());
+        c
+    } else {
+        Command::new(cmd.program())
+    };
+    for a in cmd.args() {
+        c.arg(a);
+    }
+    c.current_dir(repo_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    tracing::info!(
+        "Running dependency install in {:?}: {} (scip-typescript needs installed dependencies)",
+        repo_path,
+        cmd.describe()
+    );
+    let output = c.output().with_context(|| {
+        format!(
+            "Failed to execute {} for {}",
+            cmd.describe(),
+            repo_path.display()
+        )
+    })?;
+
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if !line.is_empty() {
+            tracing::info!("[{}] {}", cmd.program(), line);
+        }
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if !line.is_empty() {
+            tracing::debug!("[{}] {}", cmd.program(), line);
+        }
+    }
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "{} exited with {} for {} — dependencies not installed",
+            cmd.describe(),
+            super::exit_status_text(&output.status),
+            repo_path.display()
+        );
+    }
+
+    let marker = repo_path.join("node_modules").join(INSTALL_MARKER_FILE);
+    std::fs::write(&marker, b"")
+        .with_context(|| format!("Failed to write install marker at {}", marker.display()))?;
+    Ok(())
+}
 
 // ── Serialized reference type (stored in LMDB via bincode) ────────
 
@@ -290,6 +469,39 @@ impl TypeScriptSymbolIndexer {
         crate::symbols::get_shared_scip_env(db_path)
     }
 
+    /// Persist install-gate state into the shared `scip_meta` table so the
+    /// status composition and `find_impact` (running on other threads) see
+    /// `install-pending` while the install subprocess runs. `None` deletes
+    /// the key. Plain meta writes only — never touches the index tables.
+    fn write_install_meta(
+        &self,
+        db_path: &Path,
+        state: Option<&str>,
+        cmd: Option<&str>,
+        marker_ts: Option<u64>,
+    ) -> Result<()> {
+        let env = self.open_scip_env(db_path)?;
+        let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
+        let mut wtxn = env.write_txn()?;
+        for (key, value) in [
+            (META_INSTALL_STATE, state),
+            (META_INSTALL_CMD, cmd),
+            (
+                META_INSTALL_MARKER_TS,
+                marker_ts.map(|ts| ts.to_string()).as_deref(),
+            ),
+        ] {
+            match value {
+                Some(v) => meta_db.put(&mut wtxn, key, v)?,
+                None => {
+                    meta_db.delete(&mut wtxn, key)?;
+                }
+            }
+        }
+        wtxn.commit()?;
+        Ok(())
+    }
+
     /// Invoke `scip-typescript index` against `project_root`, writing the SCIP
     /// protobuf index to `output_path`. Returns the completeness warning when
     /// the run exited non-zero (partial output is acceptable, mirroring the
@@ -461,6 +673,59 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         // never passed to the CLI.
 
         let start = std::time::Instant::now();
+
+        // ── Dependency install gate ────────────────────────────────
+        // scip-typescript drives tsc; a repo without installed dependencies
+        // fails the run instantly and the index stays absent forever. C#
+        // waits for an external restorer (exit 75); TS has none, so the
+        // adapter installs proactively. ONE attempt per rebuild, no retry
+        // loop: a first monorepo install takes minutes and a C#-style
+        // backoff would only delay the same outcome. Failure degrades to
+        // stale-but-usable — the previous index stands untouched and the
+        // failure travels as an index warning, never a red error.
+        if !matches!(detect_install_state(repo_path), InstallState::Ready) {
+            match InstallCommand::detect(repo_path) {
+                Some(cmd) => {
+                    self.write_install_meta(
+                        db_path,
+                        Some("installing"),
+                        Some(&cmd.describe()),
+                        None,
+                    )?;
+                    match run_install(cmd, repo_path) {
+                        Ok(()) => {
+                            let marker_ts = file_mtime_secs(
+                                &repo_path.join("node_modules").join(INSTALL_MARKER_FILE),
+                            );
+                            self.write_install_meta(db_path, Some("ready"), None, marker_ts)?;
+                        }
+                        Err(e) => {
+                            let warning = format!(
+                                "dependency install failed — symbol index left unchanged: {e:#}"
+                            );
+                            tracing::warn!("{warning}");
+                            self.write_install_meta(db_path, Some("failed"), None, None)?;
+                            return Ok(RebuildSummary {
+                                symbols_indexed: 0,
+                                references_stored: 0,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                index_warnings: vec![warning],
+                            });
+                        }
+                    }
+                }
+                None => {
+                    // No recognized lockfile: auto-install would be
+                    // unpredictable (whatever versions resolve). The helper
+                    // run below fails on its own and its warning lands in
+                    // the normal index-warning path.
+                    tracing::warn!(
+                        "no node_modules and no recognized lockfile in {} — skipping auto-install",
+                        repo_path.display()
+                    );
+                }
+            }
+        }
 
         let temp_dir = std::env::temp_dir().join("codesearch-scip-ts");
         std::fs::create_dir_all(&temp_dir)?;
@@ -958,6 +1223,79 @@ mod tests {
         std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
         assert!(TypeScriptSymbolIndexer::find_tsconfig(dir).is_some());
         // `tmp` dropped at end of scope → dir removed even on panic.
+    }
+
+    /// Lockfile → package-manager mapping, priority order bun > pnpm > npm.
+    #[test]
+    fn lockfile_detects_bun_pnpm_and_npm() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_eq!(
+            InstallCommand::detect(dir),
+            None,
+            "no lockfile, no auto-install"
+        );
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(InstallCommand::detect(dir), Some(InstallCommand::Npm));
+        std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(InstallCommand::detect(dir), Some(InstallCommand::Pnpm));
+        std::fs::write(dir.join("bun.lock"), "").unwrap();
+        assert_eq!(InstallCommand::detect(dir), Some(InstallCommand::Bun));
+
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp2.path().join("bun.lockb"), "").unwrap();
+        assert_eq!(
+            InstallCommand::detect(tmp2.path()),
+            Some(InstallCommand::Bun)
+        );
+    }
+
+    #[test]
+    fn missing_node_modules_reports_missing_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("bun.lock"), "").unwrap();
+        assert_eq!(detect_install_state(dir), InstallState::Missing);
+        std::fs::create_dir(dir.join("node_modules")).unwrap();
+        // node_modules without an install marker is still Missing.
+        assert_eq!(detect_install_state(dir), InstallState::Missing);
+    }
+
+    /// Marker freshness decides Ready vs Stale: a lockfile newer than the
+    /// marker means the committed resolution changed since the install.
+    /// Mtimes are pinned explicitly (std FileTimes) — no sleeps, no
+    /// filesystem timestamp-granularity races.
+    #[test]
+    fn stale_lockfile_reports_stale_state() {
+        use std::fs::FileTimes;
+        let stamp = |path: &Path, secs_ago: u64| {
+            let f = std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .unwrap();
+            let past = SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+            f.set_times(FileTimes::new().set_modified(past)).unwrap();
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir(dir.join("node_modules")).unwrap();
+        stamp(&dir.join("node_modules").join(INSTALL_MARKER_FILE), 50);
+        std::fs::write(dir.join("bun.lock"), "").unwrap();
+        stamp(&dir.join("bun.lock"), 100);
+        assert_eq!(
+            detect_install_state(dir),
+            InstallState::Ready,
+            "marker newer than the lockfile = install is current"
+        );
+
+        stamp(&dir.join("bun.lock"), 10);
+        assert_eq!(
+            detect_install_state(dir),
+            InstallState::Stale,
+            "lockfile newer than the marker = dependencies out of date"
+        );
     }
 }
 
