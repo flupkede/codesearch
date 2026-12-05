@@ -570,6 +570,14 @@ async fn run_tui_loop(
             }
         }
 
+        // The loop body is fully synchronous (sync poll, sync try_recv), so
+        // without an explicit yield the worker never drains its LIFO slot and
+        // every tokio::spawn from the TUI starves — deferred info/doctor
+        // builds and progress refreshes never run. The pre-a7a4a0a 500ms tick
+        // sleep was this yield point in disguise; yield_now keeps the 100ms
+        // key pacing that replaced it.
+        tokio::task::yield_now().await;
+
         if should_quit {
             // User pressed q — signal shutdown to the whole serve process
             user_quit = true;

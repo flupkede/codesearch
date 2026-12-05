@@ -10,6 +10,7 @@ fn clear_env() -> EnvRestore {
         INDEX_JOBS_ENV,
         EMBED_THREADS_ENV,
         EMBED_DEVICE_ENV,
+        EMBED_BATCH_SIZE_ENV,
         EMBED_PAUSE_MS_ENV,
         MIN_FREE_MB_ENV,
         MAX_CHUNKS_PER_BATCH_ENV,
@@ -133,6 +134,42 @@ fn embed_device_rejects_unknown_values() {
         err.contains(EMBED_DEVICE_ENV) && err.contains("cuda"),
         "the error must name the env var and the bad value: {err}"
     );
+}
+
+/// Below the 16-text batching floor (and unparseable values) the override is
+/// ignored: tiny batches defeat batching and 0 would panic the chunker.
+#[test]
+#[serial]
+fn embed_batch_size_falls_back_below_the_floor() {
+    let _unset = EnvRestore::remove(&[EMBED_BATCH_SIZE_ENV]);
+    assert_eq!(embed_batch_size(), None, "unset means the adaptive default");
+
+    let _zero = EnvRestore::set(&[(EMBED_BATCH_SIZE_ENV, "0")]);
+    assert_eq!(embed_batch_size(), None, "0 would panic the chunker");
+
+    let _small = EnvRestore::set(&[(EMBED_BATCH_SIZE_ENV, "15")]);
+    assert_eq!(
+        embed_batch_size(),
+        None,
+        "15 < 16 falls back to the default"
+    );
+
+    let _garbage = EnvRestore::set(&[(EMBED_BATCH_SIZE_ENV, "garbage")]);
+    assert_eq!(
+        embed_batch_size(),
+        None,
+        "invalid values fall back (numeric-knob convention)"
+    );
+}
+
+#[test]
+#[serial]
+fn embed_batch_size_accepts_values_at_or_above_the_floor() {
+    let _floor = EnvRestore::set(&[(EMBED_BATCH_SIZE_ENV, "16")]);
+    assert_eq!(embed_batch_size(), Some(16));
+
+    let _big = EnvRestore::set(&[(EMBED_BATCH_SIZE_ENV, "512")]);
+    assert_eq!(embed_batch_size(), Some(512));
 }
 
 #[tokio::test]

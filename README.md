@@ -745,7 +745,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_MODEL_LOAD_TIMEOUT_SECS` | Bound on a cold-cache embedding-model load (default: 600). On expiry the loader fails fast with a hint to pre-populate the cache via `codesearch setup`; search itself only uses models already loaded or provably on disk |
 | `CODESEARCH_CACHE_MAX_MEMORY` | Embedding cache MB (default: 500) |
 | `CODESEARCH_MAX_LMDB_MAP_SIZE_MB` | Hard cap (MB) for LMDB auto-resize on `MDB_MAP_FULL`, applied to both the vector store and the persistent embedding cache (default: 16384 = 16GB; clamped to at least 1024). Raise this for very large corpora (millions of chunks) that legitimately exceed the default cap — see #189. |
-| `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size |
+| `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size (minimum 16; smaller or invalid values fall back to the adaptive default) |
 | `CODESEARCH_EMBED_PROVIDER` | `fastembed` (default) or `openai`; one active strategy per process/install (`--embed-provider`) |
 | `CODESEARCH_EMBED_BASE_URL` | Explicit OpenAI-compatible API base URL, e.g. `http://localhost:4000/v1`; no default (`--embed-base-url`) |
 | `CODESEARCH_EMBED_API_KEY` | Optional bearer key for embedding requests; environment only, never persisted |

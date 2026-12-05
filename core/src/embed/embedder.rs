@@ -440,9 +440,10 @@ impl FastEmbedder {
     /// loop (`EmbeddingServicePool::embed_chunks_yielding`), so both agree on
     /// how long one ONNX call (and therefore one lock acquisition) lasts.
     pub fn effective_batch_size(model_type: ModelType) -> usize {
-        // Check for env var override (tune with CODESEARCH_BATCH_SIZE=N)
-        if let Ok(env_size) = std::env::var("CODESEARCH_BATCH_SIZE") {
-            return env_size.parse().unwrap_or(256);
+        // Explicit override (tune with CODESEARCH_BATCH_SIZE=N); values below
+        // the 16-text batching floor or unparseable fall back to the default.
+        if let Some(env_size) = crate::limits::embed_batch_size() {
+            return env_size;
         }
         // Adaptive batch size by model dimensions: bigger models get smaller
         // batches to bound activation memory.
@@ -452,10 +453,10 @@ impl FastEmbedder {
             _ => 64,              // Large models (BGE-large, MxBai etc.)
         };
         if GPU_ACTIVE.load(Ordering::Relaxed) {
-            // On GPU, activations scale with batch × seq² and the arena
-            // never returns memory; the cap protects the free VRAM window.
-            // An explicit CODESEARCH_BATCH_SIZE above still wins — the
-            // deliberate override for short-chunk corpora.
+            // On GPU, activations scale with batch × seq²; this static cap
+            // protects the free VRAM window alongside the longest-text guard
+            // in embed_batch. An explicit CODESEARCH_BATCH_SIZE above wins
+            // over this cap — the deliberate override for short-chunk corpora.
             adaptive.min(GPU_BATCH_CAP)
         } else {
             adaptive
@@ -702,11 +703,11 @@ mod tests {
             "384-dim adaptive 256 must cap to 128 on GPU"
         );
 
-        let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "7")]);
+        let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "512")]);
         assert_eq!(
             FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
-            7,
-            "explicit CODESEARCH_BATCH_SIZE wins even on GPU"
+            512,
+            "explicit CODESEARCH_BATCH_SIZE wins over the static cap even on GPU"
         );
         GPU_ACTIVE.store(prev, Ordering::Relaxed);
     }
