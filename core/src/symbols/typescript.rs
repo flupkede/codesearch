@@ -36,7 +36,6 @@ use super::{ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, 
 use crate::constants::{
     LANG_TYPESCRIPT, SCIP_POSITION_DB_NAME, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
     SCIP_TYPESCRIPT_HEAD_SHA_KEY, SCIP_TYPESCRIPT_HELPER_ENV, SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY,
-    SCIP_TYPESCRIPT_INSTALL_CMD_KEY, SCIP_TYPESCRIPT_INSTALL_MARKER_TS_KEY,
     SCIP_TYPESCRIPT_INSTALL_STATE_KEY, SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
 };
 
@@ -69,10 +68,8 @@ const META_INDEX_WARNINGS: &str = SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY;
 /// Key in the meta database storing the count of indexed symbols.
 const META_SYMBOL_COUNT: &str = "symbol_count:typescript";
 
-/// Meta keys for the dependency install gate (see `crate::constants`).
+/// Meta key for the dependency install gate (see `crate::constants`).
 const META_INSTALL_STATE: &str = SCIP_TYPESCRIPT_INSTALL_STATE_KEY;
-const META_INSTALL_CMD: &str = SCIP_TYPESCRIPT_INSTALL_CMD_KEY;
-const META_INSTALL_MARKER_TS: &str = SCIP_TYPESCRIPT_INSTALL_MARKER_TS_KEY;
 
 /// Caller-facing warning find_impact attaches to every answer from a repo
 /// whose dependency install is running (the TS analogue of C#'s
@@ -480,35 +477,39 @@ impl TypeScriptSymbolIndexer {
         crate::symbols::get_shared_scip_env(db_path)
     }
 
-    /// Persist install-gate state into the shared `scip_meta` table so the
-    /// status composition and `find_impact` (running on other threads) see
-    /// `install-pending` while the install subprocess runs. `None` deletes
-    /// the key. Plain meta writes only — never touches the index tables.
-    fn write_install_meta(
-        &self,
-        db_path: &Path,
-        state: Option<&str>,
-        cmd: Option<&str>,
-        marker_ts: Option<u64>,
-    ) -> Result<()> {
+    /// Persist the install-gate state into the shared `scip_meta` table so
+    /// the status composition and `find_impact` (running on other threads)
+    /// see `install-pending` while the install subprocess runs. `None`
+    /// deletes the key. Plain meta writes only — never touches the index
+    /// tables.
+    fn write_install_state(&self, db_path: &Path, state: Option<&str>) -> Result<()> {
         let env = self.open_scip_env(db_path)?;
         let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
         let mut wtxn = env.write_txn()?;
-        for (key, value) in [
-            (META_INSTALL_STATE, state),
-            (META_INSTALL_CMD, cmd),
-            (
-                META_INSTALL_MARKER_TS,
-                marker_ts.map(|ts| ts.to_string()).as_deref(),
-            ),
-        ] {
-            match value {
-                Some(v) => meta_db.put(&mut wtxn, key, v)?,
-                None => {
-                    meta_db.delete(&mut wtxn, key)?;
-                }
+        match state {
+            Some(s) => meta_db.put(&mut wtxn, META_INSTALL_STATE, s)?,
+            None => {
+                meta_db.delete(&mut wtxn, META_INSTALL_STATE)?;
             }
         }
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    /// Persist index-level warnings into `scip_meta[index_warnings]` — the
+    /// durable channel the TUI's symbol-warnings section reads. A later
+    /// successful rebuild overwrites the entry with an empty array.
+    fn persist_index_warnings(&self, db_path: &Path, warnings: &[String]) -> Result<()> {
+        let env = self.open_scip_env(db_path)?;
+        let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
+        let mut wtxn = env.write_txn()?;
+        meta_db.put(
+            &mut wtxn,
+            META_INDEX_WARNINGS,
+            serde_json::to_string(warnings)
+                .context("Failed to serialize TypeScript index warnings")?
+                .as_str(),
+        )?;
         wtxn.commit()?;
         Ok(())
     }
@@ -719,28 +720,33 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         // backoff would only delay the same outcome. Failure degrades to
         // stale-but-usable — the previous index stands untouched and the
         // failure travels as an index warning, never a red error.
-        if !matches!(detect_install_state(repo_path), InstallState::Ready) {
+        if detect_install_state(repo_path) == InstallState::Ready {
+            // Reconcile a crashed run: a process that died between the
+            // marker write and the terminal meta write leaves `installing`
+            // behind, and this gate is the only writer — without the
+            // reconcile the pending flag would stick forever, breaching
+            // the trait's "lifts when the install ends either way".
+            if self.read_install_state(db_path).as_deref() == Some("installing") {
+                self.write_install_state(db_path, Some("ready"))?;
+            }
+        } else {
             match InstallCommand::detect(repo_path) {
                 Some(cmd) => {
-                    self.write_install_meta(
-                        db_path,
-                        Some("installing"),
-                        Some(&cmd.describe()),
-                        None,
-                    )?;
+                    self.write_install_state(db_path, Some("installing"))?;
                     match run_install(cmd, repo_path) {
                         Ok(()) => {
-                            let marker_ts = file_mtime_secs(
-                                &repo_path.join("node_modules").join(INSTALL_MARKER_FILE),
-                            );
-                            self.write_install_meta(db_path, Some("ready"), None, marker_ts)?;
+                            self.write_install_state(db_path, Some("ready"))?;
                         }
                         Err(e) => {
                             let warning = format!(
                                 "dependency install failed — symbol index left unchanged: {e:#}"
                             );
                             tracing::warn!("{warning}");
-                            self.write_install_meta(db_path, Some("failed"), None, None)?;
+                            self.write_install_state(db_path, Some("failed"))?;
+                            // Durable record on the channel every sibling
+                            // failure path uses; the next successful
+                            // rebuild overwrites it with an empty array.
+                            self.persist_index_warnings(db_path, std::slice::from_ref(&warning))?;
                             return Ok(RebuildSummary {
                                 symbols_indexed: 0,
                                 references_stored: 0,
@@ -754,7 +760,12 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
                     // No recognized lockfile: auto-install would be
                     // unpredictable (whatever versions resolve). The helper
                     // run below fails on its own and its warning lands in
-                    // the normal index-warning path.
+                    // the normal index-warning path. Also reconcile: a
+                    // crashed install whose lockfile has since been
+                    // removed would otherwise leave `installing` behind.
+                    if self.read_install_state(db_path).as_deref() == Some("installing") {
+                        self.write_install_state(db_path, None)?;
+                    }
                     tracing::warn!(
                         "no node_modules and no recognized lockfile in {} — skipping auto-install",
                         repo_path.display()

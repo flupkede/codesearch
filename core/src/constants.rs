@@ -998,15 +998,12 @@ pub const SCIP_TYPESCRIPT_HEAD_SHA_KEY: &str = "head_sha:typescript";
 /// is read as complete — there is nothing to claim otherwise.
 pub const SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY: &str = "index_warnings:typescript";
 
-/// TypeScript install-gate meta keys (shared `scip_meta` table, language-
-/// prefixed like every other TS key). `install_state` is `installing` while
-/// a proactive dependency install runs, `failed` after one failed attempt,
-/// `ready` after a successful one; `install_cmd` records the command for
-/// the info surfaces; `install_marker_ts` mirrors the install marker's
-/// mtime so status readers never touch the repo filesystem.
+/// TypeScript install-gate meta key (shared `scip_meta` table, language-
+/// prefixed like every other TS key). `installing` while a proactive
+/// dependency install runs, `failed` after one failed attempt, `ready`
+/// after a successful one; the rebuild gate reconciles a leftover
+/// `installing` from a crashed run at the next rebuild entry.
 pub const SCIP_TYPESCRIPT_INSTALL_STATE_KEY: &str = "install_state:typescript";
-pub const SCIP_TYPESCRIPT_INSTALL_CMD_KEY: &str = "install_cmd:typescript";
-pub const SCIP_TYPESCRIPT_INSTALL_MARKER_TS_KEY: &str = "install_marker_ts:typescript";
 
 /// Debounce window (ms) for the TypeScript file-watcher symbol rebuild.
 /// Mirrors `SCIP_CSHARP_DEBOUNCE_MS` — a single quiet-period flush avoids
