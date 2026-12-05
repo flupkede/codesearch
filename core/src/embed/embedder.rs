@@ -701,7 +701,6 @@ mod tests {
             GPU_BATCH_CAP,
             "384-dim adaptive 256 must cap to 128 on GPU"
         );
-        GPU_ACTIVE.store(prev, Ordering::Relaxed);
 
         let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "7")]);
         assert_eq!(
@@ -709,6 +708,7 @@ mod tests {
             7,
             "explicit CODESEARCH_BATCH_SIZE wins even on GPU"
         );
+        GPU_ACTIVE.store(prev, Ordering::Relaxed);
     }
 
     /// The VRAM guard shrinks a mini-batch by its longest text (token
