@@ -323,3 +323,44 @@ fn exit_status_text_is_platform_stable() {
     let status = std::os::windows::process::ExitStatusExt::from_raw(3);
     assert_eq!(crate::symbols::exit_status_text(&status), "exit code: 3");
 }
+
+/// The install-pending flag is the persisted meta state, read back through
+/// the trait surface the status composition and find_impact use: true only
+/// while the gate says `installing`, false for ready/failed/absent.
+#[test]
+fn install_pending_reads_the_meta_state() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let indexer = TypeScriptSymbolIndexer::new();
+
+    assert!(
+        !indexer.install_pending(&db),
+        "no meta at all is never pending"
+    );
+
+    indexer
+        .write_install_meta(
+            &db,
+            Some("installing"),
+            Some("bun install --frozen-lockfile"),
+            None,
+        )
+        .unwrap();
+    assert!(indexer.install_pending(&db));
+
+    indexer
+        .write_install_meta(&db, Some("ready"), None, Some(1_700_000_000))
+        .unwrap();
+    assert!(
+        !indexer.install_pending(&db),
+        "a finished install is not pending"
+    );
+
+    indexer
+        .write_install_meta(&db, Some("failed"), None, None)
+        .unwrap();
+    assert!(
+        !indexer.install_pending(&db),
+        "a failed install is not pending"
+    );
+}

@@ -502,6 +502,20 @@ impl TypeScriptSymbolIndexer {
         Ok(())
     }
 
+    /// Read the persisted install state (`None` = no gate activity).
+    fn read_install_state(&self, db_path: &Path) -> Option<String> {
+        let env = self.open_scip_env(db_path).ok()?;
+        let meta_db = open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)
+            .ok()
+            .flatten()?;
+        let rtxn = env.read_txn().ok()?;
+        meta_db
+            .get(&rtxn, META_INSTALL_STATE)
+            .ok()
+            .flatten()
+            .map(str::to_string)
+    }
+
     /// Invoke `scip-typescript index` against `project_root`, writing the SCIP
     /// protobuf index to `output_path`. Returns the completeness warning when
     /// the run exited non-zero (partial output is acceptable, mirroring the
@@ -1002,6 +1016,13 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
             _ => return Vec::new(),
         };
         serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// True while the proactive dependency install is running — the meta
+    /// state the rebuild gate wrote before spawning the install subprocess,
+    /// so answers served while it runs carry the install-pending warning.
+    fn install_pending(&self, db_path: &Path) -> bool {
+        self.read_install_state(db_path).as_deref() == Some("installing")
     }
 
     fn index_age(&self, db_path: &Path) -> u64 {
