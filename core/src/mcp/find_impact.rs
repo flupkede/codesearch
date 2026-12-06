@@ -152,6 +152,8 @@ fn language_from_extension(file: &str) -> Option<&'static str> {
     match ext.as_str() {
         "cs" => Some(crate::constants::LANG_CSHARP),
         "ts" | "tsx" | "mts" | "cts" => Some(crate::constants::LANG_TYPESCRIPT),
+        "rs" => Some(crate::constants::LANG_RUST),
+        "py" | "pyi" => Some(crate::constants::LANG_PYTHON),
         _ => None,
     }
 }
@@ -221,7 +223,8 @@ fn resolve_language(
     let installed = registry.installed_indexers();
     if installed.is_empty() {
         return LanguageChoice::Refused(
-            "No symbol indexers installed. Install the `scip-csharp` helper for C# support, or `scip-typescript` (via npx) for TypeScript support.".to_string(),
+            "No symbol indexers installed. Install the `scip-csharp` helper for C# support, `scip-typescript` (via npx) for TypeScript, `rust-analyzer` for Rust, or `scip-python` for Python."
+                .to_string(),
         );
     }
     let applicable: Vec<&dyn SymbolIndexer> = installed

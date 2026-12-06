@@ -10,6 +10,7 @@
 pub mod csharp;
 pub(crate) mod helper_gate;
 pub mod resident;
+pub mod scip_cli;
 pub mod scip_parse;
 pub mod scip_proto;
 pub mod typescript;
@@ -17,6 +18,7 @@ pub mod typescript;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use heed::Database;
 use serde::{Deserialize, Serialize};
 
 use crate::lmdb_registry::create_named_db;
@@ -434,9 +436,90 @@ pub fn get_shared_scip_env(
                 env,
                 crate::constants::SCIP_REF_WARNINGS_DB_NAME,
             )?;
+            create_named_db::<heed::types::Str, heed::types::Bytes>(
+                env,
+                crate::constants::SCIP_FILES_DB_NAME,
+            )?;
             Ok(())
         },
     )
+}
+
+// ── Scheme-scoped deletes (multi-language coexistence) ────────────
+
+/// Delete every entry whose key starts with `prefix`, via a cursor range
+/// scan that stops at the first non-matching key. Returns the deleted count.
+///
+/// The `scip_symbols`/`scip_simple_names`/`scip_files` tables are shared
+/// physical tables across all adapters' languages, so a single-pass rebuild
+/// may only clear its own scheme-prefixed slice — a whole-table `clear()`
+/// would destroy every other language's index (the pre-multi-language MVP
+/// could assume one language per repo; polyglot repos cannot).
+pub(crate) fn delete_scip_prefixed(
+    db: &Database<'static, heed::types::Str, heed::types::Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    prefix: &str,
+) -> Result<usize> {
+    let mut cursor = db.range_mut(
+        wtxn,
+        &(
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        ),
+    )?;
+    let mut deleted = 0usize;
+    loop {
+        let matches = match cursor.next() {
+            Some(Ok((key, _))) => key.starts_with(prefix),
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        };
+        if !matches {
+            break;
+        }
+        // SAFETY: deleting the entry the cursor currently points at is the
+        // documented in-transaction cursor operation.
+        unsafe {
+            cursor.del_current()?;
+        }
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+/// Delete every `file:line` position entry of one file. Position keys are
+/// `<file>:<line>` and `:` sorts directly before `;`, so the half-open
+/// range covers exactly that file's lines — a rebuild may not touch the
+/// positions of files another language indexed.
+pub(crate) fn delete_scip_file_positions(
+    db: &Database<'static, heed::types::Str, heed::types::Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    file: &str,
+) -> Result<usize> {
+    let start = format!("{file}:");
+    let end = format!("{file};");
+    let mut cursor = db.range_mut(
+        wtxn,
+        &(
+            std::ops::Bound::Included(start.as_str()),
+            std::ops::Bound::Excluded(end.as_str()),
+        ),
+    )?;
+    let mut deleted = 0usize;
+    loop {
+        match cursor.next() {
+            Some(Ok(_)) => {
+                // SAFETY: see `delete_scip_prefixed`.
+                unsafe {
+                    cursor.del_current()?;
+                }
+                deleted += 1;
+            }
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        }
+    }
+    Ok(deleted)
 }
 
 /// Summary returned after a rebuild completes.
@@ -628,6 +711,8 @@ impl SymbolIndexerRegistry {
             indexers: vec![
                 Box::new(csharp::CSharpSymbolIndexer::new()),
                 Box::new(typescript::TypeScriptSymbolIndexer::new()),
+                Box::new(scip_cli::ScipCliIndexer::rust()),
+                Box::new(scip_cli::ScipCliIndexer::python()),
             ],
         }
     }

@@ -28,13 +28,20 @@ use crate::lmdb_registry::{create_named_db, open_named_db, TrackedEnv};
 use anyhow::{Context, Result};
 use heed::types::{Bytes, Str};
 use heed::Database;
-use serde::{Deserialize, Serialize};
 
+use super::scip_parse::{
+    deserialize_keys_v1, deserialize_refs, extract_simple_name, fuzzy_symbol_match,
+    serialize_keys_v1, serialize_refs, simple_name_key, StoredReference,
+};
 use super::scip_proto;
-use super::{ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, SymbolReference};
+use super::{
+    delete_scip_file_positions, delete_scip_prefixed, ImpactQuery, KeyMatch, RebuildScope,
+    RebuildSummary, SymbolIndexer, SymbolReference,
+};
 
 use crate::constants::{
-    LANG_TYPESCRIPT, SCIP_POSITION_DB_NAME, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
+    LANG_TYPESCRIPT, SCIP_FILES_DB_NAME, SCIP_POSITION_DB_NAME, SCIP_SCHEME_TYPESCRIPT,
+    SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SIMPLE_NAME_SEP, SCIP_SYMBOLS_DB_NAME,
     SCIP_TYPESCRIPT_HEAD_SHA_KEY, SCIP_TYPESCRIPT_HELPER_ENV, SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY,
     SCIP_TYPESCRIPT_INSTALL_STATE_KEY, SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
 };
@@ -242,118 +249,6 @@ fn run_install(cmd: InstallCommand, repo_path: &Path) -> Result<()> {
     std::fs::write(&marker, b"")
         .with_context(|| format!("Failed to write install marker at {}", marker.display()))?;
     Ok(())
-}
-
-// ── Serialized reference type (stored in LMDB via bincode) ────────
-
-/// Schema version byte prepended to all bincode payloads stored in LMDB.
-const STORED_REFERENCE_SCHEMA_VERSION: u8 = 1;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredReference {
-    file: PathBuf,
-    start_line: u32,
-    end_line: u32,
-    kind: String,
-}
-
-fn serialize_refs(refs: &[StoredReference]) -> Result<Vec<u8>> {
-    let payload = bincode::serde::encode_to_vec(refs, bincode::config::legacy())
-        .with_context(|| "bincode serialize failed")?;
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(STORED_REFERENCE_SCHEMA_VERSION);
-    buf.extend_from_slice(&payload);
-    Ok(buf)
-}
-
-fn deserialize_refs(bytes: &[u8]) -> Result<Vec<StoredReference>> {
-    if bytes.is_empty() {
-        anyhow::bail!("Empty stored value");
-    }
-    let version = bytes[0];
-    if version != STORED_REFERENCE_SCHEMA_VERSION {
-        anyhow::bail!(
-            "Unsupported stored reference schema version {} (expected {}). \
-             Run `codesearch reindex --symbols` to rebuild.",
-            version,
-            STORED_REFERENCE_SCHEMA_VERSION
-        );
-    }
-    bincode::serde::decode_from_slice::<Vec<StoredReference>, _>(
-        &bytes[1..],
-        bincode::config::legacy(),
-    )
-    .map(|(refs, _)| refs)
-    .with_context(|| "bincode deserialize failed")
-}
-
-const KEYS_LIST_SCHEMA_VERSION: u8 = 1;
-
-fn serialize_keys_v1(keys: &[String]) -> Result<Vec<u8>> {
-    let payload = bincode::serde::encode_to_vec(keys, bincode::config::legacy())
-        .with_context(|| "bincode serialize keys failed")?;
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(KEYS_LIST_SCHEMA_VERSION);
-    buf.extend_from_slice(&payload);
-    Ok(buf)
-}
-
-fn deserialize_keys_v1(bytes: &[u8]) -> Result<Vec<String>> {
-    if bytes.is_empty() {
-        anyhow::bail!("Empty stored key list");
-    }
-    let version = bytes[0];
-    if version != KEYS_LIST_SCHEMA_VERSION {
-        anyhow::bail!(
-            "Unsupported key list schema version {} (expected {}). \
-             Run `codesearch reindex --symbols` to rebuild.",
-            version,
-            KEYS_LIST_SCHEMA_VERSION
-        );
-    }
-    bincode::serde::decode_from_slice::<Vec<String>, _>(&bytes[1..], bincode::config::legacy())
-        .map(|(keys, _)| keys)
-        .with_context(|| "bincode deserialize keys failed")
-}
-
-/// Extracts the last segment of a canonical SCIP symbol as a simple name.
-///
-/// SCIP-typescript symbols look like:
-/// `scip-typescript npm mypkg 1.0.0 src/math/`add`().` or similar path-scoped
-/// forms; we take the last `/` or `.`-delimited, non-empty segment and strip
-/// trailing `()`/backtick noise.
-fn extract_simple_name(scip_symbol: &str) -> String {
-    let cleaned = scip_symbol
-        .trim_end_matches('.')
-        .trim_end_matches("()")
-        .trim_end_matches('#');
-    let last_segment = cleaned
-        .rsplit(['#', '.', '/'])
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or(cleaned)
-        .trim();
-    last_segment
-        .trim_matches('`')
-        .split('(')
-        .next()
-        .unwrap_or(last_segment)
-        .trim_matches('`')
-        .trim()
-        .to_string()
-}
-
-/// Fuzzy matching heuristic for symbol names (mirrors the C# adapter's version).
-fn fuzzy_symbol_match(query: &str, candidate: &str) -> bool {
-    let query_parts: Vec<&str> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if query_parts.is_empty() {
-        return false;
-    }
-
-    query_parts.iter().all(|part| candidate.contains(part))
 }
 
 // ── TypeScriptSymbolIndexer ────────────────────────────────────────
@@ -649,7 +544,10 @@ impl TypeScriptSymbolIndexer {
         }
 
         let simple = extract_simple_name(symbol);
-        let candidates: Vec<String> = match simple_names_db.get(&rtxn, &simple as &str)? {
+        // Scheme-namespaced: the shared table holds several languages'
+        // simple-name lists side by side.
+        let key = simple_name_key(SCIP_SCHEME_TYPESCRIPT, &simple);
+        let candidates: Vec<String> = match simple_names_db.get(&rtxn, key.as_str())? {
             Some(b) => deserialize_keys_v1(b)?,
             None => return Ok(KeyMatch::NotFound),
         };
@@ -827,18 +725,50 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
         let positions_db = create_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)?;
         let simple_names_db = create_named_db::<Str, Bytes>(&env, SCIP_NAMES_DB_NAME)?;
+        let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+
+        // The previously indexed files of THIS language, read before the
+        // write txn: the position entries to delete are derived from them.
+        let scheme_prefix = format!("{SCIP_SCHEME_TYPESCRIPT} ");
+        let old_files: Vec<String> = {
+            let rtxn = env.read_txn()?;
+            let mut out = Vec::new();
+            if let Some(db) = open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)? {
+                let mut cursor = db.range(
+                    &rtxn,
+                    &(
+                        std::ops::Bound::Included(scheme_prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ),
+                )?;
+                while let Some(item) = cursor.next() {
+                    let (key, _) = item?;
+                    if !key.starts_with(&scheme_prefix) {
+                        break;
+                    }
+                    out.push(key[scheme_prefix.len()..].to_string());
+                }
+            }
+            out
+        };
+
         let mut wtxn = env.write_txn()?;
 
-        // Full rebuild only (MVP): wipe and repopulate this language's entries.
-        // NOTE: scip_symbols/scip_positions/scip_simple_names are shared physical
-        // tables with the C# adapter. Clearing them here would destroy C#'s data
-        // if both languages share the same db_path. In practice each repo has at
-        // most one applicable language's tsconfig.json/.sln, so this is safe for
-        // the MVP; a follow-up should namespace keys by language if repos ever
-        // mix both indexers against the same db_path.
-        symbols_db.clear(&mut wtxn)?;
-        positions_db.clear(&mut wtxn)?;
-        simple_names_db.clear(&mut wtxn)?;
+        // Scheme-scoped deletes: this language's own slice of the shared
+        // tables, never another language's data. (The pre-multi-language
+        // MVP cleared the whole tables; polyglot repos made that a data
+        // loss across languages, so deletes are scoped by scheme and the
+        // simple names are namespaced `<scheme>|<name>`.)
+        delete_scip_prefixed(&symbols_db, &mut wtxn, &scheme_prefix)?;
+        delete_scip_prefixed(
+            &simple_names_db,
+            &mut wtxn,
+            &format!("{SCIP_SCHEME_TYPESCRIPT}{}", SCIP_SIMPLE_NAME_SEP),
+        )?;
+        for file in &old_files {
+            delete_scip_file_positions(&positions_db, &mut wtxn, file)?;
+        }
+        delete_scip_prefixed(&files_db, &mut wtxn, &scheme_prefix)?;
 
         let mut total_symbols = 0usize;
         let mut total_refs = 0usize;
@@ -896,10 +826,23 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
                     .push(symbol_name.clone());
             }
         }
-        for (key, keys) in &all_simple_names {
+        for (simple, keys) in &all_simple_names {
             let bytes = serialize_keys_v1(keys)
-                .with_context(|| format!("Failed to serialize simple name key: {}", key))?;
+                .with_context(|| format!("Failed to serialize simple name key: {}", simple))?;
+            let key = simple_name_key(SCIP_SCHEME_TYPESCRIPT, simple);
             simple_names_db.put(&mut wtxn, key.as_str(), &bytes)?;
+        }
+
+        let mut indexed_files: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for refs in index.values() {
+            for r in refs.iter().filter(|r| r.kind == "definition") {
+                indexed_files.insert(r.file.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        for file in &indexed_files {
+            let key = super::scip_parse::indexed_file_key(SCIP_SCHEME_TYPESCRIPT, file);
+            files_db.put(&mut wtxn, key.as_str(), &[])?;
         }
 
         let now = SystemTime::now()
@@ -1148,6 +1091,9 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbols::scip_parse::{
+        deserialize_refs, KEYS_LIST_SCHEMA_VERSION, STORED_REFERENCE_SCHEMA_VERSION,
+    };
 
     /// Golden bytes produced by real bincode 1.3.3 (`bincode::serialize`) for
     /// `vec!["alpha", "b"]`. Pins `config::legacy()` to the bincode-1 wire

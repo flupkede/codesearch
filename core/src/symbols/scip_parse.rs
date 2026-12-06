@@ -164,6 +164,149 @@ pub fn parse_find_refs_output(data: &[u8]) -> Result<FindRefsResult> {
     })
 }
 
+// ── Shared LMDB payload serialization (bincode, schema-versioned) ──
+
+/// Schema version byte prepended to all bincode payloads stored in LMDB.
+pub const STORED_REFERENCE_SCHEMA_VERSION: u8 = 1;
+
+/// A reference as stored in LMDB (bincode): the shared shape every adapter
+/// writes into `scip_symbols`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredReference {
+    pub file: PathBuf,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: String,
+}
+
+pub fn serialize_refs(refs: &[StoredReference]) -> Result<Vec<u8>> {
+    let payload = bincode::serde::encode_to_vec(refs, bincode::config::legacy())
+        .with_context(|| "bincode serialize failed")?;
+    let mut buf = Vec::with_capacity(1 + payload.len());
+    buf.push(STORED_REFERENCE_SCHEMA_VERSION);
+    buf.extend_from_slice(&payload);
+    Ok(buf)
+}
+
+pub fn deserialize_refs(bytes: &[u8]) -> Result<Vec<StoredReference>> {
+    if bytes.is_empty() {
+        anyhow::bail!("Empty stored value");
+    }
+    let version = bytes[0];
+    if version != STORED_REFERENCE_SCHEMA_VERSION {
+        anyhow::bail!(
+            "Unsupported stored reference schema version {} (expected {}). \
+             Run `codesearch reindex --symbols` to rebuild.",
+            version,
+            STORED_REFERENCE_SCHEMA_VERSION
+        );
+    }
+    bincode::serde::decode_from_slice::<Vec<StoredReference>, _>(
+        &bytes[1..],
+        bincode::config::legacy(),
+    )
+    .map(|(refs, _)| refs)
+    .with_context(|| "bincode deserialize failed")
+}
+
+pub const KEYS_LIST_SCHEMA_VERSION: u8 = 1;
+
+pub fn serialize_keys_v1(keys: &[String]) -> Result<Vec<u8>> {
+    let payload = bincode::serde::encode_to_vec(keys, bincode::config::legacy())
+        .with_context(|| "bincode serialize keys failed")?;
+    let mut buf = Vec::with_capacity(1 + payload.len());
+    buf.push(KEYS_LIST_SCHEMA_VERSION);
+    buf.extend_from_slice(&payload);
+    Ok(buf)
+}
+
+pub fn deserialize_keys_v1(bytes: &[u8]) -> Result<Vec<String>> {
+    if bytes.is_empty() {
+        anyhow::bail!("Empty stored key list");
+    }
+    let version = bytes[0];
+    if version != KEYS_LIST_SCHEMA_VERSION {
+        anyhow::bail!(
+            "Unsupported key list schema version {} (expected {}). \
+             Run `codesearch reindex --symbols` to rebuild.",
+            version,
+            KEYS_LIST_SCHEMA_VERSION
+        );
+    }
+    bincode::serde::decode_from_slice::<Vec<String>, _>(&bytes[1..], bincode::config::legacy())
+        .map(|(keys, _)| keys)
+        .with_context(|| "bincode deserialize keys failed")
+}
+
+// ── Shared key-shape helpers (multi-language coexistence) ─────────
+
+/// The namespaced `scip_simple_names` key for one language's simple name:
+/// `<scheme>|<name>`. The adapters share one physical table; without the
+/// scheme prefix two languages defining the same simple name would overwrite
+/// each other's candidate lists.
+pub fn simple_name_key(scheme: &str, simple: &str) -> String {
+    format!(
+        "{}{}{}",
+        scheme,
+        crate::constants::SCIP_SIMPLE_NAME_SEP,
+        simple
+    )
+}
+
+/// The `scip_files` key for one indexed file: `<scheme> <path>` — the same
+/// leading token the language's symbol keys carry, so per-language prefix
+/// scans scope deletes and coverage answers.
+pub fn indexed_file_key(scheme: &str, file: &str) -> String {
+    format!("{} {}", scheme, file)
+}
+
+/// Extract a symbol's simple name from a canonical SCIP key. Rust keys are
+/// space-separated (`rust-analyzer cargo crate 0.1.0 fn().`) while
+/// dot/`#`-joined keys (C#, TypeScript) split on punctuation — both shapes
+/// end in the bare name.
+pub fn extract_simple_name(scip_symbol: &str) -> String {
+    if scip_symbol.starts_with(crate::constants::SCIP_SCHEME_RUST) {
+        let last = scip_symbol.split_whitespace().last().unwrap_or("");
+        return last
+            .trim_end_matches('.')
+            .trim_end_matches("()")
+            .trim_end_matches('.')
+            .trim_matches('`')
+            .to_string();
+    }
+    let cleaned = scip_symbol
+        .trim_end_matches('.')
+        .trim_end_matches("()")
+        .trim_end_matches('#');
+    let last_segment = cleaned
+        .rsplit(['#', '.', '/'])
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(cleaned)
+        .trim();
+    last_segment
+        .trim_matches('`')
+        .split('(')
+        .next()
+        .unwrap_or(last_segment)
+        .trim_matches('`')
+        .trim()
+        .to_string()
+}
+
+/// Fuzzy matching heuristic for symbol names (mirrors the C# adapter's version).
+pub fn fuzzy_symbol_match(query: &str, candidate: &str) -> bool {
+    let query_parts: Vec<&str> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if query_parts.is_empty() {
+        return false;
+    }
+
+    query_parts.iter().all(|part| candidate.contains(part))
+}
+
 /// Parse `scip-csharp index` JSON into definitions plus optional references.
 ///
 /// The JSON format mirrors the SCIP schema with snake_case field names. Line

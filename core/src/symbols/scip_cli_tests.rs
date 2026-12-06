@@ -1,0 +1,303 @@
+//! `resolve_query` semantics for the generic SCIP-CLI adapters (Rust +
+//! Python, hand-populated LMDB — no helper binary). Mirrors the TypeScript
+//! fixture: two `add` "overloads" sharing a simple name, one unique `mul`,
+//! plus the multi-language coexistence guarantees the scheme-namespaced
+//! tables buy.
+
+use std::path::PathBuf;
+
+use super::*;
+use crate::constants::SCIP_SCHEME_TYPESCRIPT;
+use crate::lmdb_registry::open_named_db;
+use crate::symbols::scip_parse::{serialize_keys_v1, serialize_refs, StoredReference};
+use heed::types::{Bytes, Str};
+
+/// Writes scip_symbols / scip_simple_names / scip_positions directly and
+/// returns the three canonical keys it stored.
+fn populate_ambiguity_fixture(db_path: &Path) -> (String, String, String) {
+    let env = crate::symbols::get_shared_scip_env(db_path).expect("shared env");
+    let mut wtxn = env.write_txn().expect("wtxn");
+
+    let add1 = "rust-analyzer cargo probe 0.1.0 add().".to_string();
+    let add2 = "rust-analyzer cargo probe 0.1.0 add(x: u32).".to_string();
+    let mul = "rust-analyzer cargo probe 0.1.0 mul().".to_string();
+
+    let symbols = open_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)
+        .unwrap()
+        .unwrap();
+    for key in [&add1, &add2, &mul] {
+        let refs = serialize_refs(&[StoredReference {
+            file: PathBuf::from("src/lib.rs"),
+            start_line: 1,
+            end_line: 1,
+            kind: "definition".to_string(),
+        }])
+        .unwrap();
+        symbols.put(&mut wtxn, key.as_str(), &refs).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let names = open_named_db::<Str, Bytes>(&env, SCIP_SIMPLE_NAMES_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    let simple = crate::symbols::scip_parse::simple_name_key(SCIP_SCHEME_RUST, "add");
+    let keys = serialize_keys_v1(&[add1.clone(), add2.clone()]).unwrap();
+    names.put(&mut wtxn, simple.as_str(), &keys).unwrap();
+    let simple = crate::symbols::scip_parse::simple_name_key(SCIP_SCHEME_RUST, "mul");
+    let keys = serialize_keys_v1(&[mul.clone()]).unwrap();
+    names.put(&mut wtxn, simple.as_str(), &keys).unwrap();
+    wtxn.commit().unwrap();
+
+    let positions = open_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    for (line, key) in [(10u32, &add1), (10, &add2), (20, &mul)] {
+        let pos_key = format!("src/lib.rs:{line}");
+        let mut keys = match positions.get(&wtxn, pos_key.as_str()).unwrap() {
+            Some(b) => crate::symbols::scip_parse::deserialize_keys_v1(b).unwrap(),
+            None => Vec::new(),
+        };
+        keys.push(key.clone());
+        let bytes = serialize_keys_v1(&keys).unwrap();
+        positions.put(&mut wtxn, pos_key.as_str(), &bytes).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    (add1, add2, mul)
+}
+
+#[test]
+fn resolve_name_unique_and_ambiguous() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (a1, a2, mul) = populate_ambiguity_fixture(&db);
+    let indexer = ScipCliIndexer::rust();
+    assert_eq!(
+        indexer
+            .resolve_query(&db, &ImpactQuery::Name("mul".into()))
+            .unwrap(),
+        KeyMatch::Resolved(mul)
+    );
+    // Two overloads sharing a simple name are ambiguity, never a silent
+    // shortest pick.
+    assert_eq!(
+        indexer
+            .resolve_query(&db, &ImpactQuery::Name("add".into()))
+            .unwrap(),
+        KeyMatch::Ambiguous(vec![a1, a2])
+    );
+}
+
+#[test]
+fn resolve_exact_key_is_verbatim_and_never_fuzzy() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (a1, _a2, _mul) = populate_ambiguity_fixture(&db);
+    let indexer = ScipCliIndexer::rust();
+    assert_eq!(
+        indexer
+            .resolve_query(&db, &ImpactQuery::ExactKey(a1.clone()))
+            .unwrap(),
+        KeyMatch::Resolved(a1)
+    );
+    // A key that is only a prefix of a stored one must miss.
+    assert_eq!(
+        indexer
+            .resolve_query(
+                &db,
+                &ImpactQuery::ExactKey("rust-analyzer cargo probe 0.1.0 add".into())
+            )
+            .unwrap(),
+        KeyMatch::NotFound
+    );
+}
+
+#[test]
+fn resolve_position_resolves_and_ambiguates() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (a1, a2, mul) = populate_ambiguity_fixture(&db);
+    let indexer = ScipCliIndexer::rust();
+    assert_eq!(
+        indexer
+            .resolve_query(
+                &db,
+                &ImpactQuery::Position {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 20
+                }
+            )
+            .unwrap(),
+        KeyMatch::Resolved(mul)
+    );
+    assert_eq!(
+        indexer
+            .resolve_query(
+                &db,
+                &ImpactQuery::Position {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 10
+                }
+            )
+            .unwrap(),
+        KeyMatch::Ambiguous(vec![a1, a2])
+    );
+    assert_eq!(
+        indexer
+            .resolve_query(
+                &db,
+                &ImpactQuery::Position {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 99
+                }
+            )
+            .unwrap(),
+        KeyMatch::NotFound
+    );
+}
+
+#[test]
+fn references_for_key_returns_stored_definitions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (a1, _a2, _mul) = populate_ambiguity_fixture(&db);
+    let indexer = ScipCliIndexer::rust();
+    let refs = indexer.find_references_for_key(&db, &a1).unwrap();
+    assert_eq!(refs.len(), 1, "definitions only, got {refs:?}");
+    assert_eq!(refs[0].kind, "definition");
+    assert_eq!(refs[0].file, PathBuf::from("src/lib.rs"));
+}
+
+#[test]
+fn each_language_owns_its_own_scheme() {
+    let rust = ScipCliIndexer::rust();
+    let python = ScipCliIndexer::python();
+    assert!(rust.owns_symbol_key("rust-analyzer cargo probe 0.1.0 add()."));
+    assert!(!rust.owns_symbol_key("scip-python python pkg 1.0 f."));
+    assert!(python.owns_symbol_key("scip-python python pkg 1.0 f."));
+    assert!(!python.owns_symbol_key("rust-analyzer cargo probe 0.1.0 add()."));
+}
+
+#[test]
+fn shared_simple_name_never_collides_across_languages() {
+    // The whole point of the `<scheme>|<name>` namespacing: a Rust and a
+    // TypeScript symbol that both extract to simple name `add` must keep
+    // two independent candidate lists in the one shared table.
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let env = crate::symbols::get_shared_scip_env(&db).expect("shared env");
+    let rust_key = "rust-analyzer cargo probe 0.1.0 add().".to_string();
+    let ts_key = "scip-typescript npm mypkg 1.0.0 `src/math.ts`/add().".to_string();
+
+    let names = open_named_db::<Str, Bytes>(&env, SCIP_SIMPLE_NAMES_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    for (scheme, key) in [
+        (SCIP_SCHEME_RUST, &rust_key),
+        (SCIP_SCHEME_TYPESCRIPT, &ts_key),
+    ] {
+        let simple = crate::symbols::scip_parse::simple_name_key(scheme, "add");
+        let keys = serialize_keys_v1(std::slice::from_ref(key)).unwrap();
+        names.put(&mut wtxn, simple.as_str(), &keys).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let rust = ScipCliIndexer::rust();
+    assert_eq!(
+        rust.resolve_query(&db, &ImpactQuery::Name("add".into()))
+            .unwrap(),
+        KeyMatch::Resolved(rust_key),
+        "the TS candidate list must be invisible to the Rust adapter"
+    );
+}
+
+#[test]
+fn scheme_scoped_delete_spares_other_languages_data() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let env = crate::symbols::get_shared_scip_env(&db).expect("shared env");
+    let rust_key = "rust-analyzer cargo probe 0.1.0 add().".to_string();
+    let ts_key = "scip-typescript npm mypkg 1.0.0 `src/math.ts`/add().".to_string();
+
+    let symbols = open_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    for key in [&rust_key, &ts_key] {
+        let refs = serialize_refs(&[StoredReference {
+            file: PathBuf::from("src/x"),
+            start_line: 1,
+            end_line: 1,
+            kind: "definition".to_string(),
+        }])
+        .unwrap();
+        symbols.put(&mut wtxn, key.as_str(), &refs).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let mut wtxn = env.write_txn().unwrap();
+    let deleted =
+        crate::symbols::delete_scip_prefixed(&symbols, &mut wtxn, &format!("{SCIP_SCHEME_RUST} "))
+            .unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(deleted, 1, "only the rust-analyzer slice goes");
+
+    let rtxn = env.read_txn().unwrap();
+    assert!(symbols.get(&rtxn, rust_key.as_str()).unwrap().is_none());
+    assert!(
+        symbols.get(&rtxn, ts_key.as_str()).unwrap().is_some(),
+        "the TypeScript entry must survive a Rust rebuild's deletes"
+    );
+}
+
+#[test]
+fn file_position_delete_scopes_to_one_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let env = crate::symbols::get_shared_scip_env(&db).expect("shared env");
+    let positions = open_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)
+        .unwrap()
+        .unwrap();
+
+    let mut wtxn = env.write_txn().unwrap();
+    for key in ["src/a.rs:1", "src/a.rs:2", "src/b.rs:1"] {
+        let bytes = serialize_keys_v1(&["k".to_string()]).unwrap();
+        positions.put(&mut wtxn, key, &bytes).unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let mut wtxn = env.write_txn().unwrap();
+    let deleted =
+        crate::symbols::delete_scip_file_positions(&positions, &mut wtxn, "src/a.rs").unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(deleted, 2);
+
+    let rtxn = env.read_txn().unwrap();
+    assert!(positions.get(&rtxn, "src/b.rs:1").unwrap().is_some());
+}
+
+#[test]
+fn applicability_probes_the_root_markers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let rust = ScipCliIndexer::rust();
+    let python = ScipCliIndexer::python();
+    assert!(!rust.applies_to(&empty));
+    assert!(!python.applies_to(&empty));
+
+    let cargo = dir.path().join("cargo-proj");
+    std::fs::create_dir_all(&cargo).unwrap();
+    std::fs::write(cargo.join("Cargo.toml"), "[package]\n").unwrap();
+    assert!(rust.applies_to(&cargo));
+    assert!(!python.applies_to(&cargo));
+
+    let py = dir.path().join("py-proj");
+    std::fs::create_dir_all(&py).unwrap();
+    std::fs::write(py.join("pyproject.toml"), "").unwrap();
+    assert!(python.applies_to(&py));
+    assert!(!rust.applies_to(&py));
+}

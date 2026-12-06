@@ -1,0 +1,766 @@
+//! Generic single-pass SCIP indexers driven by a CLI helper that emits the
+//! standard SCIP protobuf: Rust via `rust-analyzer scip`, Python via
+//! `scip-python index`.
+//!
+//! Both helpers behave like `scip-typescript` — one indexing pass, full
+//! occurrences, no lazy find-refs — so this module is the shared shape
+//! behind two thin adapters: one [`ScipCliIndexer`] per language,
+//! registered in [`SymbolIndexerRegistry::new`]. The differences are the
+//! invocation command, the applicability probe and the meta keys; the
+//! storage model (scheme-scoped deletes, namespaced simple names, the
+//! `scip_files` coverage table) is shared with the TypeScript adapter so
+//! several languages can index one repo without wiping each other.
+//!
+//! `rust-analyzer scip` needs no extra install (it ships with rust-analyzer
+//! itself); `scip-python` is Sourcegraph's dotnet tool and must be on
+//! `$PATH` or named by its override env var. A missing helper is reported
+//! through `is_available()`/`applicability_hint()`, never a failed index.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::constants::{
+    SCIP_FILES_DB_NAME, SCIP_META_DB_NAME, SCIP_POSITION_DB_NAME, SCIP_PYTHON_HEAD_SHA_KEY,
+    SCIP_PYTHON_HELPER_ENV, SCIP_PYTHON_INDEX_WARNINGS_KEY, SCIP_PYTHON_REBUILD_TIMESTAMP_KEY,
+    SCIP_PYTHON_SYMBOL_COUNT_KEY, SCIP_RUST_HEAD_SHA_KEY, SCIP_RUST_HELPER_ENV,
+    SCIP_RUST_INDEX_WARNINGS_KEY, SCIP_RUST_REBUILD_TIMESTAMP_KEY, SCIP_RUST_SYMBOL_COUNT_KEY,
+    SCIP_SCHEME_PYTHON, SCIP_SCHEME_RUST, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
+};
+use crate::lmdb_registry::{create_named_db, open_named_db, TrackedEnv};
+use anyhow::{Context, Result};
+use heed::types::{Bytes, Str};
+use heed::Database;
+
+use super::scip_parse::{
+    deserialize_keys_v1, extract_simple_name, fuzzy_symbol_match, serialize_keys_v1,
+    serialize_refs, simple_name_key, StoredReference,
+};
+use super::scip_proto::parse_scip_protobuf;
+use super::{
+    current_git_head, delete_scip_file_positions, delete_scip_prefixed, exit_status_text,
+    ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, SymbolReference,
+};
+
+const SCIP_DB_NAME: &str = SCIP_SYMBOLS_DB_NAME;
+const SCIP_POS_DB_NAME: &str = SCIP_POSITION_DB_NAME;
+
+// ── Language table ────────────────────────────────────────────────
+
+/// The two languages this module serves, each a row of constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Rust,
+    Python,
+}
+
+impl Lang {
+    fn language(self) -> &'static str {
+        match self {
+            Lang::Rust => crate::constants::LANG_RUST,
+            Lang::Python => crate::constants::LANG_PYTHON,
+        }
+    }
+
+    fn scheme(self) -> &'static str {
+        match self {
+            Lang::Rust => SCIP_SCHEME_RUST,
+            Lang::Python => SCIP_SCHEME_PYTHON,
+        }
+    }
+
+    fn helper_env(self) -> &'static str {
+        match self {
+            Lang::Rust => SCIP_RUST_HELPER_ENV,
+            Lang::Python => SCIP_PYTHON_HELPER_ENV,
+        }
+    }
+
+    fn helper_name(self) -> &'static str {
+        match self {
+            Lang::Rust => "rust-analyzer",
+            Lang::Python => "scip-python",
+        }
+    }
+
+    fn meta_rebuild_ts(self) -> &'static str {
+        match self {
+            Lang::Rust => SCIP_RUST_REBUILD_TIMESTAMP_KEY,
+            Lang::Python => SCIP_PYTHON_REBUILD_TIMESTAMP_KEY,
+        }
+    }
+
+    fn meta_head_sha(self) -> &'static str {
+        match self {
+            Lang::Rust => SCIP_RUST_HEAD_SHA_KEY,
+            Lang::Python => SCIP_PYTHON_HEAD_SHA_KEY,
+        }
+    }
+
+    fn meta_index_warnings(self) -> &'static str {
+        match self {
+            Lang::Rust => SCIP_RUST_INDEX_WARNINGS_KEY,
+            Lang::Python => SCIP_PYTHON_INDEX_WARNINGS_KEY,
+        }
+    }
+
+    fn meta_symbol_count(self) -> &'static str {
+        match self {
+            Lang::Rust => SCIP_RUST_SYMBOL_COUNT_KEY,
+            Lang::Python => SCIP_PYTHON_SYMBOL_COUNT_KEY,
+        }
+    }
+
+    /// The CLI invocation for this language: `rust-analyzer scip --output
+    /// <out> <repo>` (verified against rust-analyzer 1.99) and
+    /// `scip-python index <repo> --output <out>`. Both write the standard
+    /// SCIP protobuf to the output path.
+    fn command(self, helper: &HelperInvocation, repo_path: &Path, output_path: &Path) -> Command {
+        let mut cmd = match helper {
+            HelperInvocation::Direct(path) => Command::new(path),
+            HelperInvocation::OnPath => Command::new(self.helper_name()),
+        };
+        match self {
+            Lang::Rust => {
+                cmd.arg("scip")
+                    .arg("--output")
+                    .arg(output_path)
+                    .arg(repo_path);
+            }
+            Lang::Python => {
+                cmd.arg("index")
+                    .arg(repo_path)
+                    .arg("--output")
+                    .arg(output_path);
+                cmd.current_dir(repo_path);
+            }
+        }
+        cmd
+    }
+
+    /// The cheap applicability probe: a project marker at the repo root.
+    fn applies_to(self, repo_path: &Path) -> bool {
+        match self {
+            Lang::Rust => repo_path.join("Cargo.toml").is_file(),
+            Lang::Python => [
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+                "requirements.txt",
+            ]
+            .iter()
+            .any(|m| repo_path.join(m).is_file()),
+        }
+    }
+
+    fn applicability_hint(self) -> &'static str {
+        match self {
+            Lang::Rust => "the rust-analyzer adapter requires a root Cargo.toml",
+            Lang::Python => {
+                "the scip-python adapter requires a root pyproject.toml, setup.py, \
+                 setup.cfg or requirements.txt"
+            }
+        }
+    }
+}
+
+/// How to invoke the helper: a direct binary path (env override) or by name
+/// on `$PATH`.
+#[derive(Debug, Clone)]
+enum HelperInvocation {
+    Direct(PathBuf),
+    OnPath,
+}
+
+// ── ScipCliIndexer ────────────────────────────────────────────────
+
+/// One generic adapter instance per language. The cached detection result
+/// follows the TypeScript adapter's shape: `None` = not yet attempted,
+/// `Some(None)` = attempted, helper not resolvable.
+pub struct ScipCliIndexer {
+    lang: Lang,
+    helper: Mutex<Option<Option<HelperInvocation>>>,
+}
+
+impl ScipCliIndexer {
+    pub fn rust() -> Self {
+        Self::new(Lang::Rust)
+    }
+
+    pub fn python() -> Self {
+        Self::new(Lang::Python)
+    }
+
+    fn new(lang: Lang) -> Self {
+        Self {
+            lang,
+            helper: Mutex::new(None),
+        }
+    }
+
+    /// Locate how to invoke the helper.
+    ///
+    /// Search order:
+    /// 1. the language's override env var — a direct path to the binary. Set
+    ///    but unusable is a refusal, never a silent fallback.
+    /// 2. the helper's name on `$PATH` (`.exe` appended on Windows).
+    ///
+    /// Results are cached — both positive (found) and negative (not found).
+    fn detect_helper(&self) -> Option<HelperInvocation> {
+        let mut lock = self.helper.lock().unwrap();
+        if let Some(cached) = lock.as_ref() {
+            return cached.clone();
+        }
+        let detected = (|| {
+            if let Ok(raw) = std::env::var(self.lang.helper_env()) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let path = PathBuf::from(trimmed);
+                return path.is_file().then_some(HelperInvocation::Direct(path));
+            }
+            find_on_path(self.lang.helper_name()).map(|_| HelperInvocation::OnPath)
+        })();
+        *lock = Some(detected.clone());
+        detected
+    }
+
+    fn open_scip_env(&self, db_path: &Path) -> Result<Arc<TrackedEnv>> {
+        super::get_shared_scip_env(db_path)
+    }
+
+    /// Run the helper and return its index-level warning, if any. A
+    /// non-zero exit is survived (partial output acceptable, mirroring the
+    /// TypeScript adapter) but the warning travels to the caller, which
+    /// persists it so the partial index can never pass for complete.
+    fn invoke_index_helper(
+        &self,
+        invocation: &HelperInvocation,
+        repo_path: &Path,
+        output_path: &Path,
+    ) -> Result<Option<String>> {
+        let mut cmd = self.lang.command(invocation, repo_path, output_path);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        tracing::info!(
+            "Running {} for {}: {:?}",
+            self.lang.helper_name(),
+            repo_path.display(),
+            cmd
+        );
+
+        let output = cmd.output().with_context(|| {
+            format!(
+                "Failed to execute {} for {}",
+                self.lang.helper_name(),
+                repo_path.display()
+            )
+        })?;
+
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            if !line.is_empty() {
+                tracing::info!("[{}] {}", self.lang.helper_name(), line);
+            }
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if !line.is_empty() {
+                tracing::debug!("[{}] {}", self.lang.helper_name(), line);
+            }
+        }
+
+        if !output.status.success() {
+            let warning = format!(
+                "{} exited with {} for {} — index may be incomplete",
+                self.lang.helper_name(),
+                exit_status_text(&output.status),
+                repo_path.display()
+            );
+            tracing::warn!("{warning}");
+            return Ok(Some(warning));
+        }
+
+        Ok(None)
+    }
+
+    /// Resolve a user-supplied symbol query to canonical SCIP key(s).
+    /// Exact match first, then fuzzy match via the namespaced simple-name
+    /// index. Several fuzzy matches come back as `KeyMatch::Ambiguous` —
+    /// never a silent pick of the shortest candidate.
+    fn resolve_name_key(&self, env: &TrackedEnv, symbol: &str) -> Result<KeyMatch> {
+        let symbols_db: Database<'static, Str, Bytes> =
+            match open_named_db::<Str, Bytes>(env, SCIP_DB_NAME)? {
+                Some(db) => db,
+                None => return Ok(KeyMatch::NotFound),
+            };
+
+        let names_db: Database<'static, Str, Bytes> =
+            match open_named_db::<Str, Bytes>(env, SCIP_SIMPLE_NAMES_DB_NAME)? {
+                Some(db) => db,
+                None => return Ok(KeyMatch::NotFound),
+            };
+        // Open the named DBs before the read txn: each open commits its own
+        // txn, and a rtxn started earlier would not know the handles.
+        let rtxn = env.read_txn()?;
+
+        if symbols_db.get(&rtxn, symbol)?.is_some() {
+            return Ok(KeyMatch::Resolved(symbol.to_string()));
+        }
+
+        let simple = extract_simple_name(symbol);
+        let key = simple_name_key(self.lang.scheme(), &simple);
+        let candidates: Vec<String> = match names_db.get(&rtxn, key.as_str())? {
+            Some(b) => deserialize_keys_v1(b)?,
+            None => return Ok(KeyMatch::NotFound),
+        };
+
+        let mut matches: Vec<String> = candidates
+            .into_iter()
+            .filter(|k| fuzzy_symbol_match(symbol, k))
+            .collect();
+        matches.sort();
+        matches.dedup();
+        Ok(match matches.len() {
+            0 => KeyMatch::NotFound,
+            1 => KeyMatch::Resolved(matches.pop().expect("len checked")),
+            _ => KeyMatch::Ambiguous(matches),
+        })
+    }
+}
+
+// ── SymbolIndexer impl ────────────────────────────────────────────
+
+impl SymbolIndexer for ScipCliIndexer {
+    fn language(&self) -> &str {
+        self.lang.language()
+    }
+
+    fn rebuild(
+        &self,
+        repo_path: &Path,
+        db_path: &Path,
+        scope: RebuildScope,
+    ) -> Result<RebuildSummary> {
+        let start = Instant::now();
+        let invocation = self.detect_helper().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} helper not available — install it or set {}",
+                self.lang.helper_name(),
+                self.lang.helper_env()
+            )
+        })?;
+        if !self.lang.applies_to(repo_path) {
+            anyhow::bail!(
+                "{} adapter: {} ({})",
+                self.lang.language(),
+                self.lang.applicability_hint(),
+                repo_path.display()
+            );
+        }
+        // No per-file filter flag on either helper: a scoped request falls
+        // back to Full, same policy as the TypeScript adapter.
+        if let RebuildScope::Files { .. } = scope {
+            tracing::warn!(
+                "{} adapter: RebuildScope::Files requested, falling back to Full rebuild",
+                self.lang.language()
+            );
+        }
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("codesearch-scip-{}", self.lang.language()));
+        std::fs::create_dir_all(&temp_dir)
+            .with_context(|| format!("Failed to create temp dir {}", temp_dir.display()))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let output_path = temp_dir.join(format!("{}-{nanos}.scip", self.lang.language()));
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _output_guard = TempFileGuard(output_path.clone());
+
+        let index_warning = self.invoke_index_helper(&invocation, repo_path, &output_path)?;
+
+        let index_data = std::fs::read(&output_path)
+            .with_context(|| format!("Failed to read SCIP index at {}", output_path.display()))?;
+        let index = parse_scip_protobuf(&index_data)?;
+
+        let env = self.open_scip_env(db_path)?;
+
+        // heed 0.23: creation commits its own transaction — one per database,
+        // before the single data-write transaction below.
+        let symbols_db = create_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)?;
+        let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
+        let positions_db = create_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)?;
+        let names_db = create_named_db::<Str, Bytes>(&env, SCIP_SIMPLE_NAMES_DB_NAME)?;
+        let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+
+        // The previously indexed files of THIS language, read before the
+        // write txn: the position entries to delete are derived from them.
+        let scheme_prefix = format!("{} ", self.lang.scheme());
+        let old_files: Vec<String> = {
+            let rtxn = env.read_txn()?;
+            let mut out = Vec::new();
+            if let Some(db) = open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)? {
+                let mut cursor = db.range(
+                    &rtxn,
+                    &(
+                        std::ops::Bound::Included(scheme_prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ),
+                )?;
+                while let Some(item) = cursor.next() {
+                    let (key, _) = item?;
+                    if !key.starts_with(&scheme_prefix) {
+                        break;
+                    }
+                    out.push(key[scheme_prefix.len()..].to_string());
+                }
+            }
+            out
+        };
+
+        let mut wtxn = env.write_txn()?;
+
+        // Scheme-scoped deletes: this language's own slice of the shared
+        // tables, never another language's data.
+        delete_scip_prefixed(&symbols_db, &mut wtxn, &scheme_prefix)?;
+        delete_scip_prefixed(
+            &names_db,
+            &mut wtxn,
+            &format!(
+                "{}{}",
+                self.lang.scheme(),
+                crate::constants::SCIP_SIMPLE_NAME_SEP
+            ),
+        )?;
+        for file in &old_files {
+            delete_scip_file_positions(&positions_db, &mut wtxn, file)?;
+        }
+        delete_scip_prefixed(&files_db, &mut wtxn, &scheme_prefix)?;
+
+        let mut total_symbols = 0usize;
+        let mut total_refs = 0usize;
+
+        for (symbol_name, refs) in index.iter() {
+            let stored: Vec<StoredReference> = refs
+                .iter()
+                .map(|r| StoredReference {
+                    file: r.file.clone(),
+                    start_line: r.start_line,
+                    end_line: r.end_line,
+                    kind: r.kind.clone(),
+                })
+                .collect();
+
+            let value_bytes = serialize_refs(&stored)
+                .with_context(|| format!("Failed to serialize references for {}", symbol_name))?;
+            symbols_db.put(&mut wtxn, symbol_name.as_str(), &value_bytes)?;
+
+            total_refs += stored.len();
+            total_symbols += 1;
+        }
+
+        // ── Build position index (definitions only) ────────────────
+        let mut positions: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (symbol_name, refs) in index.iter() {
+            for r in refs.iter().filter(|r| r.kind == "definition") {
+                let pos_key = format!(
+                    "{}:{}",
+                    r.file.to_string_lossy().replace('\\', "/"),
+                    r.start_line
+                );
+                positions
+                    .entry(pos_key)
+                    .or_default()
+                    .push(symbol_name.clone());
+            }
+        }
+        for (key, keys) in &positions {
+            let bytes = serialize_keys_v1(keys)
+                .with_context(|| format!("Failed to serialize position key: {}", key))?;
+            positions_db.put(&mut wtxn, key.as_str(), &bytes)?;
+        }
+
+        // ── Build simple-name index (scheme-namespaced keys) ───────
+        let mut all_simple_names: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for symbol_name in index.keys() {
+            let simple = extract_simple_name(symbol_name);
+            if !simple.is_empty() {
+                all_simple_names
+                    .entry(simple)
+                    .or_default()
+                    .push(symbol_name.clone());
+            }
+        }
+        for (simple, keys) in &all_simple_names {
+            let bytes = serialize_keys_v1(keys)
+                .with_context(|| format!("Failed to serialize simple name key: {}", simple))?;
+            let key = simple_name_key(self.lang.scheme(), simple);
+            names_db.put(&mut wtxn, key.as_str(), &bytes)?;
+        }
+
+        // ── Coverage table: which files this language indexed ──────
+        let mut files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for refs in index.values() {
+            for r in refs.iter().filter(|r| r.kind == "definition") {
+                files.insert(r.file.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        for file in &files {
+            let key = super::scip_parse::indexed_file_key(self.lang.scheme(), file);
+            files_db.put(&mut wtxn, key.as_str(), &[])?;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        meta_db.put(
+            &mut wtxn,
+            self.lang.meta_rebuild_ts(),
+            now.to_string().as_str(),
+        )?;
+        meta_db.put(
+            &mut wtxn,
+            self.lang.meta_symbol_count(),
+            total_symbols.to_string().as_str(),
+        )?;
+        // Fingerprint the index: which HEAD it was built for. Skipped when
+        // git is unreadable, same policy as the other adapters.
+        if let Some(sha) = current_git_head(repo_path) {
+            meta_db.put(&mut wtxn, self.lang.meta_head_sha(), sha.as_str())?;
+        }
+        // Persist index completeness as a JSON array. ALWAYS written — also
+        // on a clean run, as an empty array — so a successful reindex clears
+        // stale warnings instead of leaving a fixed index claiming partiality.
+        let index_warnings: Vec<String> = index_warning.into_iter().collect();
+        meta_db.put(
+            &mut wtxn,
+            self.lang.meta_index_warnings(),
+            serde_json::to_string(&index_warnings)
+                .context("Failed to serialize index warnings")?
+                .as_str(),
+        )?;
+
+        wtxn.commit()?;
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        tracing::info!(
+            "{} rebuild complete: {} symbols, {} reference entries in {}ms",
+            self.lang.helper_name(),
+            total_symbols,
+            total_refs,
+            duration_ms
+        );
+
+        Ok(RebuildSummary {
+            symbols_indexed: total_symbols,
+            references_stored: total_refs,
+            duration_ms,
+            index_warnings,
+        })
+    }
+
+    fn resolve_query(&self, db_path: &Path, query: &ImpactQuery) -> Result<KeyMatch> {
+        match query {
+            ImpactQuery::ExactKey(key) => {
+                // Explicit selection: presence check only, no fuzzy
+                // fallback. A key that is not in the index is NotFound —
+                // the handler turns that into a loud failure, never a
+                // guess at a near-miss symbol.
+                let env = self.open_scip_env(db_path)?;
+                let present = match open_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)? {
+                    Some(db) => {
+                        // Open the named DB before the read txn (the open
+                        // commits its own).
+                        let rtxn = env.read_txn()?;
+                        db.get(&rtxn, key as &str)?.is_some()
+                    }
+                    None => false,
+                };
+                Ok(if present {
+                    KeyMatch::Resolved(key.clone())
+                } else {
+                    KeyMatch::NotFound
+                })
+            }
+            ImpactQuery::Name(name) => {
+                let env = self.open_scip_env(db_path)?;
+                self.resolve_name_key(&env, name)
+            }
+            ImpactQuery::Position { file, line } => {
+                let env = self.open_scip_env(db_path)?;
+
+                let positions_db: Database<'static, Str, Bytes> =
+                    open_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)?.ok_or_else(|| {
+                        anyhow::anyhow!("Position index not found. Run a rebuild first.")
+                    })?;
+                // Open the named DB before the read txn (the open commits
+                // its own).
+                let rtxn = env.read_txn()?;
+
+                let pos_key = format!("{}:{}", file.to_string_lossy().replace('\\', "/"), line);
+
+                let mut candidates: Vec<String> = match positions_db.get(&rtxn, &pos_key as &str)? {
+                    Some(b) => deserialize_keys_v1(b)?,
+                    None => return Ok(KeyMatch::NotFound),
+                };
+                candidates.sort();
+                candidates.dedup();
+
+                // Several symbols on one line are ambiguity, not a licence
+                // to pick the shortest.
+                Ok(match candidates.len() {
+                    0 => KeyMatch::NotFound,
+                    1 => KeyMatch::Resolved(candidates.pop().expect("len checked")),
+                    _ => KeyMatch::Ambiguous(candidates),
+                })
+            }
+        }
+    }
+
+    fn find_references_for_key(
+        &self,
+        db_path: &Path,
+        canonical_key: &str,
+    ) -> Result<Vec<SymbolReference>> {
+        let env = self.open_scip_env(db_path)?;
+
+        let symbols_db: Database<'static, Str, Bytes> =
+            match open_named_db::<Str, Bytes>(&env, SCIP_DB_NAME)? {
+                Some(db) => db,
+                None => return Ok(vec![]),
+            };
+        // Open the named DB before the read txn (the open commits its own).
+        let rtxn = env.read_txn()?;
+
+        let stored = match symbols_db.get(&rtxn, canonical_key)? {
+            Some(bytes) => super::scip_parse::deserialize_refs(bytes)?,
+            None => return Ok(vec![]),
+        };
+
+        Ok(stored
+            .into_iter()
+            .map(|r| SymbolReference {
+                file: r.file,
+                start_line: r.start_line,
+                end_line: r.end_line,
+                kind: r.kind,
+            })
+            .collect())
+    }
+
+    fn lookup_warnings(&self, db_path: &Path, _canonical: &str) -> Vec<String> {
+        // Plain LMDB read — never a helper invocation. The meta entry is
+        // per-INDEX, not per-symbol (these helpers have no per-symbol
+        // resolution), so every canonical key of this index reports the
+        // same warnings. Absence reads as complete.
+        let Some(env) = self.open_scip_env(db_path).ok() else {
+            return Vec::new();
+        };
+        let raw = match open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME) {
+            Ok(Some(meta)) => {
+                let Ok(rtxn) = env.read_txn() else {
+                    return Vec::new();
+                };
+                match meta.get(&rtxn, self.lang.meta_index_warnings()) {
+                    // Owned: the txn ends with this arm, the value must not
+                    // borrow from it.
+                    Ok(Some(raw)) => raw.to_string(),
+                    _ => return Vec::new(),
+                }
+            }
+            _ => return Vec::new(),
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn index_age(&self, db_path: &Path) -> u64 {
+        let env = match self.open_scip_env(db_path) {
+            Ok(e) => e,
+            Err(_) => return u64::MAX,
+        };
+
+        let meta_db: Database<'static, Str, Str> =
+            match open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME) {
+                Ok(Some(db)) => db,
+                _ => return u64::MAX,
+            };
+        let rtxn = match env.read_txn() {
+            Ok(t) => t,
+            Err(_) => return u64::MAX,
+        };
+
+        let ts_str: &str = match meta_db.get(&rtxn, self.lang.meta_rebuild_ts()) {
+            Ok(Some(v)) => v,
+            _ => return u64::MAX,
+        };
+        let ts: u64 = match ts_str.parse() {
+            Ok(v) => v,
+            Err(_) => return u64::MAX,
+        };
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        now.saturating_sub(ts)
+    }
+
+    fn has_index(&self, db_path: &Path) -> bool {
+        let scip_dir = db_path.join("scip");
+        if !scip_dir.exists() {
+            return false;
+        }
+        self.index_age(db_path) != u64::MAX
+    }
+
+    fn is_available(&self) -> bool {
+        self.detect_helper().is_some()
+    }
+
+    fn applies_to(&self, repo_path: &Path) -> bool {
+        self.lang.applies_to(repo_path)
+    }
+
+    fn applicability_hint(&self) -> &'static str {
+        self.lang.applicability_hint()
+    }
+
+    fn owns_symbol_key(&self, key: &str) -> bool {
+        super::symbol_key_scheme(key) == Some(self.lang.scheme())
+    }
+}
+
+/// Look for `name` on `$PATH` (`.exe` appended on Windows), returning the
+/// first existing file. The path is unused for invocation (the helper is
+/// called by name) — presence is what availability means.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if cfg!(windows) {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[path = "scip_cli_tests.rs"]
+mod scip_cli_tests;
