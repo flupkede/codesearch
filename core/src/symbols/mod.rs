@@ -530,6 +530,16 @@ pub trait SymbolIndexer: Send + Sync {
         false
     }
 
+    /// True while this adapter is proactively installing the repo's
+    /// dependencies (TypeScript install gate — TS has no external restorer
+    /// to wait for, so the adapter runs the install itself). Callers attach
+    /// one caller-facing warning to answers served from the previous index;
+    /// the flag lifts when the install ends either way. Default false —
+    /// adapters without an install gate are never pending.
+    fn install_pending(&self, _db_path: &Path) -> bool {
+        false
+    }
+
     /// Which codesearch build produced the current symbol index
     /// (`scip_meta[index_builder_version]`). `None` means absent or
     /// unreadable — the C# rebuild gate treats that as stale, so a newly
@@ -697,8 +707,8 @@ impl Default for SymbolIndexerRegistry {
 pub struct SymbolIndexStatus {
     /// Symbol language this entry describes (e.g. `csharp`).
     pub language: String,
-    /// `ready` | `degraded` | `stale` | `restore-pending` | `absent` |
-    /// `not-applicable`.
+    /// `ready` | `degraded` | `stale` | `restore-pending` |
+    /// `install-pending` | `absent` | `not-applicable`.
     pub state: String,
     /// Seconds since the last rebuild; the unknown-age sentinel
     /// (`u64::MAX`) serializes as null and a null payload deserializes back
@@ -718,6 +728,7 @@ pub struct SymbolIndexStatus {
 
 /// Compose [`SymbolIndexStatus`] for every registered symbol language, in
 /// registration order. Priority when several states apply:
+/// `install-pending` (a live dependency install) > `absent` >
 /// `restore-pending` (a live gate) > `stale` (a rebuild is imminent) >
 /// `degraded` (serving but incomplete) > `ready`.
 pub fn symbol_index_status(
@@ -744,7 +755,9 @@ pub fn symbol_index_status(
                     ..base
                 };
             }
-            let state = if !indexer.has_index(db_path) {
+            let state = if indexer.install_pending(db_path) {
+                "install-pending"
+            } else if !indexer.has_index(db_path) {
                 "absent"
             } else if indexer.restore_pending(db_path) {
                 "restore-pending"

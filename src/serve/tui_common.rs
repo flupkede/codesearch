@@ -190,7 +190,7 @@ pub enum OverlayState {
         /// serve restart — the durable record of a degraded index.
         symbol_warnings: Vec<String>,
         /// Per-language symbol-index status (ready/degraded/stale/
-        /// restore-pending/absent/not-applicable) — the shared
+        /// restore-pending/install-pending/absent/not-applicable) — the shared
         /// [`crate::symbols::symbol_index_status`] collector, so the TUI,
         /// REST info and find_impact answers cannot disagree.
         symbol_index: Vec<crate::symbols::SymbolIndexStatus>,
@@ -1285,6 +1285,7 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                             " (another build produced it; rebuild queued)",
                         ),
                         "restore-pending" => (Color::Yellow, " (waiting out a NuGet restore)"),
+                        "install-pending" => (Color::Yellow, " (dependency install in progress)"),
                         _ => (Color::DarkGray, ""),
                     };
                     lines.push(Line::from(Span::styled(
