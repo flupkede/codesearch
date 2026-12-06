@@ -73,9 +73,46 @@ public class AnalyzerStripTests : IDisposable
         Assert.True(AnalyzerStrip.ElementLooksAnalyzerOnly(SonarShapedElement));
 
     [Fact]
-    public void PrivateAssetsAllAttributeIsAnalyzerOnly() =>
+    public void AttributeFormAnalyzerShapeIsAnalyzerOnly() =>
         Assert.True(AnalyzerStrip.ElementLooksAnalyzerOnly(
-            @"<PackageReference Include=""X"" Version=""1.0"" PrivateAssets=""all"" />"));
+            @"<PackageReference Include=""X"" Version=""1.0"" PrivateAssets=""all"" IncludeAssets=""analyzers"" />"));
+
+    [Fact]
+    public void PrivateAssetsAllAloneIsNotAnalyzerOnly()
+    {
+        // An ordinary library can carry PrivateAssets="all" (it only stops
+        // asset flow to dependents) — stripping it would remove a real
+        // compile-time dependency and trade a degraded index for CS0246
+        // noise, so the marker alone must never be enough.
+        const string element =
+            @"<PackageReference Include=""Some.Serialization.Lib"" Version=""2.0"" PrivateAssets=""all"" />";
+
+        Assert.False(AnalyzerStrip.ElementLooksAnalyzerOnly(element));
+    }
+
+    [Fact]
+    public void LibraryExcludingAnalyzerAssetsIsNotAnalyzerOnly()
+    {
+        // "analyzers" in an exclusion on an ordinary library reference is a
+        // mention, not consumption — the analyzer-template shape requires
+        // IncludeAssets naming analyzers together with PrivateAssets=all.
+        const string element = """
+            <PackageReference Include="Newtonsoft.Json" Version="13.0.3" PrivateAssets="all">
+                <ExcludeAssets>analyzers</ExcludeAssets>
+            </PackageReference>
+            """;
+
+        Assert.False(AnalyzerStrip.ElementLooksAnalyzerOnly(element));
+    }
+
+    [Fact]
+    public void IncludeAssetsAnalyzersWithoutPrivateAssetsAllIsNotAnalyzerOnly() =>
+        Assert.False(AnalyzerStrip.ElementLooksAnalyzerOnly(
+            """
+            <PackageReference Include="X" Version="1.0">
+                <IncludeAssets>runtime; build; analyzers</IncludeAssets>
+            </PackageReference>
+            """));
 
     [Theory]
     [InlineData(@"<PackageReference Include=""X"" Version=""1.0"" />")]

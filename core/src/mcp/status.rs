@@ -351,6 +351,12 @@ impl CodesearchService {
                 if let Some(serve_state) = self.serve_state.as_deref() {
                     let config = serve_state.config_snapshot();
                     if let Some(path) = config.repos.get(alias) {
+                        // Routing used to record this call; the snapshot
+                        // answer skips it, so the dashboard row went stale
+                        // while an agent actively polled. Recording is an
+                        // in-memory write — the no-open contract holds.
+                        serve_state.record_tool_call(alias, "status");
+                        serve_state.touch_access(alias);
                         return Ok(Self::snapshot_project_status_response(
                             serve_state,
                             alias,

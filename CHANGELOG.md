@@ -40,6 +40,10 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **TUI arrow-key responsiveness.** The serve TUI slept an unconditional 500 ms after every event poll, so navigation always lagged ~0.6 s. The sleep is gone; the 100 ms `event::poll` timeout paces the loop and keypresses interrupt it.
 
+- **Snapshot status answers record on the serve dashboard again.** The single-project snapshot branch returns before routing, and routing was the only place a per-repo tool call was recorded — so an agent actively polling `status(project)` left the dashboard's last-tool-call and call-count columns stale. The snapshot branch records the call itself (an in-memory write; the never-open-a-store contract is unchanged and still test-pinned).
+
+- **Analyzer-strip restore hardening (audit findings).** The strip-retry shape test now requires the full VS analyzer-template shape — `IncludeAssets` naming analyzers together with `PrivateAssets=all` — instead of accepting either marker alone: ordinary libraries carry `PrivateAssets="all"` (it only stops asset flow to dependents) and may exclude analyzer assets by name, and stripping one traded a NU1101 restore failure for silent CS0246 noise with the diagnostic gone. And an ungated strip-restore timeout no longer falls through to per-project restores: the strip restore keeps writing the same `obj/` assets files, so the fallback raced it — the caller now returns an honest per-project "not attempted" reason, the same contract as the VS-MSBuild timeout arm.
+
 ## [1.9.0] - 2026-12-02
 
 ### Added

@@ -8427,6 +8427,25 @@ async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
         state.get_opened_stores("opencode").is_none(),
         "status(project) must not trigger a store open"
     );
+    // Routing used to record the call; the snapshot answer must too, or the
+    // dashboard row (last tool call, call count) goes stale while an agent
+    // actively polls. Recording is an in-memory write, so the no-open
+    // contract above still holds.
+    let last = state
+        .last_tool_call
+        .get("opencode")
+        .map(|e| e.value().0.clone())
+        .expect("snapshot status must record the tool call for the dashboard");
+    assert_eq!(last, "status");
+    let count = state
+        .tool_call_counts
+        .get("opencode")
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0);
+    assert_eq!(
+        count, 1,
+        "one snapshot status call must bump the call count"
+    );
 }
 
 #[tokio::test]

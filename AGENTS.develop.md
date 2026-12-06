@@ -242,6 +242,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — audit fixes on the three open findings: snapshot `status(project)` records on the serve dashboard again (routing was the only recorder, the snapshot branch skipped it); the analyzer-strip shape test requires the full analyzer-template shape (`IncludeAssets` naming analyzers + `PrivateAssets=all` — either marker alone strips ordinary libraries); an ungated strip-restore timeout degrades with an honest not-attempted reason instead of starting per-project restores that race the strip restore's obj writes.
+
 - **Pending** — OpenCode plugin guard default flipped from advisory `nudge` to enforced `prune`, and `hooks opencode install` writes a documented settings template when `~/.config/opencode/codesearch.json` is missing — an installed-but-unconfigured plugin no longer leaves grep/glob unguarded; prune still engages only while the hub answers `/healthz` and the repo is registered (fail-open unchanged).
 
 - **Pending** — `Indexing` stays lit while overlapping watcher flows run: the detached HEAD-move refresh, FSW flushes and the symbol pass shared one boolean `Watcher` marker, so the symbol pass finishing first cleared it for a 13-minute text refresh healing 1241 files — TUI, `/status`, the reindex 409 guard and `GET /indexing?wait=` all read idle on 12 cores; the callback now counts open windows per alias (a leaked begin ages out with the marker timeout), and the C# column defers `ready` while the embedder runs where a C# index state exists.
