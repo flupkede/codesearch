@@ -83,6 +83,13 @@ pub enum IndexCommands {
         json: bool,
     },
 
+    /// Show live indexing progress for a repository (from a running serve;
+    /// falls back to on-disk stats without one)
+    Status {
+        /// Repository alias (required — use "index list" to see aliases)
+        alias: String,
+    },
+
     /// Rebuild symbol index (C# via scip-csharp) for a repository
     Symbol {
         /// Repository alias (required — use "index list" to see aliases)
@@ -252,6 +259,41 @@ pub enum HookCommands {
         #[command(subcommand)]
         command: HookClaudeCommands,
     },
+    /// Manage the OpenCode integration (the auto-loaded TS plugin)
+    #[command(name = "opencode")]
+    OpenCode {
+        #[command(subcommand)]
+        command: HookOpenCodeCommands,
+    },
+    /// Native edit-guard PreToolUse hook: read the Claude Code event JSON
+    /// on stdin, emit the deny decision when the edit needs a codesearch
+    /// consultation (silent allow otherwise; always exits 0 — fail-open).
+    /// Runs in-process: one process per call, no shell, no script files.
+    #[command(name = "edit-guard")]
+    EditGuard,
+
+    /// Native edit-guard-post PostToolUse companion: record the
+    /// "codesearch consulted" markers the edit-guard reads. Emits nothing;
+    /// always exits 0.
+    #[command(name = "edit-guard-post")]
+    EditGuardPost,
+
+    /// Native grep-guard PreToolUse hook: deny Grep/Bash-grep against a
+    /// covered, LIVE repo (codesearch-first); auto-allow when the serve hub
+    /// is down or the index is mid-rebuild past the wait cap.
+    #[command(name = "grep-guard")]
+    GrepGuard,
+
+    /// Native web-guard PreToolUse hook: steer the first WebSearch/WebFetch
+    /// about a mounted product to the codesearch doc mount; one steer per
+    /// mount per 5-minute window.
+    #[command(name = "web-guard")]
+    WebGuard,
+
+    /// Native subagent-preamble PreToolUse hook: inject a codesearch-first
+    /// preamble into Agent prompts (never blocks, only rewrites).
+    #[command(name = "subagent-preamble")]
+    SubagentPreamble,
 }
 
 /// `hooks git` subcommands.
@@ -271,6 +313,17 @@ pub enum HookClaudeCommands {
     /// Install the Claude Code PreToolUse guard hooks (codesearch-first) into settings.json
     Install {
         /// Install into the project's ./.claude instead of the user-level ~/.claude
+        #[arg(long)]
+        project: bool,
+    },
+}
+
+/// `hooks opencode` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum HookOpenCodeCommands {
+    /// Install the OpenCode plugin (codesearch.ts) into the auto-loaded plugins dir
+    Install {
+        /// Install into the project's ./.opencode instead of the user-level ~/.config/opencode
         #[arg(long)]
         project: bool,
     },
@@ -657,7 +710,7 @@ pub enum Commands {
 
 /// Base URL for the codesearch serve instance.
 /// Override via `CODESEARCH_SERVE_HOST` and `CODESEARCH_SERVE_PORT` env vars.
-fn serve_base_url() -> String {
+pub(crate) fn serve_base_url() -> String {
     use crate::constants::{resolve_serve_host, DEFAULT_SERVE_PORT};
     let host = resolve_serve_host();
     let port = std::env::var(SERVE_PORT_ENV)
@@ -673,7 +726,9 @@ async fn trigger_symbol_reindex_via_api(alias: &str, force: bool) -> Result<()> 
 
     let base = serve_base_url();
     let url = if force {
-        format!("{base}{REPO_REINDEX_PATH_PREFIX}{alias}{REPO_REINDEX_PATH_SUFFIX}?force=true&symbols=true")
+        format!(
+            "{base}{REPO_REINDEX_PATH_PREFIX}{alias}{REPO_REINDEX_PATH_SUFFIX}?force=true&symbols=true"
+        )
     } else {
         format!("{base}{REPO_REINDEX_PATH_PREFIX}{alias}{REPO_REINDEX_PATH_SUFFIX}?symbols=true")
     };
@@ -1293,6 +1348,7 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
                     IndexCommands::Symbol { alias, force } => {
                         trigger_symbol_reindex_via_api(&alias, force).await
                     }
+                    IndexCommands::Status { alias } => crate::index::index_status(&alias).await,
                     IndexCommands::Reindex {
                         alias,
                         force,
@@ -1507,6 +1563,33 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
                     claude_hooks::run_claude_install(project)
                 }
             },
+            HookCommands::OpenCode { command } => match command {
+                HookOpenCodeCommands::Install { project } => {
+                    opencode_hooks::run_opencode_install(project)
+                }
+            },
+            // Native guard hooks: never exit non-zero, so the arms swallow
+            // everything and return Ok.
+            HookCommands::EditGuard => {
+                crate::cli::hook_guard::run_edit_guard();
+                Ok(())
+            }
+            HookCommands::EditGuardPost => {
+                crate::cli::hook_guard::run_edit_guard_post();
+                Ok(())
+            }
+            HookCommands::GrepGuard => {
+                crate::cli::hook_guard::run_grep_guard().await;
+                Ok(())
+            }
+            HookCommands::WebGuard => {
+                crate::cli::hook_guard::run_web_guard();
+                Ok(())
+            }
+            HookCommands::SubagentPreamble => {
+                crate::cli::hook_guard::run_subagent_preamble();
+                Ok(())
+            }
         },
     }
 }
@@ -2301,7 +2384,7 @@ pub(crate) fn refresh_codesearch_post_checkout_hook(
         None => {
             return HookRefreshOutcome::Failed(
                 "managed markers present but the region could not be located".to_string(),
-            )
+            );
         }
     };
     if updated == existing {
@@ -2316,6 +2399,8 @@ pub(crate) fn refresh_codesearch_post_checkout_hook(
 
 pub mod claude_hooks;
 pub mod doctor;
+pub mod hook_guard;
+pub mod opencode_hooks;
 pub mod setup;
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use super::test_support::{git_serial_lock, init_git_repo_with_commit};
 use super::*;
+use serial_test::serial;
 use std::io::Write;
 
 /// Canonicalize then normalize a path for use in test assertions.
@@ -99,6 +100,80 @@ fn captures_git_remote_on_register() {
 
     let mut cfg = ReposConfig::default();
     let alias = cfg.register(repo);
+    assert_eq!(
+        cfg.meta(&alias).git_remote.as_deref(),
+        Some("https://example.com/acme/repo.git")
+    );
+}
+
+#[test]
+fn strip_userinfo_variants() {
+    let cases = [
+        (
+            "https://user:pat@example.com/acme/repo.git",
+            "https://example.com/acme/repo.git",
+        ),
+        (
+            "https://pat@example.com/acme/repo.git",
+            "https://example.com/acme/repo.git",
+        ),
+        (
+            "https://example.com/acme/repo.git",
+            "https://example.com/acme/repo.git",
+        ),
+        // '@' inside the path is not a userinfo block.
+        (
+            "https://example.com/o@r/repo.git",
+            "https://example.com/o@r/repo.git",
+        ),
+        // scp-like syntax has no scheme; nothing to strip.
+        (
+            "git@github.com:acme/repo.git",
+            "git@github.com:acme/repo.git",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(strip_userinfo(input), expected, "input: {input}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "same git-subprocess flake profile as captures_git_remote_on_register on Windows"
+)]
+fn register_strips_embedded_credentials() {
+    let _serial = git_serial_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_git_remote(&repo, "https://hunter2pat@example.com/acme/repo.git");
+
+    let mut cfg = ReposConfig::default();
+    let alias = cfg.register(repo);
+    assert_eq!(
+        cfg.meta(&alias).git_remote.as_deref(),
+        Some("https://example.com/acme/repo.git")
+    );
+}
+
+#[test]
+fn reconcile_strips_stored_git_remote_credentials() {
+    // A repos.json written by a pre-fix build can carry the tokenized origin
+    // URL; reconcile must neutralize it on load. Plain dir (no .git) so the
+    // captured remote is None and register itself stays git-flake-free.
+    let _serial = git_serial_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+
+    let mut cfg = ReposConfig::default();
+    let alias = cfg.register(repo.clone());
+    cfg.meta_mut(&alias).git_remote =
+        Some("https://hunter2pat@example.com/acme/repo.git".to_string());
+
+    cfg.reconcile();
+
     assert_eq!(
         cfg.meta(&alias).git_remote.as_deref(),
         Some("https://example.com/acme/repo.git")
@@ -515,29 +590,68 @@ fn is_temp_dir_path_matches_separators_and_case() {
 
 #[test]
 fn has_hidden_component_flags_dotted_components_only() {
-    use std::path::Path;
+    use std::path::PathBuf;
     // Table-driven: every real-world shape the registration sites see.
     // (path, expected) — a hidden component anywhere refuses; plain
     // worktree paths of a registered main deliberately stay indexable.
-    let cases: &[(&str, bool)] = &[
+    //
+    // Paths are built from components, not written as literals: `components()`
+    // is platform-native, so a Windows literal (`C:\…\.tmp\wt`) is a single
+    // filename on Unix (backslash is a legal filename character there) and its
+    // dotted component would never be seen — the exact CI failure this shape
+    // caught. Collecting parts yields the same path on both platforms.
+    fn parts(p: &[&str]) -> PathBuf {
+        p.iter().collect()
+    }
+    let cases: &[(PathBuf, bool)] = &[
         // Scratch checkouts: hidden folder in the path → refuse.
-        (r"C:\Users\u\AppData\Local\Temp\.tmpAXQCLw\wt", true),
-        (r"C:\WorkArea\repo\.worktrees\fix-1", true),
-        (r"/home/u/.opencode/worktrees/wt", true),
-        (r"C:\WorkArea\repo\sub\.hidden\wt", true),
-        // Real checkouts and worktrees: no dotted component → allow.
-        (r"C:\Users\u\source\repos\MyApp", false),
         (
-            r"C:\Users\u\source\repos\MyApp.worktrees\dev-theme-1",
+            parts(&[
+                "C:",
+                "Users",
+                "u",
+                "AppData",
+                "Local",
+                "Temp",
+                ".tmpAXQCLw",
+                "wt",
+            ]),
+            true,
+        ),
+        (
+            parts(&["C:", "WorkArea", "repo", ".worktrees", "fix-1"]),
+            true,
+        ),
+        (parts(&["/home", "u", ".opencode", "worktrees", "wt"]), true),
+        (
+            parts(&["C:", "WorkArea", "repo", "sub", ".hidden", "wt"]),
+            true,
+        ),
+        // Real checkouts and worktrees: no dotted component → allow.
+        (
+            parts(&["C:", "Users", "u", "source", "repos", "MyApp"]),
             false,
         ),
-        (r"/home/u/src/repos/webapp", false),
+        (
+            parts(&[
+                "C:",
+                "Users",
+                "u",
+                "source",
+                "repos",
+                "MyApp.worktrees",
+                "dev-theme-1",
+            ]),
+            false,
+        ),
+        (parts(&["/home", "u", "src", "repos", "webapp"]), false),
     ];
-    for (raw, expected) in cases {
+    for (path, expected) in cases {
         assert_eq!(
-            has_hidden_component(Path::new(raw)),
+            has_hidden_component(path.as_path()),
             *expected,
-            "path {raw}: hidden={expected}"
+            "path {}: hidden={expected}",
+            path.display()
         );
     }
 }
@@ -1454,8 +1568,10 @@ fn captures_git_common_dir_on_register_and_links_worktrees() {
     run(&["worktree", "add", wt.to_str().unwrap(), "-b", "wt-branch"]);
 
     let mut cfg = ReposConfig::default();
-    let main_alias = cfg.register(main.clone());
-    let wt_alias = cfg.register(wt.clone());
+    let (main_alias, wt_alias) =
+        crate::db_discovery::repos::test_support::with_hook_git_env_cleared(|| {
+            (cfg.register(main.clone()), cfg.register(wt.clone()))
+        });
 
     let main_identity = cfg.meta(&main_alias).git_common_dir.clone();
     let wt_identity = cfg.meta(&wt_alias).git_common_dir.clone();
@@ -1829,5 +1945,108 @@ fn tombstone_roundtrip_records_queries_and_clears() {
     assert!(
         tombstone_date("custom").is_none(),
         "cleared alias is no longer tombstoned"
+    );
+}
+
+// ─── Worktree listing (worktree discovery input) ───────────────────────
+
+/// `git worktree list --porcelain -z` shape: NUL-terminated lines, records
+/// separated by an empty line. Paths unquoted (`-z`), bare and prunable
+/// entries dropped, locked kept, detached kept (worktree add fires
+/// post-checkout with flag 1 for detached checkouts too, so discovery must
+/// not filter them either).
+#[test]
+fn parse_worktree_list_matrix() {
+    let main = "worktree C:/x/main\0HEAD aaa\0branch refs/heads/develop\0\0";
+    let wt = "worktree C:/x/wt1\0HEAD bbb\0detached\0\0";
+    let locked = "worktree C:/x/wt2\0HEAD ccc\0branch refs/heads/b\0locked\0\0";
+    let prunable =
+        "worktree C:/x/gone\0HEAD ddd\0branch refs/heads/c\0prunable gitdir file points nowhere\0\0";
+    let bare = "bare\0\0";
+    let input = format!("{main}{wt}{locked}{prunable}{bare}");
+
+    let parsed = parse_worktree_list(&input);
+    assert_eq!(
+        parsed,
+        vec![
+            PathBuf::from("C:/x/main"),
+            PathBuf::from("C:/x/wt1"),
+            PathBuf::from("C:/x/wt2"),
+        ],
+        "main/detached/locked kept, prunable/bare dropped, order preserved"
+    );
+
+    // Truncated output (no terminating blank line) still yields its record.
+    assert_eq!(
+        parse_worktree_list("worktree C:/x/main\0HEAD aaa\0branch refs/heads/d"),
+        vec![PathBuf::from("C:/x/main")],
+        "a record without its trailing blank line must still count"
+    );
+
+    // Truncated INSIDE a prunable record: no path is invented.
+    assert!(
+        parse_worktree_list("worktree C:/x/gone\0HEAD d\0prunable").is_empty(),
+        "a truncated prunable record must not yield its path"
+    );
+
+    assert!(parse_worktree_list("").is_empty(), "no output, no paths");
+}
+
+/// Real-git pin: the listing covers the main tree and every linked worktree,
+/// and a non-git directory answers empty (discovery input, not an error).
+#[test]
+#[serial]
+fn list_worktree_paths_covers_main_and_linked_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    {
+        let _l = git_serial_lock();
+        init_git_repo_with_commit(&main);
+        let wt = tmp.path().join("wt1");
+        let o = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+            &mut std::process::Command::new("git"),
+        )
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
+        .output()
+        .unwrap();
+        assert!(
+            o.status.success(),
+            "worktree add failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+
+        let listed = crate::db_discovery::repos::test_support::with_hook_git_env_cleared(|| {
+            list_worktree_paths(&main)
+        });
+        let listed: Vec<String> = listed.iter().map(|p| canon_norm(p)).collect();
+        assert_eq!(
+            listed,
+            vec![canon_norm(&main), canon_norm(&tmp.path().join("wt1"))],
+            "listing must cover the main tree and the linked worktree, main first"
+        );
+
+        // The listing works from inside a linked worktree too — discovery
+        // iterates registered repos, which are often the worktrees.
+        let from_wt = crate::db_discovery::repos::test_support::with_hook_git_env_cleared(|| {
+            list_worktree_paths(&tmp.path().join("wt1"))
+        });
+        let from_wt: Vec<String> = from_wt.iter().map(|p| canon_norm(p)).collect();
+        assert_eq!(
+            from_wt, listed,
+            "listing from a worktree equals listing from the main"
+        );
+    }
+
+    let plain = tmp.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    assert!(
+        crate::db_discovery::repos::test_support::with_hook_git_env_cleared(
+            || list_worktree_paths(&plain)
+        )
+        .is_empty(),
+        "a non-git directory must answer empty"
     );
 }

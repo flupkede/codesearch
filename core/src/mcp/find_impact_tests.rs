@@ -1198,6 +1198,66 @@ async fn answers_carry_the_symbol_index_status() {
     );
 }
 
+/// The TS install gate rides find_impact answers: while the meta says
+/// `installing`, the answer carries the install-pending warning and the
+/// symbol_index entry reads install-pending — the caller must know the
+/// answer came from the previous index (or none), never read `references:
+/// []` as verified absence while an install is rebuilding the index.
+#[tokio::test]
+#[serial_test::serial]
+async fn find_impact_warns_on_install_pending() {
+    let helper_root = tempfile::tempdir().unwrap();
+    let _guard = make_ts_helper_available(&helper_root);
+    let (service, root) = build_service();
+    std::fs::write(root.path().join("tsconfig.json"), "{}").expect("tsconfig");
+    let db_path = root.path().join(".codesearch.db");
+    // Install gate armed: the meta state a running rebuild wrote.
+    let env = crate::symbols::get_shared_scip_env(&db_path).expect("shared env");
+    let meta = crate::lmdb_registry::create_named_db::<heed::types::Str, heed::types::Str>(
+        &env,
+        crate::constants::SCIP_META_DB_NAME,
+    )
+    .unwrap();
+    let mut wtxn = env.write_txn().expect("wtxn");
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_TYPESCRIPT_INSTALL_STATE_KEY,
+        "installing",
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            symbol_name: Some("NoSuchSymbol".to_string()),
+            language: Some("typescript".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let warnings: Vec<String> = v["warnings"]
+        .as_array()
+        .expect("warnings present on the empty answer")
+        .iter()
+        .map(|w| w.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("dependency install in progress")),
+        "install-pending warning must ride the answer: {out}"
+    );
+    let ts = v["symbol_index"]
+        .as_array()
+        .expect("symbol_index present")
+        .iter()
+        .find(|s| s["language"] == "typescript")
+        .expect("typescript status entry present");
+    assert_eq!(ts["state"], "install-pending", "{out}");
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn clean_resolved_answer_omits_the_warnings_field() {

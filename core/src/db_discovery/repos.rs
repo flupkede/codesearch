@@ -290,6 +290,20 @@ impl ReposConfig {
             self.repo_read_only.remove(&alias);
         }
 
+        // 3c. Credentials must never ride along in repos.json: pre-fix versions
+        //     captured the tokenized origin URL (GHSA-pxrc-5gh7-28qj).
+        for meta in self.repos_meta.values_mut() {
+            if let Some(remote) = &mut meta.git_remote {
+                let stripped = strip_userinfo(remote);
+                if &stripped != remote {
+                    tracing::warn!(
+                        "repos.json: stripped embedded credentials from a recorded git remote"
+                    );
+                    *remote = stripped;
+                }
+            }
+        }
+
         // 4. Prune group members referencing unknown aliases OR unknown remote
         //    peers; drop now-empty groups. A member starting with `@` is a
         //    federation reference to a remote peer (`@cloud`), all others are
@@ -1571,7 +1585,23 @@ pub(crate) fn git_remote_url(path: &Path) -> Option<String> {
     if url.is_empty() {
         None
     } else {
-        Some(url)
+        Some(strip_userinfo(&url))
+    }
+}
+
+/// Credentials must never reach persisted config: `remote.origin.url` may
+/// embed them (`https://user:pat@host/...`) and `repos_meta.git_remote` rides
+/// along in uploaded snapshots (GHSA-pxrc-5gh7-28qj).
+fn strip_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let (scheme, rest) = url.split_at(scheme_end + 3);
+    match rest.find('@') {
+        // Only a userinfo block (no '/' before '@') carries credentials; an
+        // '@' inside the path (https://host/o@r) is left alone.
+        Some(at) if !rest[..at].contains('/') => format!("{scheme}{}", &rest[at + 1..]),
+        _ => url.to_string(),
     }
 }
 
@@ -1671,6 +1701,59 @@ fn git_common_dir_fs_fallback(path: &Path) -> Option<String> {
 fn identity_string(path: &Path) -> String {
     let canonical = safe_canonicalize(path).unwrap_or_else(|_| normalize_user_path(path));
     canonical.to_string_lossy().to_string()
+}
+
+/// Parse `git worktree list --porcelain -z` output into checkout paths.
+///
+/// Records are NUL-terminated lines separated by an empty NUL-terminated
+/// line; `-z` disables path quoting, so paths round-trip verbatim. Bare and
+/// prunable entries name no usable checkout and are dropped; `locked`
+/// worktrees are kept (locked means "do not garbage-collect", not "do not
+/// index"). A record missing its terminating blank line (truncated output)
+/// still yields its path.
+pub(crate) fn parse_worktree_list(output: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut current: Option<PathBuf> = None;
+    let mut skip = false;
+    let flush = |current: &mut Option<PathBuf>, skip: &mut bool, out: &mut Vec<PathBuf>| {
+        if !*skip {
+            if let Some(path) = current.take() {
+                out.push(path);
+            }
+        } else {
+            *current = None;
+            *skip = false;
+        }
+    };
+    for line in output.split('\0') {
+        if line.is_empty() {
+            flush(&mut current, &mut skip, &mut out);
+        } else if let Some(path) = line.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(path));
+        } else if line == "bare" || line.starts_with("prunable") {
+            skip = true;
+        }
+    }
+    flush(&mut current, &mut skip, &mut out);
+    out
+}
+
+/// Checkout paths of every worktree of the repo at `repo` (its main tree
+/// included), via `git worktree list --porcelain -z`. Empty when `repo` is
+/// not a git checkout or git fails — a transient spawn failure just delays
+/// the caller's discovery to its next pass, so unlike
+/// [`git_remote_url`]/[`git_common_dir_for`] there is no retry loop here.
+pub fn list_worktree_paths(repo: &Path) -> Vec<PathBuf> {
+    let output = match std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    parse_worktree_list(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Configured relocation scan depth (`CODESEARCH_RELOCATE_MAX_DEPTH`, default 3).

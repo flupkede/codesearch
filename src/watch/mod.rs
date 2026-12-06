@@ -24,6 +24,28 @@ fn normalize_event_path(path: &Path) -> PathBuf {
     PathBuf::from(normalize_path(path))
 }
 
+/// Test-only watcher over an isolated HOME, so the developer's real global
+/// `.codesearchignore` cannot leak into gate assertions. Shared with the
+/// index-manager tests (the requeue gate is asserted through the same
+/// `is_watchable` a Create event passes).
+#[cfg(test)]
+pub(crate) fn watcher_with_isolated_home(root: PathBuf) -> FileWatcher {
+    let scratch = tempfile::tempdir().unwrap();
+    let bare_home = scratch.path().join("bare-home");
+    let cs_home = scratch.path().join("cs-home");
+    std::fs::create_dir_all(&bare_home).unwrap();
+    std::fs::create_dir_all(&cs_home).unwrap();
+    let _guard = crate::testing::EnvRestore::set(&[
+        (
+            crate::constants::CODESEARCH_HOME_ENV,
+            cs_home.to_str().unwrap(),
+        ),
+        ("HOME", bare_home.to_str().unwrap()),
+        ("USERPROFILE", bare_home.to_str().unwrap()),
+    ]);
+    FileWatcher::new(root)
+}
+
 /// Change information from git HEAD file.
 ///
 /// Contains both the old and new HEAD content and resolved commit hashes when
@@ -58,6 +80,16 @@ pub enum FileEvent {
     Renamed(PathBuf, PathBuf),
 }
 
+/// One parent-directory `.gitignore` matcher. `root_rel` is the
+/// registered root relative to that parent dir, so a candidate built as
+/// `root_rel + <path-relative-to-root>` is expressed relative to the
+/// matcher's own directory — anchored patterns (`/build/`) keep the
+/// meaning git gives them in the file that owns them.
+struct ParentIgnore {
+    root_rel: PathBuf,
+    gi: Gitignore,
+}
+
 /// File watcher for incremental indexing
 ///
 /// Uses notify-debouncer-full for efficient debounced file watching.
@@ -71,6 +103,9 @@ pub struct FileWatcher {
     receiver: Option<Receiver<DebounceEventResult>>,
     /// Compiled .gitignore matcher for the repo root (None if no .gitignore found).
     gitignore: Option<Gitignore>,
+    /// Parent-directory `.gitignore` matchers, topmost first (walker
+    /// `parents(true)` parity for a registered subdirectory of a repo).
+    parent_gitignores: Vec<ParentIgnore>,
     /// Whitelist matcher (.codesearchinclude); None = no whitelist active.
     include_matcher: Option<Gitignore>,
 }
@@ -79,12 +114,14 @@ impl FileWatcher {
     /// Create a new file watcher for the given root directory
     pub fn new(root: PathBuf) -> Self {
         let gitignore = Self::build_gitignore(&root);
+        let parent_gitignores = Self::build_parent_gitignores(&root);
         let include_matcher = crate::file::build_include_matcher(&root);
         Self {
             root,
             debouncer: None,
             receiver: None,
             gitignore,
+            parent_gitignores,
             include_matcher,
         }
     }
@@ -185,6 +222,53 @@ impl FileWatcher {
         }
     }
 
+    /// Parent-directory `.gitignore` matchers for a registered
+    /// subdirectory of a git repo, topmost file first — walker
+    /// `parents(true)` parity: the walker applies the repo's rules to a
+    /// registered subdirectory, so the watcher must too (a blanket
+    /// hidden-dir rule at the repo root gates a tool subdir's `.tmp/`
+    /// that the tool dir's own files never mention). Each matcher is
+    /// built with `Gitignore::new`, which anchors at the file's own
+    /// directory, so a rooted pattern like `/build/` means
+    /// `<that directory>/build/` exactly as git reads it. Empty when the
+    /// registered root is the git root itself or sits outside a repo —
+    /// the walker's `require_git(true)` default applies git rules only
+    /// inside a repository.
+    fn build_parent_gitignores(root: &Path) -> Vec<ParentIgnore> {
+        let mut dirs = Vec::new();
+        let mut found_git_root = false;
+        let mut dir = root.parent();
+        while let Some(d) = dir {
+            if d.join(".gitignore").exists() {
+                dirs.push(d.to_path_buf());
+            }
+            if d.join(".git").exists() {
+                found_git_root = true;
+                break;
+            }
+            dir = d.parent();
+        }
+        // Git rules apply only inside a repository (the walker's
+        // `require_git(true)` default): without a git root above the
+        // registered root, parent .gitignore files are not rules at all.
+        if !found_git_root {
+            return Vec::new();
+        }
+        // `dirs` is nearest-first (walk order); git evaluates shallower
+        // files first with last-match-wins, so emit topmost-first.
+        let mut out = Vec::new();
+        for d in dirs.iter().rev() {
+            let (gi, err) = Gitignore::new(d.join(".gitignore"));
+            if let Some(e) = err {
+                tracing::debug!("Failed to load parent .gitignore {}: {}", d.display(), e);
+                continue;
+            }
+            let root_rel = root.strip_prefix(d).unwrap_or(Path::new("")).to_path_buf();
+            out.push(ParentIgnore { root_rel, gi });
+        }
+        out
+    }
+
     /// Whitelist verdict for one path: included when the path itself or an
     /// ancestor matches an include rule (last match along the component
     /// chain wins, so a `!` rule inside the include file un-includes).
@@ -251,22 +335,42 @@ impl FileWatcher {
     /// Check if a path is matched by .gitignore rules (relative to repo root).
     /// Uses `is_dir=true` so directory patterns like `obj/` match files inside them.
     fn is_gitignored(&self, path: &Path) -> bool {
-        if let Some(ref gi) = self.gitignore {
-            let relative = path.strip_prefix(&self.root).unwrap_or(path);
-            // Check each ancestor component with is_dir=true so that
-            // directory-only patterns (e.g. `obj/`) correctly exclude
-            // files nested inside those directories.
-            let mut current = PathBuf::new();
-            for component in relative.components() {
-                current.push(component);
-                if gi.matched(&current, true).is_ignore() {
-                    return true;
+        if self.gitignore.is_none() && self.parent_gitignores.is_empty() {
+            return false;
+        }
+        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        // Check each ancestor component with is_dir=true so that
+        // directory-only patterns (e.g. `obj/`) correctly exclude
+        // files nested inside those directories. Every matcher votes
+        // on the component expressed relative to its own directory;
+        // git's evaluation order — shallower files first, nearer files
+        // last — makes the LAST non-None verdict win, so a nearer file's
+        // whitelist overrides a shallower ignore.
+        let mut current = PathBuf::new();
+        for component in relative.components() {
+            current.push(component);
+            let mut ignored = false;
+            for pi in &self.parent_gitignores {
+                let mut cand = pi.root_rel.clone();
+                cand.push(&current);
+                match pi.gi.matched(&cand, true) {
+                    ignore::Match::Ignore(_) => ignored = true,
+                    ignore::Match::Whitelist(_) => ignored = false,
+                    ignore::Match::None => {}
                 }
             }
-            false
-        } else {
-            false
+            if let Some(ref gi) = self.gitignore {
+                match gi.matched(&current, true) {
+                    ignore::Match::Ignore(_) => ignored = true,
+                    ignore::Match::Whitelist(_) => ignored = false,
+                    ignore::Match::None => {}
+                }
+            }
+            if ignored {
+                return true;
+            }
         }
+        false
     }
 
     /// Check if a path should be watched.
@@ -277,7 +381,7 @@ impl FileWatcher {
     /// - Not a skip filename suffix (ALWAYS_SKIP_FILENAME_SUFFIXES)
     /// - Not 0 bytes
     /// - Language is indexable (Language::from_path)
-    fn is_watchable(&self, path: &Path) -> bool {
+    pub(crate) fn is_watchable(&self, path: &Path) -> bool {
         if self.is_in_ignored_dir(path) {
             return false;
         }
@@ -488,6 +592,58 @@ pub struct GitHeadWatcher {
     last_head_state: Arc<Mutex<Option<CachedHeadState>>>,
 }
 
+/// Outcome of comparing a freshly read HEAD state against the cached one.
+#[derive(Debug, PartialEq)]
+enum HeadVerdict {
+    NoChange,
+    /// Adopt the new state without reporting — nothing in the tree changed,
+    /// only the reliability of our view of it.
+    Adopt,
+    Report(HeadChange),
+}
+
+/// Pure core of [`GitHeadWatcher::check`], extracted so the resolution-failure
+/// matrix is unit-testable without spawning git.
+///
+/// A failed commit resolution is "unknown", never "changed": `None` flapping
+/// against a cached `Some` under transient git failures (spawn exhaustion,
+/// lock contention while a runner hammers the same repository) reported a
+/// phantom HEAD change on every other poll, and each report triggered a full
+/// incremental refresh — a 40-minute storm during which the text index never
+/// converged and searches silently served pre-refresh content. Only a resolved
+/// commit moving, or a HEAD-content change (which is a real signal even while
+/// resolution fails), is reportable.
+fn classify_head_change(prev: &CachedHeadState, current: &CachedHeadState) -> HeadVerdict {
+    if prev.head_content != current.head_content {
+        return HeadVerdict::Report(HeadChange {
+            old_head: prev.head_content.clone(),
+            new_head: current.head_content.clone(),
+            old_commit: prev.resolved_commit.clone(),
+            new_commit: current.resolved_commit.clone(),
+        });
+    }
+    match (&prev.resolved_commit, &current.resolved_commit) {
+        // Resolution unavailable now: keep the cached state as-is. Dropping a
+        // cached `Some` to `None` here would make the next successful
+        // resolution look like a change.
+        (_, None) => HeadVerdict::NoChange,
+        // First successful resolution for this HEAD content: adopt silently.
+        (None, Some(_)) => HeadVerdict::Adopt,
+        (Some(prev_commit), Some(cur_commit)) => {
+            if prev_commit == cur_commit {
+                HeadVerdict::NoChange
+            } else {
+                HeadVerdict::Report(HeadChange {
+                    old_head: prev.head_content.clone(),
+                    new_head: current.head_content.clone(),
+                    old_commit: prev.resolved_commit.clone(),
+                    new_commit: current.resolved_commit.clone(),
+                })
+            }
+        }
+    }
+}
+
 impl GitHeadWatcher {
     /// Create a new Git HEAD watcher.
     ///
@@ -562,31 +718,31 @@ impl GitHeadWatcher {
         let mut last = self.last_head_state.lock().await;
 
         let result = match &*last {
-            Some(prev)
-                if prev.head_content != current_state.head_content
-                    || prev.resolved_commit != current_state.resolved_commit =>
-            {
-                Some(HeadChange {
-                    old_head: prev.head_content.clone(),
-                    new_head: current_state.head_content.clone(),
-                    old_commit: prev.resolved_commit.clone(),
-                    new_commit: current_state.resolved_commit.clone(),
-                })
-            }
+            Some(prev) => classify_head_change(prev, &current_state),
             None => {
                 // First check — initialize, report no change
                 *last = Some(current_state);
                 return Ok(None);
             }
-            _ => None,
         };
 
-        if result.is_some() {
-            tracing::info!("🔀 Git HEAD changed (branch switch, HEAD moved, or commit advanced)");
-            *last = Some(current_state);
+        match result {
+            HeadVerdict::Report(change) => {
+                tracing::info!(
+                    "🔀 Git HEAD changed (branch switch, HEAD moved, or commit advanced)"
+                );
+                *last = Some(current_state);
+                Ok(Some(change))
+            }
+            HeadVerdict::Adopt => {
+                // Resolution succeeded where the cache holds `None` with the
+                // same HEAD content: the tree did not change, only our view
+                // of it improved. Adopt without reporting.
+                *last = Some(current_state);
+                Ok(None)
+            }
+            HeadVerdict::NoChange => Ok(None),
         }
-
-        Ok(result)
     }
 
     /// Resolve the current commit hash for HEAD.
@@ -699,7 +855,6 @@ mod tests {
         );
     }
     use super::*;
-    use crate::testing::EnvRestore;
     use serial_test::serial;
     use std::fs;
     use std::process::Command;
@@ -744,22 +899,7 @@ mod tests {
     /// pointed at empty temporary directories, so the developer's real global
     /// `.codesearchignore` (from either root) cannot leak into the assertions.
     /// CI has no such file, which is why the ambient dependency went unnoticed.
-    fn watcher_with_isolated_home(root: PathBuf) -> FileWatcher {
-        let scratch = tempdir().unwrap();
-        let bare_home = scratch.path().join("bare-home");
-        let cs_home = scratch.path().join("cs-home");
-        fs::create_dir_all(&bare_home).unwrap();
-        fs::create_dir_all(&cs_home).unwrap();
-        let _guard = EnvRestore::set(&[
-            (
-                crate::constants::CODESEARCH_HOME_ENV,
-                cs_home.to_str().unwrap(),
-            ),
-            ("HOME", bare_home.to_str().unwrap()),
-            ("USERPROFILE", bare_home.to_str().unwrap()),
-        ]);
-        FileWatcher::new(root)
-    }
+    use super::watcher_with_isolated_home;
 
     #[test]
     #[serial]
@@ -828,6 +968,111 @@ mod tests {
         assert!(
             !watcher.is_watchable(&root.join("Directory.Packages.props.bak")),
             ".bak lookalike must not pass the name gate"
+        );
+    }
+
+    /// Parent-repo .gitignore rules gate the watcher of a registered
+    /// subdirectory, mirroring the walker's `parents(true)`: a blanket
+    /// hidden-dir rule at the repo root must exclude a tool subdir's
+    /// `.tmp/` even though the tool dir has no .gitignore of its own
+    /// (the audit/.tmp warn storm — 2100 reads/day).
+    #[test]
+    #[serial]
+    fn parent_gitignore_rules_gate_the_registered_subdir() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let sub = repo.join("tools/audit");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".gitignore"), ".*/\n").unwrap();
+        let scratch = sub.join(".tmp/out.json");
+        fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        fs::write(&scratch, "{}").unwrap();
+
+        let watcher = watcher_with_isolated_home(sub.clone());
+        assert!(watcher.is_gitignored(&scratch));
+        assert!(!watcher.is_watchable(&scratch));
+        // An ordinary code file in the subdir stays watchable.
+        fs::create_dir_all(sub.join("src")).unwrap();
+        fs::write(sub.join("src/main.rs"), "fn main() {}").unwrap();
+        assert!(watcher.is_watchable(&sub.join("src/main.rs")));
+    }
+
+    /// A parent rule anchors at the directory that owns the file: a
+    /// repo-root `/genout/` pattern means `<repo>/genout/`, not
+    /// `<registered-root>/genout/` — the subdir's own genout/ dir is
+    /// tracked by git and must stay watchable. (Regression: a single
+    /// builder rooted at the registered root re-anchored parent globs
+    /// and silently gated out tracked files.)
+    #[test]
+    #[serial]
+    fn parent_rules_anchor_at_their_own_directory() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let sub = repo.join("tools/audit");
+        fs::create_dir_all(sub.join("genout")).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".gitignore"), "/genout/\n").unwrap();
+        fs::write(sub.join("genout/main.rs"), "fn main() {}").unwrap();
+
+        let watcher = watcher_with_isolated_home(sub.clone());
+        assert!(
+            !watcher.is_gitignored(&sub.join("genout/main.rs")),
+            "rooted /genout/ belongs to the repo root, not the registered subdir"
+        );
+        assert!(watcher.is_watchable(&sub.join("genout/main.rs")));
+    }
+
+    /// Without a git root above the registered root, parent .gitignore
+    /// files are not rules at all — the walker's `require_git(true)`
+    /// default applies git rules only inside a repository.
+    #[test]
+    #[serial]
+    fn parent_gitignores_need_a_git_root() {
+        let temp = tempdir().unwrap();
+        let plain = temp.path().join("plain");
+        let sub = plain.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        // A .gitignore with NO .git anywhere above it.
+        fs::write(plain.join(".gitignore"), ".*/\n").unwrap();
+        let scratch = sub.join(".tmp/out.json");
+        fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        fs::write(&scratch, "{}").unwrap();
+
+        let watcher = watcher_with_isolated_home(sub.clone());
+        assert!(!watcher.is_gitignored(&scratch));
+        assert!(watcher.is_watchable(&scratch));
+    }
+
+    /// Nearer parent files override shallower ones in both directions
+    /// (git's last-match-wins across files): a whitelist in the nearer
+    /// file un-ignores, an ignore in the nearer file re-ignores.
+    #[test]
+    #[serial]
+    fn parent_rule_precedence_is_last_match_wins() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let mid = repo.join("mid");
+        let sub = mid.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".gitignore"), "scratch/\n!keep/\n").unwrap();
+        fs::write(mid.join(".gitignore"), "!scratch/\nkeep/\n").unwrap();
+        let unignored = sub.join("scratch/x.rs");
+        let reignored = sub.join("keep/x.rs");
+        for p in [&unignored, &reignored] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "fn x() {}").unwrap();
+        }
+
+        let watcher = watcher_with_isolated_home(sub.clone());
+        assert!(
+            !watcher.is_gitignored(&unignored),
+            "nearer whitelist !scratch/ overrides the repo-root ignore"
+        );
+        assert!(
+            watcher.is_gitignored(&reignored),
+            "nearer keep/ overrides the repo-root whitelist"
         );
     }
 
@@ -1008,5 +1253,54 @@ mod tests {
         assert_ne!(change.old_commit, change.new_commit);
         assert!(change.old_commit.is_some());
         assert!(change.new_commit.is_some());
+    }
+
+    #[test]
+    fn head_change_classification_treats_failed_resolution_as_unknown() {
+        use super::{classify_head_change, CachedHeadState, HeadVerdict};
+        let state = |content: &str, commit: Option<&str>| CachedHeadState {
+            head_content: content.to_string(),
+            resolved_commit: commit.map(str::to_string),
+        };
+        let same = "ref: refs/heads/main\n";
+
+        // Steady state: nothing to report.
+        assert_eq!(
+            classify_head_change(&state(same, Some("a")), &state(same, Some("a"))),
+            HeadVerdict::NoChange
+        );
+
+        // THE STORM: cached Some, resolution transiently fails (None) — must
+        // NOT report. The old equality fired on every None-flap and each
+        // report re-triggered a full refresh that never let the text index
+        // converge.
+        assert_eq!(
+            classify_head_change(&state(same, Some("a")), &state(same, None)),
+            HeadVerdict::NoChange
+        );
+
+        // Recovery: resolution succeeds again, same commit, same content —
+        // adopt the resolved state silently (the old code fired here too,
+        // completing the flap pair).
+        assert_eq!(
+            classify_head_change(&state(same, None), &state(same, Some("a"))),
+            HeadVerdict::Adopt
+        );
+
+        // Commit advanced under the same HEAD content — the real signal.
+        assert!(matches!(
+            classify_head_change(&state(same, Some("a")), &state(same, Some("b"))),
+            HeadVerdict::Report(_)
+        ));
+
+        // HEAD content changed — reportable even while resolution fails
+        // (a branch switch rewrites HEAD regardless of rev-parse health).
+        assert!(matches!(
+            classify_head_change(
+                &state(same, Some("a")),
+                &state("ref: refs/heads/other\n", None)
+            ),
+            HeadVerdict::Report(_)
+        ));
     }
 }
