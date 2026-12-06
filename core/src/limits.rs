@@ -14,6 +14,8 @@
 //! |---|---|---|
 //! | `CODESEARCH_INDEX_JOBS` | `1` | Max concurrent heavy repo jobs per process |
 //! | `CODESEARCH_EMBED_THREADS` | unset (ONNX default = all cores) | ONNX intra-op threads per session |
+//! | `CODESEARCH_DEVICE` | `auto` (GPU with CPU fallback) | `cpu` forces CPU-only; `gpu` warns when no GPU provider is compiled in |
+//! | `CODESEARCH_BATCH_SIZE` | adaptive by model dims | Local ONNX embedding mini-batch; values < 16 fall back to the default |
 //! | `CODESEARCH_EMBED_PAUSE_MS` | `0` | Pause between background embedding mini-batches |
 //! | `CODESEARCH_MIN_FREE_MB` | `0` (off) | Free-memory floor before a job may start |
 //! | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | `0` (off) | Hard cap on chunks held per refresh batch |
@@ -39,6 +41,12 @@ use tokio_util::sync::CancellationToken;
 pub const INDEX_JOBS_ENV: &str = "CODESEARCH_INDEX_JOBS";
 /// ONNX intra-op thread count per embedding session (>= 1; unset = all cores).
 pub const EMBED_THREADS_ENV: &str = "CODESEARCH_EMBED_THREADS";
+/// Embedding device selection: `auto` (default: GPU with CPU fallback), `cpu` or `gpu`.
+pub const EMBED_DEVICE_ENV: &str = "CODESEARCH_DEVICE";
+/// Local ONNX embedding mini-batch size override (>= 16; smaller or invalid
+/// values fall back to the adaptive default — a batch below the floor defeats
+/// batching, and 0 would panic the chunker).
+pub const EMBED_BATCH_SIZE_ENV: &str = "CODESEARCH_BATCH_SIZE";
 /// Milliseconds to pause between background embedding mini-batches.
 pub const EMBED_PAUSE_MS_ENV: &str = "CODESEARCH_EMBED_PAUSE_MS";
 /// Free-memory floor (MB) before a heavy job may start (0 = disabled).
@@ -127,6 +135,48 @@ pub fn index_jobs() -> usize {
 /// on a shared machine.
 pub fn embed_threads() -> Option<usize> {
     env_parsed::<usize>(EMBED_THREADS_ENV).filter(|&n| n >= 1)
+}
+
+/// Explicit local ONNX embedding mini-batch size, or `None` for the adaptive
+/// default. Values below the 16-text batching floor (and unparseable values)
+/// fall back to the default: tiny batches defeat the purpose of batching, and
+/// 0 would panic the chunker.
+pub fn embed_batch_size() -> Option<usize> {
+    env_parsed::<usize>(EMBED_BATCH_SIZE_ENV).filter(|&n| n >= 16)
+}
+
+/// Where local ONNX embedding inference runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedDevice {
+    /// CPU execution provider only.
+    Cpu,
+    /// GPU execution provider (DirectML on Windows), with a CPU fallback
+    /// when the provider is unavailable. Warns when the build has none.
+    Gpu,
+    /// GPU when a provider is compiled in, silent CPU fallback otherwise —
+    /// the default (`CODESEARCH_DEVICE` unset, empty or `auto`).
+    Auto,
+}
+
+/// Parse [`EMBED_DEVICE_ENV`]. Unset (or `auto`) means GPU with CPU fallback —
+/// what every Windows build with the DirectML EP compiled in picks up without
+/// configuration. An unrecognized value is an error, not a silent CPU
+/// fallback: a typo must not look like an offload that never happens.
+pub fn embed_device() -> anyhow::Result<EmbedDevice> {
+    let Ok(value) = std::env::var(EMBED_DEVICE_ENV) else {
+        return Ok(EmbedDevice::Auto);
+    };
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return Ok(EmbedDevice::Auto);
+    }
+    if value.eq_ignore_ascii_case("cpu") {
+        return Ok(EmbedDevice::Cpu);
+    }
+    if value.eq_ignore_ascii_case("gpu") {
+        return Ok(EmbedDevice::Gpu);
+    }
+    anyhow::bail!("Invalid {EMBED_DEVICE_ENV}='{value}'; use cpu, gpu or auto")
 }
 
 /// Duty-cycle pause between background embedding mini-batches.

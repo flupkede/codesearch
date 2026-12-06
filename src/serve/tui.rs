@@ -103,7 +103,6 @@ async fn run_tui_loop(
     let mut table_state = ratatui::widgets::TableState::default();
     table_state.select(Some(0));
     let mut user_quit = false;
-    let tick_interval = Duration::from_millis(500);
     let poll_timeout = Duration::from_millis(100);
 
     // sysinfo System instance — must persist across frames so cpu_usage()
@@ -134,6 +133,16 @@ async fn run_tui_loop(
     // every arrow-key press); the result applies only when its generation
     // still matches, so a superseded request can never clobber a newer one.
     let mut pending_info_gen: Option<u64> = None;
+
+    // Live indexing-progress refresh for an open info overlay: every
+    // PROGRESS_REFRESH_INTERVAL one fresh snapshot is fetched off-loop and
+    // only the overlay's Indexing line is updated in place — the overlay's
+    // other fields stay open-time values, so no dir-walk I/O re-runs.
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        String,
+        Option<crate::index::progress::IndexProgressSnapshot>,
+    )>();
+    let mut progress_watch: Option<ProgressWatch> = None;
 
     // Mounted remote projects (peer-hosted indexes, shown italic). The background
     // task rebuilds these rows from config alone and NEVER polls a peer on a
@@ -312,6 +321,17 @@ async fn run_tui_loop(
                     // guard — the overlay simply appears when the build is
                     // done (the issue allows "pas na korte delay").
                     pending_info_gen = None;
+                    // Arm the live-progress watch HERE, not at keypress: the
+                    // overlay exists from this frame on, so the expiry check
+                    // below keeps the watch (at keypress it would see
+                    // overlay=None and drop it before the build lands).
+                    if let OverlayState::Info { alias, .. } = &result {
+                        progress_watch = Some(ProgressWatch {
+                            alias: alias.clone(),
+                            source: ProgressSource::Local(state.clone()),
+                            next_at: std::time::Instant::now() + PROGRESS_REFRESH_INTERVAL,
+                        });
+                    }
                     overlay = Some(result);
                 } else if matches!(
                     overlay,
@@ -321,6 +341,26 @@ async fn run_tui_loop(
                     overlay = Some(result);
                 }
             }
+        }
+
+        // Live progress refresh: expire the watch when the overlay moved on,
+        // tick while an info overlay is open, apply whatever arrived.
+        let watch_live = match (&progress_watch, overlay.as_ref()) {
+            (Some(w), Some(OverlayState::Info { alias, .. })) => *alias == w.alias,
+            (Some(w), Some(OverlayState::RemoteInfo { alias, .. })) => *alias == w.alias,
+            _ => false,
+        };
+        if !watch_live {
+            progress_watch = None;
+        }
+        if let Some(w) = &mut progress_watch {
+            if std::time::Instant::now() >= w.next_at {
+                w.next_at = std::time::Instant::now() + PROGRESS_REFRESH_INTERVAL;
+                spawn_progress_refresh(w.alias.clone(), w.source.clone(), progress_tx.clone());
+            }
+        }
+        while let Ok((overlay_alias, snap)) = progress_rx.try_recv() {
+            tui_common::apply_progress_update(&mut overlay, &overlay_alias, snap);
         }
 
         // Poll for key events
@@ -393,6 +433,10 @@ async fn run_tui_loop(
                                     doctor_tx.clone(),
                                     doctor_gen,
                                 );
+                                // The live-progress watch is armed when the
+                                // overlay arrives (recv arm above), not here:
+                                // arming before the async build lands would
+                                // be expired immediately.
                             }
                             // Mounted remote project (appended after local rows).
                             // Show federation coordinates immediately, then fetch
@@ -413,11 +457,17 @@ async fn run_tui_loop(
                                     overlay = Some(base.clone());
                                     spawn_remote_info(
                                         base,
-                                        peer,
-                                        remote_alias,
+                                        peer.clone(),
+                                        remote_alias.clone(),
                                         doctor_tx.clone(),
                                         doctor_gen,
                                     );
+                                    progress_watch = Some(ProgressWatch {
+                                        alias: row.alias.clone(),
+                                        source: ProgressSource::Remote { peer, remote_alias },
+                                        next_at: std::time::Instant::now()
+                                            + PROGRESS_REFRESH_INTERVAL,
+                                    });
                                 } else {
                                     // Mount no longer resolves (misconfig, or a config
                                     // reload raced this keypress). No fetch will run, so
@@ -520,6 +570,14 @@ async fn run_tui_loop(
             }
         }
 
+        // The loop body is fully synchronous (sync poll, sync try_recv), so
+        // without an explicit yield the worker never drains its LIFO slot and
+        // every tokio::spawn from the TUI starves — deferred info/doctor
+        // builds and progress refreshes never run. The pre-a7a4a0a 500ms tick
+        // sleep was this yield point in disguise; yield_now keeps the 100ms
+        // key pacing that replaced it.
+        tokio::task::yield_now().await;
+
         if should_quit {
             // User pressed q — signal shutdown to the whole serve process
             user_quit = true;
@@ -530,8 +588,6 @@ async fn run_tui_loop(
         if cancel_token.is_cancelled() {
             break;
         }
-
-        tokio::time::sleep(tick_interval).await;
     }
 
     Ok(user_quit)
@@ -540,6 +596,20 @@ async fn run_tui_loop(
 // ---------------------------------------------------------------------------
 // Data mapping: ServeState → RepoRow
 // ---------------------------------------------------------------------------
+
+/// The table's status vocabulary for one repo: a pass waiting for a heavy-job
+/// slot publishes the `queued` phase — render that as its own "wait" state
+/// instead of an active-looking indexer. Any other live phase, or no live
+/// entry (the sub-second pre-register window, or the label's display hold
+/// just after a pass ends), keeps the underlying label.
+fn status_cell_label<'a>(status: &'a str, live_phase: Option<&str>) -> &'a str {
+    let queued = crate::index::progress::phase_name(crate::index::progress::PHASE_QUEUED);
+    if status == "indexing" && live_phase == Some(queued) {
+        "wait"
+    } else {
+        status
+    }
+}
 
 /// Map internal `repo_statuses_lightweight()` data to the shared `RepoRow` type.
 fn map_repo_rows(
@@ -606,6 +676,10 @@ fn map_repo_rows(
                 super::RepoStateLabel::NoIndex => "no_index",
             }
             .to_string();
+            let live_phase = state
+                .indexing_progress_from(&config, alias)
+                .map(|p| p.phase);
+            let status_str = status_cell_label(&status_str, live_phase.as_deref()).to_string();
 
             let csharp_str = match info.csharp_index {
                 super::CSharpIndexStatus::Ready => "ready",
@@ -1179,6 +1253,15 @@ pub(crate) fn build_info_overlay(alias: &str, state: &Arc<ServeState>) -> Option
         } else {
             "write".to_string()
         };
+    } else if let Some(snap) = state.latest_status_snapshot() {
+        // Unopened store: the snapshot's lock probe explains the missing
+        // live stats — indexing, cold open in progress, externally locked.
+        // A bare "0 chunks" reads as an empty index otherwise.
+        if let Some(r) = snap.projects.iter().find(|r| r.alias == alias) {
+            if let Some(label) = crate::mcp::status_snapshot::lock_status_label(&r.lock_status) {
+                lock = label.to_string();
+            }
+        }
     }
 
     // DB size on disk
@@ -1205,6 +1288,7 @@ pub(crate) fn build_info_overlay(alias: &str, state: &Arc<ServeState>) -> Option
         last_compact,
         symbol_warnings,
         symbol_index,
+        indexing_progress: state.indexing_progress_from(&config, alias),
         copy_feedback: None,
     })
 }
@@ -1349,6 +1433,68 @@ fn spawn_info_overlay(
     });
 }
 
+/// Where a live progress refresh fetches from, captured when the info
+/// overlay opens.
+#[derive(Clone)]
+enum ProgressSource {
+    /// This serve's own in-process registry.
+    Local(Arc<ServeState>),
+    /// A mounted peer: fetch `remote_alias`'s /info from `peer`.
+    Remote {
+        peer: crate::db_discovery::repos::RemotePeer,
+        remote_alias: String,
+    },
+}
+
+/// One open info overlay's live-refresh subscription.
+struct ProgressWatch {
+    /// The overlay alias refresh results are keyed by (the mount alias for
+    /// remote overlays, the peer's own alias inside [`ProgressSource`]).
+    alias: String,
+    source: ProgressSource,
+    next_at: std::time::Instant,
+}
+
+const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Fetch one live indexing-progress snapshot and send it to the UI loop keyed
+/// by `overlay_alias`. Local reads are a registry probe (atomic loads, no
+/// store lock); remote is one GET to the peer. On a remote fetch failure
+/// nothing is sent, so the overlay keeps its last known line instead of
+/// flickering to "idle" on a network hiccup.
+fn spawn_progress_refresh(
+    overlay_alias: String,
+    source: ProgressSource,
+    tx: tokio::sync::mpsc::UnboundedSender<(
+        String,
+        Option<crate::index::progress::IndexProgressSnapshot>,
+    )>,
+) {
+    tokio::spawn(async move {
+        let snap = match &source {
+            ProgressSource::Local(state) => {
+                let config = state.config_snapshot();
+                state.indexing_progress_from(&config, &overlay_alias)
+            }
+            ProgressSource::Remote { peer, remote_alias } => {
+                use crate::federation::{FederationClient, ManagementOutcome};
+                match FederationClient::new() {
+                    Ok(client) => match client.repo_info(peer, remote_alias).await {
+                        ManagementOutcome::Ok(info) => {
+                            info.indexing_progress.map(std::convert::Into::into)
+                        }
+                        _ => return,
+                    },
+                    Err(_) => return,
+                }
+            }
+        };
+        // Unbounded send: sync, infallible in practice (receiver lives as
+        // long as the UI loop).
+        let _ = tx.send((overlay_alias, snap));
+    });
+}
+
 /// Spawn a background task to run doctor diagnostics for the given repo alias.
 /// Sends the result overlay back via `tx` when done, tagged with `gen` so the
 /// receiver can discard results from dismissed or superseded requests.
@@ -1440,6 +1586,7 @@ fn spawn_remote_info(
                     files: info.files,
                     db_size_human: info.db_size_human,
                     model: info.model,
+                    indexing_progress: info.indexing_progress.map(std::convert::Into::into),
                 }),
                 // Peer unreachable / non-2xx / unparseable — surface as unavailable.
                 _ => RemoteStatsState::Unavailable,
@@ -1693,6 +1840,17 @@ pub fn maybe_spawn_tui(
 #[cfg(test)]
 mod family_note_tests {
     use super::*;
+
+    /// The queued-pass rewrite: a live `queued` phase turns the indexer
+    /// label into "wait"; every other combination keeps the underlying label.
+    #[test]
+    fn status_cell_label_shows_wait_only_for_a_queued_pass() {
+        let queued = crate::index::progress::phase_name(crate::index::progress::PHASE_QUEUED);
+        assert_eq!(status_cell_label("indexing", Some(queued)), "wait");
+        assert_eq!(status_cell_label("indexing", Some("embedding")), "indexing");
+        assert_eq!(status_cell_label("indexing", None), "indexing");
+        assert_eq!(status_cell_label("idle", Some(queued)), "idle");
+    }
 
     /// map_repo_rows' family_note wiring: the main-tree row reads
     /// "+ N worktrees", the worktree row "worktree of <main>", an unrelated

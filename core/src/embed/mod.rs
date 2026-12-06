@@ -615,10 +615,10 @@ mod tests {
             ">768-dim models use 64-text mini-batches"
         );
 
-        let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "7")]);
+        let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "96")]);
         assert_eq!(
             FastEmbedder::effective_batch_size(ModelType::EmbeddingGemma300MQ4),
-            7,
+            96,
             "CODESEARCH_BATCH_SIZE must win over the adaptive default"
         );
     }

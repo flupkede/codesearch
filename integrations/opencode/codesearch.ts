@@ -127,6 +127,7 @@ interface CodeSearchSettings {
     initialDelayMs: number
     maxBackoffMs: number
     reconnect: boolean
+    reloadMinIntervalMs: number
     autoStart: boolean
     startCommand: string
   }
@@ -186,7 +187,10 @@ const DEFAULTS: CodeSearchSettings = {
   },
   guidance: { enabled: true, file: "", text: "" },
   guards: {
-    mode: "nudge",
+    // Enforced default (prune, not nudge): a machine that installed the
+    // plugin but never wrote a settings file must not degrade the guard to
+    // prose — that gap left shell grep unguarded there.
+    mode: "prune",
     tools: ["grep", "glob"],
     bash: true,
     rescue: true,
@@ -200,6 +204,7 @@ const DEFAULTS: CodeSearchSettings = {
     initialDelayMs: 60_000,
     maxBackoffMs: 900_000,
     reconnect: true,
+    reloadMinIntervalMs: 300_000,
     autoStart: false,
     startCommand: "codesearch serve --quiet",
   },
@@ -243,7 +248,7 @@ Tool routing:
 Rules:
 - Multi-repo serve mode requires a scope on every call except status: pass project="<alias>" (returned paths are the server's paths; read content via get_chunk, not the local filesystem), or group="<name>" to fan out.
 - Start broad with search, narrow with find/explore, read with get_chunk. Keep compact=true (the default) until you know which chunk you need.
-- The serve hub watches files and refreshes indexes automatically; if a just-made change seems missing, retry the query once before falling back to grep.`
+- The serve hub watches files and refreshes indexes automatically; a query that misses a very recent change is worth one retry, because the watcher may still be reindexing. Separately, the grep guard holds a denied grep while the index settles (up to guards.rebuildWaitMs, and only against a hub that supports ?wait=).`
 
 /** Skill playbook: the same strategy plus worked examples. */
 const SKILL_CONTENT = `${DEFAULT_GUIDANCE}
@@ -254,7 +259,7 @@ Examples:
 - "Add a field to the settings struct" -> find(project=..., symbol="Settings", kind="definition") -> find(project=..., symbol="Settings", kind="usages").
 - Exact syntax like "Vec<T>" or "foo = null" -> search(project=..., mode="literal", regex=true, query="Vec<").
 - "How does this file relate to the rest?" -> explore(project=..., kind="outline", target=<file>) -> explore(kind="similar", target=<chunk_id>).
-- Freshly edited file returning stale hits -> wait a moment, rerun the query; the watcher is reindexing.`
+- Freshly edited file returning stale hits -> the watcher may still be reindexing; retry the query once, then treat a second miss as a miss.`
 
 /* ------------------------------------------------------------------ *
  * Small utilities
@@ -541,7 +546,7 @@ function resolveSettings(ctx: PluginContext): CodeSearchSettings {
     if (Number.isInteger(parsed) && parsed >= 0) settings.guards.rebuildWaitMs = parsed
   }
 
-  if (!["off", "nudge", "prune", "block"].includes(settings.guards.mode)) settings.guards.mode = "nudge"
+  if (!["off", "nudge", "prune", "block"].includes(settings.guards.mode)) settings.guards.mode = "prune"
   if (!["session", "message", "off"].includes(settings.scope.inject)) settings.scope.inject = "session"
   settings.guards.tools = (settings.guards.tools || []).map((t) => String(t).toLowerCase())
 
@@ -1006,13 +1011,17 @@ function buildScopePrelude(scope: ScopeInfo, extra: string[]): string {
  * ------------------------------------------------------------------ */
 
 /**
- * Periodic `/healthz` probe with backoff and optional MCP reload. Exported for
- * `test/unit.ts`; the host consumes the default export only.
+ * Periodic `/healthz` probe with backoff and optional MCP reload. While the
+ * hub is down the reload re-attempts a dead connection; on recovery and while
+ * the hub is healthy it repairs the host-side MCP client, which never retries
+ * after a transport error on its own. Exported for `test/unit.ts`; the host
+ * consumes the default export only.
  */
 export class HealthRunner {
   private timer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private failures = 0
+  private lastReloadAt = 0
   state: "unknown" | "ok" | "down" = "unknown"
   lastError = ""
   private readonly ctx: PluginContext
@@ -1062,6 +1071,9 @@ export class HealthRunner {
     if (before === "down" && this.state === "ok") {
       this.log(`hub recovered at ${this.url}`)
       this.onRecovered()
+      // The MCP connection dies with the serve process, and the host never
+      // retries after a transport error — recovery must reload explicitly.
+      await this.tryReconnect()
     }
     let delay = this.settings.health.intervalMs
     if (this.state === "down") {
@@ -1071,6 +1083,7 @@ export class HealthRunner {
       if (this.settings.health.autoStart && this.failures === 1) await this.tryAutoStart()
     } else {
       this.failures = 0
+      await this.checkMcpServer()
     }
     this.schedule(delay)
   }
@@ -1097,6 +1110,7 @@ export class HealthRunner {
 
   private async tryReconnect(): Promise<void> {
     if (!this.settings.health.reconnect) return
+    this.lastReloadAt = Date.now()
     try {
       if (this.ctx.mcp && typeof this.ctx.mcp.reload === "function") {
         await this.ctx.mcp.reload()
@@ -1105,6 +1119,34 @@ export class HealthRunner {
     } catch (err) {
       this.warn(`MCP reload failed: ${err instanceof Error ? err.message : err}`)
     }
+  }
+
+  /**
+   * While the hub is healthy the `/healthz` probe cannot see a dead MCP
+   * connection (it probes the hub, not the host's MCP client), so a serve
+   * restart that kills the client leaves the tools gone until the session
+   * ends. Detect the configured server reporting "failed" and reload —
+   * rate-limited, and only on positive evidence; disabled/pending/needs_auth
+   * states are not ours to fix and an unreadable list fails open.
+   */
+  private async checkMcpServer(): Promise<void> {
+    // reconnect is the master switch for every reload path; without it the
+    // warn below would fire every tick without ever reloading.
+    if (!this.settings.health.reconnect) return
+    if (!this.ctx.mcp || typeof this.ctx.mcp.list !== "function") return
+    let listed: unknown
+    try {
+      listed = await this.ctx.mcp.list()
+    } catch {
+      return
+    }
+    const data = (listed as Loose)?.data
+    const entries: Loose[] = Array.isArray(data) ? data : Array.isArray(listed) ? (listed as Loose[]) : []
+    const entry = entries.find((s) => isPlainObject(s) && s.name === this.settings.mcpServer)
+    if (!isPlainObject(entry) || entry.status?.status !== "failed") return
+    if (Date.now() - this.lastReloadAt < this.settings.health.reloadMinIntervalMs) return
+    this.warn(`codesearch MCP server reports failed while the hub is healthy; reloading`)
+    await this.tryReconnect()
   }
 
   private async tryAutoStart(): Promise<void> {
@@ -1131,14 +1173,20 @@ export class HealthRunner {
  * ------------------------------------------------------------------ */
 
 /**
- * Wait out a mid-rebuild index before the guard denies a grep. Polls
- * GET /indexing?path=<target> with a short deadline per probe and returns true
- * the moment the repo will answer codesearch queries (settled, unregistered,
- * or a 404 on an older serve without the endpoint); false when the rebuild is
- * still running at `waitMs` — grep is genuinely all you have. `waitMs <= 0`
- * settles immediately, preserving the pre-wait deny behavior. Probe failures
- * and non-404 HTTP errors do not settle: they mean "no fresh signal", so
- * polling continues until the cap (mirrors the Claude grep-guard hook twins).
+ * Wait out a mid-rebuild index before the guard denies a grep.
+ *
+ * One long-poll request to `GET /indexing?path=<target>&wait=<secs>`: the hub
+ * holds it until the repo's markers clear (a Notify fan-out from every index
+ * marker change) and answers with the state at that moment, so there is no
+ * client-side interval poll and nothing to retry. A hub that predates the
+ * parameter answers at once with `indexing` still true and no `waited_ms`,
+ * and only then does this fall back to short probes. Returns true the moment
+ * the repo will answer codesearch queries (settled, unregistered, or a 404 on
+ * an older serve without the endpoint); false when the rebuild is still
+ * running at `waitMs` — grep is genuinely all you have. `waitMs <= 0` settles
+ * immediately, preserving the pre-wait deny behavior. Probe failures and
+ * non-404 HTTP errors do not settle: they mean "no fresh signal", so the wait
+ * continues until the cap (mirrors the Claude grep-guard hook twins).
  * Exported for test/unit.ts.
  */
 export async function waitRebuildSettled(opts: {
@@ -1152,33 +1200,55 @@ export async function waitRebuildSettled(opts: {
   const { base, target, waitMs, pollMs = 3000, token, fetchImpl = fetch } = opts
   if (waitMs <= 0 || !base || !target) return true
   const deadline = Date.now() + waitMs
+  const probeUrl = (waitSecs: number): string =>
+    `${base}/indexing?path=${encodeURIComponent(target)}&wait=${Math.max(0, waitSecs).toFixed(3)}`
+
+  // The whole wait in one request. The abort timer is a backstop for a hub
+  // that holds the connection without ever answering.
+  const held = await probeIndexing(probeUrl(waitMs / 1000), waitMs + 5_000, token, fetchImpl)
+  if (held.settled) return true
+  // `waited_ms` means the hub understood `?wait=`: it held the request for
+  // the full window and the repo is still rebuilding, so probing again would
+  // only burn requests.
+  if (held.heldMillis !== undefined) return false
+
+  // An older hub ignores the parameter. Probe until the cap, as before.
   for (;;) {
-    try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 5000)
-      let settled = false
-      try {
-        const headers: Record<string, string> = {}
-        if (token) headers.authorization = `Bearer ${token}`
-        const res = await fetchImpl(`${base}/indexing?path=${encodeURIComponent(target)}`, {
-          signal: controller.signal,
-          headers,
-        })
-        if (res.status === 404) settled = true
-        else if (res.ok) {
-          const info = (await res.json()) as Loose
-          settled = info?.covered === false || !info?.indexing
-        }
-      } finally {
-        clearTimeout(timer)
-      }
-      if (settled) return true
-    } catch {
-      /* transient probe failure mid-wait: keep polling until the cap */
-    }
     const rest = deadline - Date.now()
     if (rest <= 0) return false
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, rest)))
+    const probe = await probeIndexing(probeUrl(0), 5_000, token, fetchImpl)
+    if (probe.settled) return true
+  }
+}
+
+/**
+ * One `/indexing` read. `settled` is true when the target is outside every
+ * registered repo or the repo is no longer rebuilding; `heldMillis` is set
+ * only when the hub reported how long it held the request, which is how the
+ * caller tells a long-poll hub from one that ignores `?wait=`.
+ */
+async function probeIndexing(
+  url: string,
+  timeoutMs: number,
+  token: string | undefined,
+  fetchImpl: typeof fetch,
+): Promise<{ settled: boolean; heldMillis?: number }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const headers: Record<string, string> = {}
+    if (token) headers.authorization = `Bearer ${token}`
+    const res = await fetchImpl(url, { signal: controller.signal, headers })
+    if (res.status === 404) return { settled: true }
+    if (!res.ok) return { settled: false }
+    const info = (await res.json()) as Loose
+    const heldMillis = typeof info?.waited_ms === "number" ? info.waited_ms : undefined
+    return { settled: info?.covered === false || !info?.indexing, heldMillis }
+  } catch {
+    return { settled: false }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -1914,7 +1984,7 @@ export default {
             const edits = recentEdits(settings.freshness.maxFiles)
             if (edits.length) {
               const shown = edits.map((p) => relativeTo(p, scope.projectPath || directory) || p)
-              extra.push(`- Files edited this session: ${shown.join(", ")}. The serve hub reindexes on write; if a query misses a very recent change, retry it once.`)
+              extra.push(`- Files edited this session: ${shown.join(", ")}. The serve hub reindexes on write; if a query misses one of these, retry it once before concluding it is absent.`)
               editedPaths.clear()
             }
           }
@@ -2040,9 +2110,9 @@ export default {
         const tool = String(event?.tool ?? "").toLowerCase()
         if (tool === "bash" || tool === "shell") {
           // Shell grep is the escape hatch around the native grep/glob guards.
-          // In `nudge` (the default) it runs and the after-hook appends the
-          // one-time tip: the goal is "try codesearch first", not "block grep".
-          // `prune` and `block` still deny it, because allowing the shell
+          // In `nudge` it runs and the after-hook appends the one-time tip:
+          // the goal is "try codesearch first", not "block grep". `prune`
+          // (the default) and `block` deny it, because allowing the shell
           // bypass there would make hiding the native tools pointless.
           // Kill switch: guards.bash=false.
           if (!settings.guards.bash) return

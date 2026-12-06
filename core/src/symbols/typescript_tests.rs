@@ -323,3 +323,220 @@ fn exit_status_text_is_platform_stable() {
     let status = std::os::windows::process::ExitStatusExt::from_raw(3);
     assert_eq!(crate::symbols::exit_status_text(&status), "exit code: 3");
 }
+
+/// The install-pending flag is the persisted meta state, read back through
+/// the trait surface the status composition and find_impact use: true only
+/// while the gate says `installing`, false for ready/failed/absent.
+#[test]
+fn install_pending_reads_the_meta_state() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let indexer = TypeScriptSymbolIndexer::new();
+
+    assert!(
+        !indexer.install_pending(&db),
+        "no meta at all is never pending"
+    );
+
+    indexer
+        .write_install_state(&db, Some("installing"))
+        .unwrap();
+    assert!(indexer.install_pending(&db));
+
+    indexer.write_install_state(&db, Some("ready")).unwrap();
+    assert!(
+        !indexer.install_pending(&db),
+        "a finished install is not pending"
+    );
+
+    indexer.write_install_state(&db, Some("failed")).unwrap();
+    assert!(
+        !indexer.install_pending(&db),
+        "a failed install is not pending"
+    );
+}
+
+/// A fake `bun` on PATH that exits 1 — the deterministic stand-in for a
+/// failing install (network down, registry auth, cache corruption). The
+/// gate spawns the real package-manager name, so PATH interception is the
+/// only seam; `cmd /C bun` resolves `.cmd` shims via PATHEXT.
+fn write_failing_bun(dir: &Path) {
+    let (name, script) = if cfg!(windows) {
+        ("bun.cmd", "@echo off\r\nexit /b 1\r\n".to_string())
+    } else {
+        ("bun", "#!/bin/sh\nexit 1\n".to_string())
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// No lockfile → no auto-install (unpredictable what would resolve): the
+/// gate must not attempt an install (no install meta, no node_modules)
+/// and the helper path must still run.
+#[test]
+#[serial_test::serial]
+fn no_lockfile_skips_auto_install() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let helper = write_failing_helper(&helper_bin);
+    let _guard = crate::testing::EnvRestore::set(&[(
+        SCIP_TYPESCRIPT_HELPER_ENV,
+        helper.to_string_lossy().as_ref(),
+    )]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the rebuild completes through the skipped gate");
+
+    let any_key = "scip-typescript npm mypkg 1.0.0 `src/x.ts`/f().";
+    assert_eq!(
+        indexer.lookup_warnings(&db, any_key).len(),
+        1,
+        "the helper path ran — its non-zero-exit warning persisted"
+    );
+    assert_eq!(
+        indexer.read_install_state(&db),
+        None,
+        "no install attempted — no install meta may exist"
+    );
+    assert!(
+        !repo.join("node_modules").exists(),
+        "auto-install must not run without a lockfile"
+    );
+}
+
+/// THE DEGRADE CONTRACT: an install failure is `Ok` with a warning —
+/// never `Err` — the previous index stands untouched, the failed state is
+/// persisted for the status surfaces, and the failure rides the durable
+/// index-warnings channel.
+#[test]
+#[serial_test::serial]
+fn install_failure_degrades_to_stale_but_usable() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let helper = write_failing_helper(&helper_bin);
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_failing_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _guard = crate::testing::EnvRestore::set(&[
+        ("PATH", path_override.as_str()),
+        (
+            SCIP_TYPESCRIPT_HELPER_ENV,
+            helper.to_string_lossy().as_ref(),
+        ),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let summary = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("an install failure must degrade, not fail the rebuild");
+    assert_eq!(summary.symbols_indexed, 0, "nothing was indexed");
+    assert!(
+        summary
+            .index_warnings
+            .iter()
+            .any(|w| w.contains("dependency install failed")),
+        "the failure must travel as an index warning: {:?}",
+        summary.index_warnings
+    );
+    assert_eq!(
+        indexer.read_install_state(&db).as_deref(),
+        Some("failed"),
+        "the failed state must be persisted for the status surfaces"
+    );
+    let any_key = "scip-typescript npm mypkg 1.0.0 `src/x.ts`/f().";
+    assert!(
+        indexer
+            .lookup_warnings(&db, any_key)
+            .iter()
+            .any(|w| w.contains("dependency install failed")),
+        "the failure must ride the durable index-warnings channel"
+    );
+    assert!(
+        !repo.join("node_modules").exists(),
+        "a failed install must not leave node_modules behind"
+    );
+}
+
+/// A run that died between the marker write and the terminal meta write
+/// leaves `installing` behind; the gate is the only writer, so the next
+/// rebuild must reconcile it — otherwise install-pending sticks forever
+/// and every find_impact answer carries the pending warning eternally.
+#[test]
+#[serial_test::serial]
+fn rebuild_reconciles_a_leftover_installing_state() {
+    use std::fs::FileTimes;
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+    std::fs::create_dir(repo.join("node_modules")).unwrap();
+    std::fs::write(repo.join("node_modules").join(".codesearch-install"), b"").unwrap();
+    // Pin the mtimes: the marker must read NEWER than the lockfile so the
+    // gate short-circuits on Ready (the reconcile path, not a reinstall).
+    let stamp = |path: &Path, secs_ago: u64| {
+        let f = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        f.set_times(FileTimes::new().set_modified(past)).unwrap();
+    };
+    stamp(&repo.join("bun.lock"), 100);
+    stamp(&repo.join("node_modules").join(".codesearch-install"), 50);
+
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let helper = write_failing_helper(&helper_bin);
+    let _guard = crate::testing::EnvRestore::set(&[(
+        SCIP_TYPESCRIPT_HELPER_ENV,
+        helper.to_string_lossy().as_ref(),
+    )]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    // Simulate the crash: the gate said installing, the terminal write
+    // never landed.
+    indexer
+        .write_install_state(&db, Some("installing"))
+        .unwrap();
+    assert!(indexer.install_pending(&db));
+
+    indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the rebuild completes through the Ready short-circuit");
+    assert_eq!(
+        indexer.read_install_state(&db).as_deref(),
+        Some("ready"),
+        "the Ready short-circuit must reconcile the leftover installing state"
+    );
+    assert!(!indexer.install_pending(&db), "the pending flag must lift");
+}
