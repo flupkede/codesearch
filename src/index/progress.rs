@@ -157,6 +157,32 @@ pub fn begin(db_path: &Path) -> IndexProgressGuard {
     IndexProgressGuard { key, inner }
 }
 
+/// Register a progress entry for `db_path` only when none is live, in one
+/// atomic step — `None` when an entry already exists. `begin` replaces
+/// whatever is live, which is right for a pass starting its own run; the
+/// permit wait and the batch attach must never clobber an entry another
+/// pass just published, and the lookup-then-begin pair they used left a
+/// window where two concurrent passes could both see an empty registry —
+/// the live pass then lost its visible progress for the rest of its run.
+/// The DashMap entry guard holds the shard lock across the check and the
+/// insert, closing that window.
+pub fn begin_if_absent(db_path: &Path) -> Option<IndexProgressGuard> {
+    let key = key_for(db_path);
+    let inner = IndexProgressRef(Arc::new(IndexProgress {
+        phase: AtomicU8::new(PHASE_SCANNING),
+        files_done: AtomicUsize::new(0),
+        files_total: AtomicUsize::new(0),
+        chunks_done: AtomicUsize::new(0),
+        started: Instant::now(),
+    }));
+    let entry = registry().entry(key.clone());
+    if matches!(&entry, dashmap::mapref::entry::Entry::Occupied(_)) {
+        return None;
+    }
+    entry.or_insert(inner.0.clone());
+    Some(IndexProgressGuard { key, inner })
+}
+
 /// The live progress entry for `db_path`, `None` when no pass is running.
 pub fn lookup(db_path: &Path) -> Option<IndexProgressRef> {
     registry()
@@ -191,6 +217,31 @@ mod tests {
             guard.add_chunks(42);
         }
         assert!(snapshot(&db).is_none(), "Drop must unregister");
+    }
+
+    #[test]
+    fn begin_if_absent_never_replaces_a_live_entry() {
+        let db = tmp_db("if-absent");
+        let live = begin(&db);
+        live.set_files_total(5);
+        assert!(
+            begin_if_absent(&db).is_none(),
+            "a live entry must win the atomic check-and-insert"
+        );
+        let snap = snapshot(&db).expect("live entry untouched");
+        assert_eq!(
+            (snap.files_done, snap.files_total),
+            (0, 5),
+            "the concurrent waiter must not clobber the live pass"
+        );
+        drop(live);
+
+        // Absent registry: inserts, visible, unregistered by its own guard.
+        let db2 = tmp_db("if-absent-fresh");
+        let guard = begin_if_absent(&db2).expect("absent registry must insert");
+        assert!(snapshot(&db2).is_some());
+        drop(guard);
+        assert!(snapshot(&db2).is_none(), "the owned guard must unregister");
     }
 
     #[test]

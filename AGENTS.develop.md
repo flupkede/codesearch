@@ -242,6 +242,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — audit debt fixes: the GPU embedding flag now requires a loadable DirectML runtime (no more GPU caps and GPU log on CPU-fallback hardware), the progress registry's check-and-insert is atomic so concurrent same-repo passes cannot blank each other's live progress, the idle reaper unloads embedding models in a blocking task instead of stalling its Tokio worker, and the Docker warmup ships only the model cache with a header that matches the runtime-stage design.
+
 - **Pending** — audit fixes on the three open findings: snapshot `status(project)` records on the serve dashboard again (routing was the only recorder, the snapshot branch skipped it); the analyzer-strip shape test requires the full analyzer-template shape (`IncludeAssets` naming analyzers + `PrivateAssets=all` — either marker alone strips ordinary libraries); an ungated strip-restore timeout degrades with an honest not-attempted reason instead of starting per-project restores that race the strip restore's obj writes.
 
 - **Pending** — OpenCode plugin guard default flipped from advisory `nudge` to enforced `prune`, and `hooks opencode install` writes a documented settings template when `~/.config/opencode/codesearch.json` is missing — an installed-but-unconfigured plugin no longer leaves grep/glob unguarded; prune still engages only while the hub answers `/healthz` and the repo is registered (fail-open unchanged).

@@ -3,12 +3,12 @@
 # codesearch federation cloud image.
 #
 # Multi-stage:
-#   1. builder   — compile the release binary AND pre-download the fastembed
-#                  model into the image (fast, offline cold starts; no
-#                  HuggingFace dependency at runtime). The warm-up lives here,
-#                  not in a separate stage: ACR's classic builder cannot
+#   1. builder   — compile the release binary
+#   2. runtime   — slim Debian + git + azcopy + the binary, and warm the
+#                  fastembed model cache IN PLACE (fast, offline cold starts;
+#                  no HuggingFace dependency at runtime). The warm-up lives
+#                  here, not in the builder: ACR's classic builder cannot
 #                  reliably COPY --from a chained (FROM builder) stage.
-#   2. runtime   — slim Debian + git + azcopy + the binary + the cached model
 #
 # Runs `docker/entrypoint.sh`, which syncs the source corpus from Azure Blob
 # (SAS URL) into /data and serves it. See docs/federation-cloud-deployment.md.
@@ -103,15 +103,17 @@ COPY --from=builder /out/lib/ /usr/local/lib/
 # forces fastembed to download the default model into ~/.codesearch/models;
 # index-add's decorative U+2795 (➕) output crashes `az acr build`'s cp1252 log
 # streamer, so silence it and HARD-VERIFY the cache populated instead.
-# repos.json (which would bake a stale "/tmp/warm" repo into the image) is
-# removed after; the final chown fixes the root-owned cache.
+# Every other warmup side effect (registry, index db, logs) is removed after —
+# the image ships only the model cache, mirroring the old copy-only-the-model
+# intent; the final chown fixes the root-owned cache.
 RUN set -eux; \
     mkdir -p /tmp/warm; \
     printf '# warmup\nhello world\n' > /tmp/warm/README.md; \
     codesearch index add /tmp/warm > /dev/null 2>&1 || true; \
     test -d /home/app/.codesearch/models && [ -n "$(ls -A /home/app/.codesearch/models)" ] \
         || { echo 'ERROR: warmup did not populate /home/app/.codesearch/models' >&2; exit 1; }; \
-    rm -rf /tmp/warm /home/app/.codesearch/repos.json
+    rm -rf /tmp/warm; \
+    find /home/app/.codesearch -mindepth 1 -maxdepth 1 ! -name models -exec rm -rf {} +
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh \
     && mkdir -p /data \
