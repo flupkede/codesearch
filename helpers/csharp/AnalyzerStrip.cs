@@ -48,17 +48,34 @@ internal static partial class AnalyzerStrip
     /// <summary>
     /// True when a PackageReference's metadata text (its attributes plus the
     /// child-element block — never the package id, which may legitimately
-    /// contain "Analyzers") is provably compiler-consumed only: the
-    /// analyzer-shaped metadata block (<c>PrivateAssets</c> /
-    /// <c>IncludeAssets</c> mentioning analyzers, or <c>PrivateAssets=all</c>).
-    /// A bare CPM-era reference carries no metadata in the csproj and is NOT
-    /// strippable — stripping an unknown compile-time dependency would trade
-    /// a degraded index for CS0246 noise.
+    /// contain "Analyzers") is provably compiler-consumed only: the VS
+    /// analyzer-template shape, an <c>IncludeAssets</c> value mentioning
+    /// analyzers together with <c>PrivateAssets=all</c>. Either marker alone
+    /// is NOT enough — ordinary libraries carry <c>PrivateAssets=all</c> (it
+    /// only stops asset flow to dependents) and may exclude analyzer assets
+    /// by name — so stripping on either alone would remove a compile-time
+    /// dependency and trade a degraded index for CS0246 noise. A bare
+    /// CPM-era reference carries no metadata in the csproj and is NOT
+    /// strippable either.
     /// </summary>
     internal static bool ElementLooksAnalyzerOnly(string elementText) =>
-        elementText.Contains("analyzers", StringComparison.OrdinalIgnoreCase)
-        || System.Text.RegularExpressions.Regex.IsMatch(
-            elementText, @"PrivateAssets\s*=\s*""all""", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        IncludeAssetsMentionAnalyzers().IsMatch(elementText)
+        && PrivateAssetsIsAll().IsMatch(elementText);
+
+    // Attribute form (IncludeAssets="...") and child-element form
+    // (<IncludeAssets>...</IncludeAssets>); the value must name analyzers.
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"(?:IncludeAssets\s*=\s*""|<IncludeAssets>)[^""<]*analyzers",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex IncludeAssetsMentionAnalyzers();
+
+    // Attribute and child-element forms; the value must be exactly "all".
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"(?:PrivateAssets\s*=\s*""|<PrivateAssets>)\s*all\s*(?:""|</PrivateAssets>)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex PrivateAssetsIsAll();
 
     // Self-closing and child-element forms; attrs+body carry everything the
     // classifier may look at (attributes and the metadata block) while the
