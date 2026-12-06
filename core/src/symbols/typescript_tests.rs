@@ -31,18 +31,19 @@ fn populate_ambiguity_fixture(db_path: &Path) -> (String, String, String) {
     let names = crate::lmdb_registry::open_named_db::<Str, Bytes>(&env, SCIP_NAMES_DB_NAME)
         .unwrap()
         .unwrap();
-    // Stored deliberately out of order: resolution must sort.
+    // Stored deliberately out of order: resolution must sort. Keys are
+    // scheme-namespaced, exactly the way the rebuild flow writes them.
     names
         .put(
             &mut wtxn,
-            "add",
+            simple_name_key(SCIP_SCHEME_TYPESCRIPT, "add").as_str(),
             &serialize_keys_v1(&[add2.clone(), add1.clone()]).unwrap(),
         )
         .unwrap();
     names
         .put(
             &mut wtxn,
-            "mul",
+            simple_name_key(SCIP_SCHEME_TYPESCRIPT, "mul").as_str(),
             &serialize_keys_v1(std::slice::from_ref(&mul)).unwrap(),
         )
         .unwrap();

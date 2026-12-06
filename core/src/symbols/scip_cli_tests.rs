@@ -45,7 +45,7 @@ fn populate_ambiguity_fixture(db_path: &Path) -> (String, String, String) {
     let keys = serialize_keys_v1(&[add1.clone(), add2.clone()]).unwrap();
     names.put(&mut wtxn, simple.as_str(), &keys).unwrap();
     let simple = crate::symbols::scip_parse::simple_name_key(SCIP_SCHEME_RUST, "mul");
-    let keys = serialize_keys_v1(&[mul.clone()]).unwrap();
+    let keys = serialize_keys_v1(std::slice::from_ref(&mul)).unwrap();
     names.put(&mut wtxn, simple.as_str(), &keys).unwrap();
     wtxn.commit().unwrap();
 

@@ -441,7 +441,12 @@ fn populate_overload_fixture(db_path: &std::path::Path) {
         &bincode::serde::encode_to_vec(vec![v1.clone(), v2.clone()], bincode::config::legacy())
             .unwrap(),
     );
-    names.put(&mut wtxn, "Validate", &payload).unwrap();
+    // Scheme-namespaced, exactly the way the rebuild flow writes it.
+    let key = crate::symbols::scip_parse::simple_name_key(
+        crate::constants::SCIP_SCHEME_CSHARP,
+        "Validate",
+    );
+    names.put(&mut wtxn, key.as_str(), &payload).unwrap();
     wtxn.commit().unwrap();
 }
 
@@ -690,14 +695,37 @@ fn populate_polyglot_fixture(db_path: &std::path::Path) {
             .put(&mut wtxn, key, &stored_refs_bytes("src/p.cs", "definition"))
             .unwrap();
     }
-    let by_name: [(&str, &[&str]); 3] = [
-        ("CsOnly", &[CS_ONLY_KEY]),
-        ("TsOnly", &[TS_ONLY_KEY]),
-        ("Both", &[CS_BOTH_KEY, CS_BOTH_OVERLOAD_KEY, TS_BOTH_KEY]),
+    let by_name: [(&str, &str, &[&str]); 4] = [
+        (
+            crate::constants::SCIP_SCHEME_CSHARP,
+            "CsOnly",
+            &[CS_ONLY_KEY],
+        ),
+        (
+            crate::constants::SCIP_SCHEME_TYPESCRIPT,
+            "TsOnly",
+            &[TS_ONLY_KEY],
+        ),
+        // The shared name holds each language's own keys under that
+        // language's namespaced entry — the polyglot reality the
+        // scheme-namespaced tables encode.
+        (
+            crate::constants::SCIP_SCHEME_CSHARP,
+            "Both",
+            &[CS_BOTH_KEY, CS_BOTH_OVERLOAD_KEY],
+        ),
+        (
+            crate::constants::SCIP_SCHEME_TYPESCRIPT,
+            "Both",
+            &[TS_BOTH_KEY],
+        ),
     ];
-    for (name, keys) in by_name {
+    for (scheme, name, keys) in by_name {
         // The simple-name payload shares the key-list wire format.
-        names.put(&mut wtxn, name, &warnings_bytes(keys)).unwrap();
+        let key = crate::symbols::scip_parse::simple_name_key(scheme, name);
+        names
+            .put(&mut wtxn, key.as_str(), &warnings_bytes(keys))
+            .unwrap();
     }
     wtxn.commit().unwrap();
 }
@@ -938,6 +966,10 @@ async fn without_language_a_name_not_decided_by_the_indexes_returns_retry_entrie
     let ts_root = tempfile::tempdir().unwrap();
     let _csharp = make_helper_available(&csharp_root);
     let _ts = make_ts_helper_available(&ts_root);
+    // The Rust/Python adapters must not leak into this answer's language
+    // list: pin them unavailable (empty override = not found) so the
+    // assertion stays deterministic on a machine that has rust-analyzer.
+    let _no_rust = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_HELPER_ENV, "")]);
     let (service, project) = build_service();
     populate_polyglot_fixture(&project.path().join(".codesearch.db"));
 
