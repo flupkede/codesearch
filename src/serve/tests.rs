@@ -8449,6 +8449,24 @@ async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
 }
 
 #[tokio::test]
+async fn reaper_sweep_runs_the_unload_and_persist_wiring_on_an_empty_pool() {
+    let (_tmp, _repo_path, bare) = state_with_repo("reapersweep");
+    let state = Arc::new(bare);
+    // Wiring smoke for the reaper's sweep: it reaches the pool's unload
+    // path (nothing loaded here — nothing to remove) and the last-use
+    // persistence, with the ONNX teardown off the async worker. A loaded
+    // model needs the real model cache, which the suite does not download.
+    state.reaper_sweep().await;
+    assert!(
+        state
+            .embedding_pool()
+            .get_if_cached(crate::embed::ModelType::default())
+            .is_none(),
+        "an empty pool must stay empty after a sweep"
+    );
+}
+
+#[tokio::test]
 async fn mcp_status_unknown_project_falls_through_to_routing() {
     // Hermetic config (one registered repo) so the dispatch's
     // config_snapshot() never reads the machine's real repos.json; "ghost"

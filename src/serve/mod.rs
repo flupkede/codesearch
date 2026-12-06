@@ -696,6 +696,43 @@ impl ServeState {
         Arc::clone(&self.embedding_pool)
     }
 
+    /// One idle-reaper sweep: evict idle repos, reap finished index tasks,
+    /// recover readonly fallbacks, spawn compacts, unload embedding models
+    /// idle past their window and persist last-use times. Split from the
+    /// reaper loop so the wiring is directly testable.
+    pub(crate) async fn reaper_sweep(self: &Arc<Self>) {
+        let evicted = self.evict_idle_repos();
+        self.sweep_index_tasks();
+        self.recover_readonly_fallbacks();
+        self.spawn_auto_compacts(&evicted).await;
+        // Free ONNX sessions no query has touched lately; the next query for
+        // an unloaded model reloads on demand. The unload runs on the blocking
+        // pool: dropping an ONNX session can take seconds, and inline on this
+        // async worker it stalled every task scheduled behind the reaper for
+        // the teardown duration.
+        let pool = self.embedding_pool();
+        let unloaded = match tokio::task::spawn_blocking(move || {
+            pool.unload_idle(crate::limits::embed_unload_idle())
+        })
+        .await
+        {
+            Ok(unloaded) => unloaded,
+            Err(e) => {
+                warn!("embedding unload task failed: {e}");
+                Vec::new()
+            }
+        };
+        for model in unloaded {
+            info!(
+                "🧠 Unloaded idle embedding model {model:?} \
+                 (CODESEARCH_EMBED_UNLOAD_IDLE_SECS)"
+            );
+        }
+        // Persist last-use times (unix-ms sidecar) so the next boot's phase-1
+        // warmup orders most-recently-used first.
+        self.persist_access_times();
+    }
+
     /// Attach the serve-wide default embedding model (`codesearch serve --model`).
     ///
     /// Set once at startup, before the state is shared. `None` leaves the
@@ -8662,24 +8699,7 @@ pub async fn run_serve(
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(interval) => {
-                        let evicted = reaper_state.evict_idle_repos();
-                        reaper_state.sweep_index_tasks();
-                        reaper_state.recover_readonly_fallbacks();
-                        reaper_state.spawn_auto_compacts(&evicted).await;
-                        // Free ONNX sessions no query has touched lately; the
-                        // next query for an unloaded model reloads on demand.
-                        let unloaded = reaper_state
-                            .embedding_pool()
-                            .unload_idle(crate::limits::embed_unload_idle());
-                        for model in unloaded {
-                            info!(
-                                "🧠 Unloaded idle embedding model {model:?} \
-                                 (CODESEARCH_EMBED_UNLOAD_IDLE_SECS)"
-                            );
-                        }
-                        // Persist last-use times (unix-ms sidecar) so the next
-                        // boot's phase-1 warmup orders most-recently-used first.
-                        reaper_state.persist_access_times();
+                        reaper_state.reaper_sweep().await;
                         // Dashboard refresh handled by TUI auto-refresh (TTY) or not needed (non-TTY)
                     }
                     _ = reaper_cancel.cancelled() => {

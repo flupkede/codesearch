@@ -398,8 +398,20 @@ impl FastEmbedder {
                 // (discrete) adapter on a hybrid laptop: the iGPU's native
                 // system-memory path suits MiniLM's small batches, while the
                 // dGPU pays PCIe for every spill plus wake-up and compile.
-                eps.push(DirectML::default().build());
-                gpu_active = true;
+                // Pushed only when the DirectML runtime can actually load:
+                // the session decides placement later, and a session whose
+                // DirectML.dll cannot load silently runs on the CPU provider
+                // while GPU_ACTIVE stays true — GPU-sized mini-batches and a
+                // GPU log on hardware that never offloaded.
+                if super::directml_available() {
+                    eps.push(DirectML::default().build());
+                    gpu_active = true;
+                } else {
+                    tracing::info!(
+                        "DirectML runtime not loadable (DirectML.dll beside the binary or in \
+                         the system directory); embedding on the CPU execution provider"
+                    );
+                }
             }
             if !gpu_active && device == crate::limits::EmbedDevice::Gpu {
                 tracing::warn!(

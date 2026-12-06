@@ -686,13 +686,12 @@ impl IndexManager {
         // Only label the wait when no live pass holds the entry: a same-repo
         // pass already embedding must not be relabeled as waiting by a second
         // pass queuing behind the gate (begin() would replace its entry).
-        let queued = if crate::index::progress::lookup(db_path).is_none() {
-            let guard = crate::index::progress::begin(db_path);
-            guard.set_phase(crate::index::progress::PHASE_QUEUED);
-            Some(guard)
-        } else {
-            None
-        };
+        // `begin_if_absent` is the atomic check-and-insert — the lookup-then-
+        // begin pair this replaced left a window where a concurrent publisher
+        // could land between the two statements and leave the live pass
+        // without visible progress for the rest of its run.
+        let queued = crate::index::progress::begin_if_absent(db_path)
+            .inspect(|guard| guard.set_phase(crate::index::progress::PHASE_QUEUED));
         let permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
             crate::limits::JobAcquire::Ready(permit) => permit,
             crate::limits::JobAcquire::Cancelled => {
@@ -1013,12 +1012,23 @@ impl IndexManager {
         // the entry (and owns its lifecycle); the FSW-batch and branch-refresh
         // paths call this directly, so fall back to an owned entry spanning
         // this call. Chunk totals are unknown until each batch has chunked.
-        let existing = crate::index::progress::lookup(db_path);
-        let owned_guard = existing
-            .is_none()
-            .then(|| crate::index::progress::begin(db_path));
-        let progress =
-            existing.unwrap_or_else(|| owned_guard.as_ref().expect("just created").handle());
+        // The loop is panic-free and clobber-free: attach to a live entry,
+        // else claim one atomically (`begin_if_absent`), and when a
+        // concurrent publisher's entry vanishes between those two steps
+        // (its pass ended), simply retry — never an unconditional begin,
+        // which would clobber a pass that just published.
+        let _owned_guard: Option<crate::index::progress::IndexProgressGuard>;
+        let progress = loop {
+            if let Some(p) = crate::index::progress::lookup(db_path) {
+                _owned_guard = None;
+                break p;
+            }
+            if let Some(g) = crate::index::progress::begin_if_absent(db_path) {
+                let handle = g.handle();
+                _owned_guard = Some(g);
+                break handle;
+            }
+        };
         progress.set_phase(crate::index::progress::PHASE_EMBEDDING);
         progress.set_files_total(changed_files.len());
 

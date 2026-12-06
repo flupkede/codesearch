@@ -44,6 +44,14 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **Analyzer-strip restore hardening (audit findings).** The strip-retry shape test now requires the full VS analyzer-template shape — `IncludeAssets` naming analyzers together with `PrivateAssets=all` — instead of accepting either marker alone: ordinary libraries carry `PrivateAssets="all"` (it only stops asset flow to dependents) and may exclude analyzer assets by name, and stripping one traded a NU1101 restore failure for silent CS0246 noise with the diagnostic gone. And an ungated strip-restore timeout no longer falls through to per-project restores: the strip restore keeps writing the same `obj/` assets files, so the fallback raced it — the caller now returns an honest per-project "not attempted" reason, the same contract as the VS-MSBuild timeout arm.
 
+- **The GPU flag now reflects a provider that can actually run.** `GPU_ACTIVE` was set when the DirectML execution provider was pushed onto the provider list, but the session decides placement later — a Windows host whose `DirectML.dll` cannot load silently ran the CPU provider with GPU-sized mini-batches and a GPU log, halving CPU throughput. The provider is now pushed only when the DirectML runtime is loadable from `LoadLibrary`'s search path (beside the binary, then the system directory), with an info log naming the missing runtime.
+
+- **Concurrent same-repo passes can no longer blank each other's progress.** The queued-pass publication and the batch attach checked the live registry and then registered in two separate steps; two overlapping passes could both see an empty registry and the live pass lost its visible progress for the rest of its run. The registry gained an atomic check-and-insert (`begin_if_absent`), and both call sites use it.
+
+- **The idle reaper unloads embedding models off the async worker.** `unload_idle` dropped the ONNX sessions inline on the reaper's Tokio worker, stalling every task scheduled behind it for the teardown duration (seconds per reap); it now runs in a blocking task, and the sweep body is extracted so the wiring is directly testable.
+
+- **The release image ships only the model cache from warmup.** The warmup run's index database survived into the image beside the model cache (inert litter — discovery goes through the removed registry file); the cleanup now strips the whole home cache except `models`, and the stage header no longer describes the builder-stage warmup the recipe replaced.
+
 ## [1.9.0] - 2026-12-02
 
 ### Added
