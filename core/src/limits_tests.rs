@@ -14,6 +14,10 @@ fn clear_env() -> EnvRestore {
         EMBED_PAUSE_MS_ENV,
         MIN_FREE_MB_ENV,
         MAX_CHUNKS_PER_BATCH_ENV,
+        ONNX_ARENA_ENV,
+        EMBED_UNLOAD_IDLE_SECS_ENV,
+        FTS_WRITER_MB_ENV,
+        FTS_MAX_SEGMENTS_ENV,
     ])
 }
 
@@ -36,6 +40,45 @@ fn defaults_are_conservative() {
          last MDB_MAP_FULL retry (serve log 10/11)"
     );
     assert_eq!(DEFAULT_MAX_CHUNKS_PER_BATCH, 4096);
+    assert!(
+        !onnx_arena() && !DEFAULT_ONNX_ARENA,
+        "the ONNX arena defaults OFF — it never returns memory to the OS"
+    );
+    assert_eq!(
+        embed_unload_idle(),
+        Duration::from_secs(DEFAULT_EMBED_UNLOAD_IDLE_SECS),
+        "model unload defaults to 30 idle minutes"
+    );
+    assert_eq!(DEFAULT_EMBED_UNLOAD_IDLE_SECS, 1800);
+    assert_eq!(
+        fts_writer_heap_bytes(),
+        DEFAULT_FTS_WRITER_HEAP_BYTES,
+        "writer heap default must stay today's 50 MB"
+    );
+    assert_eq!(DEFAULT_FTS_WRITER_HEAP_BYTES, 50_000_000);
+    assert_eq!(
+        fts_max_segments(),
+        DEFAULT_FTS_MAX_SEGMENTS,
+        "compaction defaults on at 8 segments"
+    );
+    assert_eq!(DEFAULT_FTS_MAX_SEGMENTS, 8);
+}
+
+/// Below tantivy's floor the heap clamps up; a valid value passes through.
+/// Lower heaps multiply segments/merges (commit 6988f99), so the clamp is
+/// the safety net, not the intent.
+#[test]
+#[serial]
+fn fts_writer_heap_clamps_to_the_tantivy_minimum() {
+    let _env = clear_env();
+    let _low = EnvRestore::set(&[(FTS_WRITER_MB_ENV, "8")]);
+    assert_eq!(
+        fts_writer_heap_bytes(),
+        15_000_000,
+        "8 MB clamps up to tantivy's 15 MB floor"
+    );
+    let _ok = EnvRestore::set(&[(FTS_WRITER_MB_ENV, "64")]);
+    assert_eq!(fts_writer_heap_bytes(), 64_000_000);
 }
 
 /// The chunk cap must stay env-overridable: `0` re-disables it for a machine
@@ -65,6 +108,12 @@ fn env_overrides_parse() {
     assert_eq!(embed_pause(), Duration::from_millis(25));
     assert_eq!(min_free_mb(), 4096);
     assert_eq!(max_chunks_per_batch(), 5000);
+    let _never = EnvRestore::set(&[(EMBED_UNLOAD_IDLE_SECS_ENV, "0")]);
+    assert_eq!(
+        embed_unload_idle(),
+        Duration::ZERO,
+        "0 must disable model unloading"
+    );
 }
 
 #[test]
@@ -90,6 +139,36 @@ fn invalid_values_fall_back() {
         max_chunks_per_batch(),
         DEFAULT_MAX_CHUNKS_PER_BATCH,
         "invalid values fall back to the default cap"
+    );
+}
+
+/// The arena toggle accepts the usual truthy/falsy spellings; unset or a
+/// garbage value falls back to the default so an inherited shell variable
+/// cannot silently flip memory behaviour.
+#[test]
+#[serial]
+fn onnx_arena_parses_on_off_and_falls_back() {
+    let _env = clear_env();
+    assert_eq!(
+        onnx_arena(),
+        DEFAULT_ONNX_ARENA,
+        "unset must fall back to the default"
+    );
+
+    for on in ["1", "true", "on"] {
+        let _set = EnvRestore::set(&[(ONNX_ARENA_ENV, on)]);
+        assert!(onnx_arena(), "'{on}' must enable the arena");
+    }
+    for off in ["0", "false", "off"] {
+        let _set = EnvRestore::set(&[(ONNX_ARENA_ENV, off)]);
+        assert!(!onnx_arena(), "'{off}' must disable the arena");
+    }
+
+    let _garbage = EnvRestore::set(&[(ONNX_ARENA_ENV, "maybe")]);
+    assert_eq!(
+        onnx_arena(),
+        DEFAULT_ONNX_ARENA,
+        "garbage values must fall back to the default"
     );
 }
 
