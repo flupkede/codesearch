@@ -160,6 +160,8 @@ directml = ["codesearch-core/directml"] # Enable DirectML GPU acceleration (Wind
 load-dynamic = ["codesearch-core/load-dynamic"]
 csharp_helper_integration = []  # Enable integration tests that require the scip-csharp helper binary
 typescript_helper_integration = []  # Enable integration tests that require scip-typescript (npx or CODESEARCH_SCIP_TYPESCRIPT)
+rust_helper_integration = []  # Enable integration tests that require rust-analyzer (PATH or CODESEARCH_SCIP_RUST_ANALYZER)
+python_helper_integration = []  # Enable integration tests that require scip-python (PATH or CODESEARCH_SCIP_PYTHON)
 
 [workspace]
 resolver = "2"

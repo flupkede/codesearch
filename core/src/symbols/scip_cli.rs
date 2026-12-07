@@ -407,14 +407,14 @@ impl SymbolIndexer for ScipCliIndexer {
             let rtxn = env.read_txn()?;
             let mut out = Vec::new();
             if let Some(db) = open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)? {
-                let mut cursor = db.range(
+                let cursor = db.range(
                     &rtxn,
                     &(
                         std::ops::Bound::Included(scheme_prefix.as_str()),
                         std::ops::Bound::Unbounded,
                     ),
                 )?;
-                while let Some(item) = cursor.next() {
+                for item in cursor {
                     let (key, _) = item?;
                     if !key.starts_with(&scheme_prefix) {
                         break;

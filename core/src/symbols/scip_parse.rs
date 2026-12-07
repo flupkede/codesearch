@@ -260,28 +260,28 @@ pub fn indexed_file_key(scheme: &str, file: &str) -> String {
     format!("{} {}", scheme, file)
 }
 
-/// Extract a symbol's simple name from a canonical SCIP key. Rust keys are
-/// space-separated (`rust-analyzer cargo crate 0.1.0 fn().`) while
-/// dot/`#`-joined keys (C#, TypeScript) split on punctuation — both shapes
-/// end in the bare name.
+/// Extract a symbol's simple name from a canonical SCIP key. Every key
+/// shape ends in a whitespace-delimited tail whose bare name is the last
+/// `#`/`.`/`/`-joined segment — with one rust-analyzer quirk: an
+/// inherent-method key packs the impl type in as `impl#[Calculator]add().`,
+/// so the name follows the last `]` (`csharp Ns . V#Validate().` and
+/// `scip-typescript npm pkg 1.0.0 `src/m.ts`/add().` funnel through the
+/// same tail logic).
 pub fn extract_simple_name(scip_symbol: &str) -> String {
-    if scip_symbol.starts_with(crate::constants::SCIP_SCHEME_RUST) {
-        let last = scip_symbol.split_whitespace().last().unwrap_or("");
-        return last
-            .trim_end_matches('.')
-            .trim_end_matches("()")
-            .trim_end_matches('.')
-            .trim_matches('`')
-            .to_string();
-    }
-    let cleaned = scip_symbol
+    let mut tail = scip_symbol
+        .split_whitespace()
+        .last()
+        .unwrap_or(scip_symbol)
         .trim_end_matches('.')
         .trim_end_matches("()")
-        .trim_end_matches('#');
-    let last_segment = cleaned
+        .trim_end_matches('.');
+    if let Some(pos) = tail.rfind(']') {
+        tail = &tail[pos + 1..];
+    }
+    let last_segment = tail
         .rsplit(['#', '.', '/'])
         .find(|s| !s.trim().is_empty())
-        .unwrap_or(cleaned)
+        .unwrap_or(tail)
         .trim();
     last_segment
         .trim_matches('`')

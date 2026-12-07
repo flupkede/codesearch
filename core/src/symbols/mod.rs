@@ -18,10 +18,15 @@ pub mod typescript;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use heed::types::{Bytes, Str};
 use heed::Database;
 use serde::{Deserialize, Serialize};
 
-use crate::lmdb_registry::create_named_db;
+use crate::constants::{
+    LANG_CSHARP, LANG_PYTHON, LANG_RUST, LANG_TYPESCRIPT, SCIP_FILES_DB_NAME, SCIP_SCHEME_CSHARP,
+    SCIP_SCHEME_PYTHON, SCIP_SCHEME_RUST, SCIP_SCHEME_TYPESCRIPT,
+};
+use crate::lmdb_registry::{create_named_db, open_named_db};
 
 // ── Helper rendering ──────────────────────────────────────────────
 
@@ -861,6 +866,48 @@ pub fn symbol_index_status(
         .collect()
 }
 
+/// Which registered SCIP languages have each of `files` in their coverage
+/// table (`scip_files`, key `<scheme> <path>`).
+///
+/// One env + one read txn for the whole batch; per file one `get` per
+/// registered scheme. A file missing from every table answers an empty
+/// language list — the caller grades that file's impact unknown, never a
+/// proven zero, because a symbol the index never saw cannot be distinguished
+/// from a symbol with no callers.
+pub fn scip_coverage(db_path: &Path, files: &[String]) -> Result<Vec<Vec<String>>> {
+    const SCHEMES: [(&str, &str); 4] = [
+        (SCIP_SCHEME_CSHARP, LANG_CSHARP),
+        (SCIP_SCHEME_TYPESCRIPT, LANG_TYPESCRIPT),
+        (SCIP_SCHEME_RUST, LANG_RUST),
+        (SCIP_SCHEME_PYTHON, LANG_PYTHON),
+    ];
+    let Some(env) = get_shared_scip_env(db_path)
+        .ok()
+        .filter(|_| !files.is_empty())
+    else {
+        return Ok(vec![Vec::new(); files.len()]);
+    };
+    let files_db: Option<Database<'static, Str, Bytes>> =
+        open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+    let Some(files_db) = files_db else {
+        return Ok(vec![Vec::new(); files.len()]);
+    };
+    let rtxn = env.read_txn()?;
+    files
+        .iter()
+        .map(|file| {
+            let mut covered = Vec::new();
+            for (scheme, lang) in SCHEMES {
+                let key = scip_parse::indexed_file_key(scheme, file);
+                if files_db.get(&rtxn, key.as_str())?.is_some() {
+                    covered.push(lang.to_string());
+                }
+            }
+            Ok(covered)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,6 +923,41 @@ mod tests {
         let env1 = get_shared_scip_env(&db_path).unwrap();
         let env2 = get_shared_scip_env(&db_path).unwrap();
         assert!(std::sync::Arc::ptr_eq(&env1, &env2));
+    }
+
+    /// The coverage read answers per file exactly the languages whose
+    /// scheme-prefixed key sits in `scip_files`; an unknown file and an
+    /// empty request answer empty lists, never an error.
+    #[test]
+    fn scip_coverage_answers_per_language_and_tolerates_unknown_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("codesearch.db");
+        let env = get_shared_scip_env(&db_path).unwrap();
+        let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME).unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        for key in [
+            "csharp src/a.cs",
+            "rust-analyzer src/lib.rs",
+            "rust-analyzer src/other.rs",
+        ] {
+            files_db.put(&mut wtxn, key, &[]).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let out = scip_coverage(
+            &db_path,
+            &[
+                "src/a.cs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/gone.rs".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out[0], vec!["csharp".to_string()]);
+        assert_eq!(out[1], vec!["rust".to_string()]);
+        assert!(out[2].is_empty(), "an uncovered file answers no language");
+
+        assert!(scip_coverage(&db_path, &[]).unwrap().is_empty());
     }
 }
 
