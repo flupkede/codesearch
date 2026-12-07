@@ -8064,17 +8064,37 @@ async fn group_literal_search_relaxed_fallback_covers_partial_term_hits() {
         }
         {
             let mut fts = stores.fts_store.write().await;
-            fts.add_chunk(
-                0,
-                "create package documents quickly",
-                "docs/create.md",
-                None,
-                "Comment",
-            )
-            .expect("fts doc");
-            fts.add_chunk(1, "package", "docs/other.md", None, "Comment")
-                .expect("fts doc");
-            fts.commit().expect("fts commit");
+            // Transient Windows segment race (os error 5, Defender/Search on
+            // a fresh .idx): the commit fails and discards the writer BY
+            // DESIGN — retrying the commit alone would commit nothing, the
+            // docs must be re-added. Fixture-sized redrive of the production
+            // retry_on_transient_fts shape (cf. the uvz-shaped test above).
+            let mut pass = || {
+                fts.add_chunk(
+                    0,
+                    "create package documents quickly",
+                    "docs/create.md",
+                    None,
+                    "Comment",
+                )
+                .and_then(|_| fts.add_chunk(1, "package", "docs/other.md", None, "Comment"))
+                .and_then(|_| fts.commit())
+            };
+            let mut result = pass();
+            for backoff_ms in [100u64, 500, 2000] {
+                match &result {
+                    Err(e)
+                        if crate::fts::FtsStore::is_transient_fts_commit_error(&format!(
+                            "{e:#}"
+                        )) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                        result = pass();
+                    }
+                    _ => break,
+                }
+            }
+            result.expect("fts commit");
         }
         drop(stores);
     }
