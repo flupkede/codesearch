@@ -5745,6 +5745,75 @@ async fn remotes_handler() -> AxumJson<serde_json::Value> {
 ///
 /// Returns live index stats for a single repo, mirroring the TUI info overlay
 /// (`tui::build_info_overlay`). Used by the remote TUI's `i` key.
+/// Request body for `POST /repos/{alias}/scip-coverage`.
+#[derive(serde::Deserialize)]
+struct ScipCoverageRequest {
+    files: Vec<String>,
+}
+
+/// `POST /repos/{alias}/scip-coverage` — which registered SCIP languages
+/// have each requested file in their coverage table. Read-only (LMDB reads
+/// only), so like /info and /doctor it is NOT in require_admin_auth's
+/// management set. A consumer grading impact uses this to tell "the index
+/// never saw this file" apart from "the index saw it and found no callers" —
+/// an uncovered file must grade unknown, never a proven zero.
+async fn scip_coverage_handler(
+    axum::extract::Path(alias): axum::extract::Path<String>,
+    axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
+    axum::extract::Json(body): axum::extract::Json<ScipCoverageRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+
+    let config = state.config_snapshot();
+    let Some(project_path) = config.resolve(&alias) else {
+        return (
+            StatusCode::NOT_FOUND,
+            AxumJson(json!({
+                "error": format!("unknown repo alias: {}", alias),
+                "status": "error",
+            })),
+        )
+            .into_response();
+    };
+    let db_path = project_path.join(DB_DIR_NAME);
+    let files = body.files;
+    let files_for_rows = files.clone();
+    match tokio::task::spawn_blocking(move || {
+        codesearch_core::symbols::scip_coverage(&db_path, &files)
+    })
+    .await
+    {
+        Ok(Ok(coverage)) => {
+            let rows: Vec<serde_json::Value> = files_for_rows
+                .iter()
+                .zip(&coverage)
+                .map(|(file, covered_by)| json!({ "file": file, "covered_by": covered_by }))
+                .collect();
+            (
+                StatusCode::OK,
+                AxumJson(json!({ "status": "ok", "coverage": rows })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            AxumJson(json!({
+                "error": format!("coverage read failed: {e:#}"),
+                "status": "error",
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            AxumJson(json!({
+                "error": format!("coverage task failed: {e}"),
+                "status": "error",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn info_handler(
     axum::extract::Path(alias): axum::extract::Path<String>,
     axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
@@ -8590,6 +8659,14 @@ pub async fn run_serve(
             axum::routing::post(compact_repo_handler),
         )
         .route("/repos/{alias}/info", axum::routing::get(info_handler))
+        // /scip-coverage is a POST but read-only (coverage-table lookups only),
+        // so like /info and /doctor it is NOT in require_admin_auth's
+        // management set — reachable without the admin key on localhost, and
+        // still protected by require_auth_for_network on network binds.
+        .route(
+            "/repos/{alias}/scip-coverage",
+            axum::routing::post(scip_coverage_handler),
+        )
         // /doctor is a POST but is intentionally read-only (diagnostics only, no
         // --fix path), so like /info and /status it is NOT in require_admin_auth's
         // management set — reachable without the admin key on localhost, and still
