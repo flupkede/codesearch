@@ -1868,6 +1868,7 @@ mod family_note_tests {
             csharp_index: crate::serve::CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: crate::serve::CSharpIndexStatus::None,
+            ..Default::default()
         };
         let repos = vec![
             (main.clone(), info),
@@ -1881,6 +1882,7 @@ mod family_note_tests {
                     csharp_index: crate::serve::CSharpIndexStatus::None,
                     csharp_error: None,
                     typescript_index: crate::serve::CSharpIndexStatus::None,
+                    ..Default::default()
                 },
             ),
             (
@@ -1893,6 +1895,7 @@ mod family_note_tests {
                     csharp_index: crate::serve::CSharpIndexStatus::None,
                     csharp_error: None,
                     typescript_index: crate::serve::CSharpIndexStatus::None,
+                    ..Default::default()
                 },
             ),
         ];
@@ -1927,6 +1930,7 @@ mod family_note_tests {
             csharp_index: crate::serve::CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: crate::serve::CSharpIndexStatus::None,
+            ..Default::default()
         };
         // Snapshot order puts the worktree BEFORE its main: the skip branch
         // must hold it back and re-emit it under the main.
@@ -1955,6 +1959,7 @@ mod family_note_tests {
             csharp_index: crate::serve::CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: crate::serve::CSharpIndexStatus::None,
+            ..Default::default()
         };
         // The main is absent from the snapshot (e.g. evicted): the defensive
         // tail still renders the worktree, indented, never dropped.

@@ -1088,6 +1088,12 @@ pub const CSHARP_SCIP_CONCURRENCY_MAX: usize = 4;
 /// A helper-gate wait longer than this is logged at info level.
 pub const CSHARP_HELPER_GATE_SLOW_WAIT_MS: u64 = 1_000;
 
+/// A find_impact call slower than this counts as `slow` in the per-alias
+/// latency tripwire the serve surfaces in `/status` (todo #317): gate
+/// starvation and cold-open storms read as a rising slow-call count instead
+/// of only as a hung audit.
+pub const FIND_IMPACT_SLOW_MS: u64 = 2_000;
+
 /// Parse a raw `CSHARP_SCIP_CONCURRENCY` value: unset or unparseable falls
 /// back to the default; the result is clamped to
 /// `[1, CSHARP_SCIP_CONCURRENCY_MAX]`.

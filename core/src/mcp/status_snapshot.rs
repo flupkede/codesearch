@@ -73,6 +73,17 @@ pub fn lock_status_label(lock_status: &str) -> Option<&'static str> {
     }
 }
 
+/// Snapshot view of the per-alias find_impact latency accumulators
+/// (todo #317 tripwire). `slow_calls` counts calls over
+/// [`crate::constants::FIND_IMPACT_SLOW_MS`].
+#[derive(Debug, Clone, Copy)]
+pub struct FindImpactLatencyInfo {
+    pub calls: u64,
+    pub slow_calls: u64,
+    pub last_ms: u64,
+    pub max_ms: u64,
+}
+
 /// Lightweight repo status derived from DashMap state only (no DB opens).
 pub struct RepoStatusInfo {
     pub status: RepoStateLabel,
@@ -82,6 +93,33 @@ pub struct RepoStatusInfo {
     pub csharp_index: CSharpIndexStatus,
     pub csharp_error: Option<String>,
     pub typescript_index: CSharpIndexStatus,
+    /// find_impact tripwire: `None` until the first recorded call for this
+    /// alias — the key is omitted (not null) in status answers.
+    pub find_impact: Option<FindImpactLatencyInfo>,
+    /// Cold opens of this repo since serve start — the "Opened repo in
+    /// write mode" storm signal from the #317 incident.
+    pub cold_opens: u64,
+    /// Last-known HNSW graph state sampled at cold open: `Some(true)` = the
+    /// graph was NeedBuild when the repo was last opened (the #317 trigger,
+    /// now observable without store locks in the status pass).
+    pub graph_needs_build: Option<bool>,
+}
+
+impl Default for RepoStatusInfo {
+    fn default() -> Self {
+        Self {
+            status: RepoStateLabel::Idle,
+            changes: 0,
+            last_tool_call: None,
+            tool_call_count: 0,
+            csharp_index: CSharpIndexStatus::None,
+            csharp_error: None,
+            typescript_index: CSharpIndexStatus::None,
+            find_impact: None,
+            cold_opens: 0,
+            graph_needs_build: None,
+        }
+    }
 }
 
 /// One computed status pass. Cheap to clone (handlers get an `Arc`).

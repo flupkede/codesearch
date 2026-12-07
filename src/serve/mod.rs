@@ -256,6 +256,37 @@ struct WatcherWindows {
     oldest: Option<Instant>,
 }
 
+/// Per-alias find_impact latency accumulators (todo #317 tripwire).
+/// Relaxed atomics: display-only counters, no ordering requirements.
+pub(crate) struct FindImpactLatency {
+    calls: AtomicU64,
+    slow_calls: AtomicU64,
+    last_ms: AtomicU64,
+    max_ms: AtomicU64,
+}
+
+impl Default for FindImpactLatency {
+    fn default() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            slow_calls: AtomicU64::new(0),
+            last_ms: AtomicU64::new(0),
+            max_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl FindImpactLatency {
+    fn record(&self, ms: u64) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if ms >= crate::constants::FIND_IMPACT_SLOW_MS {
+            self.slow_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_ms.store(ms, Ordering::Relaxed);
+        self.max_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+}
+
 /// A tracked background indexing task.
 ///
 /// `db_path` travels with the entry so the DB directory of a repo that was
@@ -402,11 +433,24 @@ pub(crate) struct ServeState {
     last_tool_call: DashMap<String, (String, std::time::Instant)>,
     /// Per-federated-peer last activity time — the last time a real tool call was
     /// dispatched to that peer (`federated_search` / `federated_project_search` /
-    /// `federated_get_chunk`). Drives the embedded TUI's event-driven refresh:
+    /// federated_get_chunk`). Drives the embedded TUI's event-driven refresh:
     /// when a peer's value advances, the TUI pokes an immediate `/status` poll
     /// of just that peer instead of waiting for the slow baseline poll. This is
     /// federation-only and never touches local-repo activity tracking.
     remote_peer_activity: DashMap<String, std::time::Instant>,
+    /// find_impact tripwire (todo #317): per-alias wall-clock latency of the
+    /// REST mirror, so gate starvation and cold-open storms show in /status
+    /// instead of only as a hung audit. Recorded in
+    /// [`rest_find_impact_handler`] via [`Self::record_find_impact_latency`].
+    find_impact_latency: DashMap<String, FindImpactLatency>,
+    /// Per-alias cold-open count since serve start — the "Opened repo in
+    /// write mode" storm signal (166x in the #317 incident).
+    cold_open_counts: DashMap<String, AtomicU64>,
+    /// Last-known HNSW graph state per alias, sampled at every cold open (the
+    /// `needs_build` probe): `true` = the graph was dirty at open time. Makes
+    /// the #317 NeedBuild trigger observable without store locks in the
+    /// status pass.
+    vector_graph_dirty: DashMap<String, bool>,
     /// Currently active MCP sessions.
     active_sessions: AtomicU64,
     /// Total MCP sessions since serve started.
@@ -564,6 +608,9 @@ impl ServeState {
             repo_changes: DashMap::new(),
             last_tool_call: DashMap::new(),
             remote_peer_activity: DashMap::new(),
+            find_impact_latency: DashMap::new(),
+            cold_open_counts: DashMap::new(),
+            vector_graph_dirty: DashMap::new(),
             active_sessions: AtomicU64::new(0),
             total_sessions: AtomicU64::new(0),
             sysinfo_system: std::sync::Mutex::new(sys),
@@ -3735,7 +3782,15 @@ impl ServeState {
         let db_path = path.join(DB_DIR_NAME);
 
         // Open stores: existence check + write/readonly/conflicted logic.
-        let stores = match self.try_open_stores(alias, &db_path, false, force_readonly, None)? {
+        let opened = self.try_open_stores(alias, &db_path, false, force_readonly, None)?;
+        // Tripwire (#317): reaching here means the repo was not cached, so
+        // this is a real cold open — count it (the incident's 166x "Opened
+        // repo in write mode" storm).
+        self.cold_open_counts
+            .entry(alias.to_string())
+            .or_default()
+            .fetch_add(1, Ordering::Relaxed);
+        let stores = match opened {
             OpenedStores::Readonly(s) => {
                 // Already registered as Readonly; touch and return.
                 self.touch_access(alias);
@@ -3778,6 +3833,12 @@ impl ServeState {
                 }
             }
         };
+
+        // Tripwire (#317): sample the graph state at open time — `true` means
+        // the next build is required, the incident's trigger. Stored, not
+        // probed, so the status pass needs no store locks.
+        self.vector_graph_dirty
+            .insert(alias.to_string(), needs_build);
 
         // Insert-first (todo #317, defect B): publish the freshly opened
         // stores BEFORE the permit wait and the possibly minutes-long HNSW
@@ -4612,6 +4673,16 @@ impl ServeState {
             .or_insert_with(|| AtomicU64::new(1));
     }
 
+    /// Record one find_impact call's caller-visible wall-clock duration for
+    /// the per-alias tripwire (todo #317). `alias` is the requested project
+    /// alias ("unscoped" when the caller did not name one).
+    pub(crate) fn record_find_impact_latency(&self, alias: &str, ms: u64) {
+        self.find_impact_latency
+            .entry(alias.to_string())
+            .or_default()
+            .record(ms);
+    }
+
     /// Most recent real tool-call time across all repos, if any.
     ///
     /// Used by the cloud keep-warm task to decide whether the server is still
@@ -4989,6 +5060,21 @@ impl ServeState {
                     csharp_index,
                     csharp_error,
                     typescript_index,
+                    find_impact: self.find_impact_latency.get(alias).map(|e| {
+                        let f = e.value();
+                        status_snapshot::FindImpactLatencyInfo {
+                            calls: f.calls.load(Ordering::Relaxed),
+                            slow_calls: f.slow_calls.load(Ordering::Relaxed),
+                            last_ms: f.last_ms.load(Ordering::Relaxed),
+                            max_ms: f.max_ms.load(Ordering::Relaxed),
+                        }
+                    }),
+                    cold_opens: self
+                        .cold_open_counts
+                        .get(alias)
+                        .map(|e| e.value().load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    graph_needs_build: self.vector_graph_dirty.get(alias).map(|e| *e.value()),
                 },
             ));
         }
@@ -5694,7 +5780,22 @@ async fn status_handler(
                 "csharp_index": csharp_str,
                 "csharp_error": info.csharp_error,
                 "typescript_index": ts_str,
+                "cold_opens": info.cold_opens,
             });
+            // Tripwire fields (todo #317): omitted (not null) until there is
+            // something to show — find_impact latency after the first call,
+            // graph state after the first cold open.
+            if let Some(fi) = &info.find_impact {
+                entry["find_impact"] = json!({
+                    "calls": fi.calls,
+                    "slow_calls": fi.slow_calls,
+                    "last_ms": fi.last_ms,
+                    "max_ms": fi.max_ms,
+                });
+            }
+            if let Some(dirty) = info.graph_needs_build {
+                entry["graph_needs_build"] = json!(dirty);
+            }
             // Flat annotation, inserted conditionally: `json!` would render a
             // missing main as an explicit `null`.
             if let Some(main) = worktree_of.get(alias.as_str()) {

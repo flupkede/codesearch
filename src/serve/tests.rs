@@ -1025,6 +1025,23 @@ async fn cold_open_publishes_stores_before_the_hnsw_build() {
         !state.is_indexing("testalias"),
         "the ColdOpen marker must be ended once the Write entry is published"
     );
+    assert_eq!(
+        state
+            .cold_open_counts
+            .get("testalias")
+            .map(|e| e.value().load(Ordering::Relaxed))
+            .unwrap_or(0),
+        1,
+        "exactly one cold open must be counted — the storm signal stays flat"
+    );
+    assert_eq!(
+        state
+            .vector_graph_dirty
+            .get("testalias")
+            .map(|e| *e.value()),
+        Some(true),
+        "the needs_build sample from the open must be recorded"
+    );
 }
 
 #[tokio::test]
@@ -5640,6 +5657,46 @@ fn repo_statuses_lightweight_carries_partial_with_detail() {
     );
 }
 
+/// Tripwire (todo #317): recorded find_impact latency, cold-open counts and
+/// the graph-dirty sample must surface in the lightweight status pass —
+/// these are the fields `/status` renders, so a starvation regression is
+/// visible without forensic log analysis.
+#[test]
+fn status_surfaces_find_impact_tripwire_fields() {
+    let (_tmp, _repo_path, bare) = state_with_repo("tripwire");
+    let state = std::sync::Arc::new(bare);
+    state.record_find_impact_latency("tripwire", 120);
+    state.record_find_impact_latency("tripwire", 5_000);
+    state.record_find_impact_latency("tripwire", 60);
+    state
+        .cold_open_counts
+        .entry("tripwire".to_string())
+        .or_default()
+        .fetch_add(166, Ordering::Relaxed);
+    state
+        .vector_graph_dirty
+        .insert("tripwire".to_string(), true);
+
+    let statuses = state.repo_statuses_lightweight();
+    let (_, info) = statuses
+        .iter()
+        .find(|(alias, _)| alias == "tripwire")
+        .expect("tripwire row");
+    let fi = info
+        .find_impact
+        .expect("latency must surface once calls were recorded");
+    assert_eq!(fi.calls, 3);
+    assert_eq!(fi.slow_calls, 1, "only the 5s call counts as slow");
+    assert_eq!(fi.last_ms, 60);
+    assert_eq!(fi.max_ms, 5_000);
+    assert_eq!(info.cold_opens, 166);
+    assert_eq!(
+        info.graph_needs_build,
+        Some(true),
+        "the needs_build sample from the cold open must surface"
+    );
+}
+
 /// Owner-scoped status: a TEXT reindex lights the general `Indexing` label
 /// and never the symbol columns; a SYMBOL marker lights the applicable
 /// language column only and leaves the general label on the repo's resting
@@ -6207,6 +6264,7 @@ fn build_info_overlay_renders_snapshot_lock_state_for_unopened_store() {
                 csharp_index: CSharpIndexStatus::None,
                 csharp_error: None,
                 typescript_index: CSharpIndexStatus::None,
+                ..Default::default()
             },
         )],
         projects: vec![repo_info(lock_status)],
@@ -9079,6 +9137,7 @@ async fn status_annotates_worktree_of_from_family_identity() {
         csharp_index: CSharpIndexStatus::None,
         csharp_error: None,
         typescript_index: CSharpIndexStatus::None,
+        ..Default::default()
     };
     state
         .status_snapshot
