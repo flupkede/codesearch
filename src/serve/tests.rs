@@ -921,6 +921,112 @@ async fn concurrent_cold_opens_share_one_stores_arc() {
     }
 }
 
+/// Pin for todo #317 (defect B): a cold open whose repo needs an HNSW build
+/// must publish its stores in the cache BEFORE waiting for the job permit and
+/// building — a concurrent query is then answered from the persisted graph
+/// instead of cold-opening the repo again (the observed 166x "Opened repo in
+/// write mode" storm). Deterministic: the test holds the single job-slot
+/// permit, so the build can never complete while the assertions run; pre-fix
+/// the cache entry only appears after the build, so the publish assertion
+/// fails while the opener is still parked on the permit.
+#[tokio::test]
+#[serial]
+async fn cold_open_publishes_stores_before_the_hnsw_build() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::limits::INDEX_JOBS_ENV, "1")]);
+    let (_tmp, repo_path, state) = state_with_repo("testalias");
+    let state = std::sync::Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    std::fs::create_dir(&db_path).unwrap();
+    let mut f = std::fs::File::create(db_path.join("metadata.json")).unwrap();
+    write!(f, "{{\"dimensions\":384}}").unwrap();
+    drop(f);
+
+    // Seed chunks without a built graph — the exact needs_build shape of the
+    // incident (chunks committed, arroy graph NeedBuild). Sequential
+    // open-drop-open, same recipe as rebuilds_unindexed_db_with_chunks.
+    {
+        use crate::chunker::{Chunk, ChunkKind};
+        use crate::embed::EmbeddedChunk;
+        let mut vs = crate::vectordb::VectorStore::new(&db_path, 384).unwrap();
+        vs.insert_chunks(vec![EmbeddedChunk::new(
+            Chunk::new(
+                "fn dummy() {}".to_string(),
+                0,
+                1,
+                ChunkKind::Function,
+                "foo.rs".to_string(),
+            ),
+            vec![0.5_f32; 384],
+        )])
+        .unwrap();
+        // Deliberately NO build_index.
+    }
+
+    // Saturate the single-slot gate: the opener must reach its insert-first
+    // publish and then park on the permit.
+    let permit = state.job_gate.acquire().await;
+
+    let s2 = std::sync::Arc::clone(&state);
+    let task = tokio::spawn(async move { s2.get_or_open_stores("testalias", true).await });
+
+    let mut published = false;
+    for _ in 0..500 {
+        if state.repos.get("testalias").is_some() {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        published,
+        "stores must be published in the cache while the HNSW build is still pending"
+    );
+    assert!(
+        !task.is_finished(),
+        "the opener must still be waiting for the job permit (build not done)"
+    );
+    assert!(
+        matches!(
+            state.repos.get("testalias").unwrap().value(),
+            RepoState::Warm { .. }
+        ),
+        "the pre-build publish registers the repo as Warm"
+    );
+
+    // A query arriving mid-build is served from the cache and must NOT
+    // transition Warm → Write (the ColdOpen marker gates the FSW start).
+    let served = state.try_cached_stores("testalias", true);
+    assert!(
+        matches!(served, Some(Ok(_))),
+        "a query during the build must be answered from the cache"
+    );
+    assert!(
+        matches!(
+            state.repos.get("testalias").unwrap().value(),
+            RepoState::Warm { .. }
+        ),
+        "a query during the build must not transition Warm to Write"
+    );
+
+    drop(permit);
+    let res = task.await.unwrap();
+    assert!(
+        res.is_ok(),
+        "the opener must complete once the permit frees up"
+    );
+    assert!(
+        matches!(
+            state.repos.get("testalias").unwrap().value(),
+            RepoState::Write { .. }
+        ),
+        "the touch=true opener must end in Write with FSW"
+    );
+    assert!(
+        !state.is_indexing("testalias"),
+        "the ColdOpen marker must be ended once the Write entry is published"
+    );
+}
+
 #[tokio::test]
 async fn not_found_error_mentions_fix_commands() {
     let tmp = tempfile::tempdir().unwrap();

@@ -239,6 +239,10 @@ pub(crate) enum IndexingOwner {
     Reindex,
     /// Watcher-triggered SCIP symbol rebuild (`trigger_symbol_rebuild`).
     Symbol,
+    /// Cold-open HNSW build inside `get_or_open_stores` (todo #317): guards
+    /// the Warm pre-insert so no concurrent query transitions Warm → Write
+    /// (second FSW) while the opening caller's build is still running.
+    ColdOpen,
 }
 
 /// Per-alias indexing markers: owner → when it last started or renewed.
@@ -3774,6 +3778,34 @@ impl ServeState {
                 }
             }
         };
+
+        // Insert-first (todo #317, defect B): publish the freshly opened
+        // stores BEFORE the permit wait and the possibly minutes-long HNSW
+        // build, so concurrent and retrying callers hit the cache and are
+        // answered from the persisted graph instead of each cold-opening the
+        // repo again (the observed 166x "Opened repo in write mode" storm).
+        // The ColdOpen marker keeps `try_cached_stores` from transitioning
+        // Warm → Write — and so from spawning a second FSW — until our own
+        // FSW setup below has replaced the entry. Mirrors `warmup_repo`,
+        // which registers Warm before its refresh for the same reason.
+        let mut cold_open_marker = false;
+        if needs_build && self.begin_indexing(alias, IndexingOwner::ColdOpen) {
+            cold_open_marker = true;
+            self.repos.insert(
+                alias.to_string(),
+                RepoState::Warm {
+                    stores: Arc::clone(&stores),
+                },
+            );
+            // Reaper clock only — the real touch happens on the return paths
+            // below; see touch_access_cold.
+            self.touch_access_cold(alias);
+            // The cache is populated, so a waiter on the alias open lock
+            // re-checks and hits: holding the guard across the build would
+            // only park it until the bounded-wait error.
+            drop(_open_guard);
+        }
+
         let _job_permit = if needs_build {
             Some(stores.acquire_job_permit().await)
         } else {
@@ -3822,6 +3854,12 @@ impl ServeState {
                 },
             );
             self.touch_access(alias);
+            // End only after the insert: until the entry reflects the final
+            // state, a live marker is what stops a concurrent touch=true
+            // query from transitioning Warm → Write under us.
+            if cold_open_marker {
+                self.end_indexing(alias, IndexingOwner::ColdOpen);
+            }
             return Ok(stores_arc);
         }
 
@@ -3925,6 +3963,11 @@ impl ServeState {
         );
         // touch=true is guaranteed here (fan-out returns early above as Warm).
         self.touch_access(alias);
+        // The entry is Write now: `try_cached_stores` answers from it directly
+        // and no longer needs the marker's Warm-transition guard.
+        if cold_open_marker {
+            self.end_indexing(alias, IndexingOwner::ColdOpen);
+        }
         Ok(stores_arc)
     }
 
