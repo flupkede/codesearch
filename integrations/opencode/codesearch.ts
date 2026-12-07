@@ -1158,7 +1158,7 @@ export class HealthRunner {
         cwd: this.ctx.location?.directory || process.cwd(),
         shell: true,
         detached: true,
-        stdio: "ignore",
+        stdio: "ignore", windowsHide: true,
       })
       child.unref?.()
       this.log(`started: ${this.settings.health.startCommand}`)
@@ -2353,7 +2353,7 @@ export default {
                 cwd: directory || process.cwd(),
                 shell: true,
                 detached: true,
-                stdio: "ignore",
+                stdio: "ignore", windowsHide: true,
               })
               child.unref?.()
               await promptSession(
