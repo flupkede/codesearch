@@ -357,3 +357,86 @@ async fn uncancelled_token_proceeds_through_the_gate() {
     assert!(gate.acquire_or_cancel(&token).await.is_some());
     assert!(gate.acquire_or_cancel(&token).await.is_some());
 }
+
+/// Todo #317, defect E: the reserved interactive slot must let a recently
+/// queried repo's job start while every background slot is held — the
+/// incident's warmup storm must not starve the repo an audit is waiting on.
+#[tokio::test]
+async fn interactive_job_bypasses_a_full_background_queue() {
+    let gate = JobGate::with_config(1, 0);
+    gate.set_interactive_oracle(std::sync::Arc::new(|alias| alias == "audited"));
+    // The warmup storm: the one background slot is held by an idle repo.
+    let _warmup = gate
+        .acquire_for(Some("idle"), &CancellationToken::new())
+        .await;
+
+    let interactive = tokio::time::timeout(
+        Duration::from_millis(500),
+        gate.acquire_for(Some("audited"), &CancellationToken::new()),
+    )
+    .await
+    .expect("an interactive job must not queue behind a full background gate")
+    .expect("uncancelled acquire must grant");
+    drop(interactive);
+    drop(_warmup);
+}
+
+/// The reserve is for interactive jobs only: with every background slot
+/// held, a second background job still waits even though the union
+/// semaphore has the reserved permit free.
+#[tokio::test]
+async fn background_jobs_cannot_take_the_reserved_slot() {
+    let gate = JobGate::with_config(1, 0);
+    let held = gate.acquire().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            gate.acquire_or_cancel(&CancellationToken::new())
+        )
+        .await
+        .is_err(),
+        "a second background job must wait while the only background slot is held"
+    );
+    drop(held);
+}
+
+/// A background waiter cancelled between its two acquisitions must hand
+/// the background slot back — a leaked class slot would permanently shrink
+/// the background budget.
+#[tokio::test]
+async fn cancelled_background_waiter_releases_its_class_slot() {
+    let gate = JobGate::with_config(2, 0);
+    gate.set_interactive_oracle(std::sync::Arc::new(|alias| alias == "hot"));
+    // Three interactive holders fill the union (index_jobs + 1 = 3), so a
+    // background job takes its class slot and then waits on the union.
+    let h1 = gate
+        .acquire_for(Some("hot"), &CancellationToken::new())
+        .await;
+    let h2 = gate
+        .acquire_for(Some("hot"), &CancellationToken::new())
+        .await;
+    let h3 = gate
+        .acquire_for(Some("hot"), &CancellationToken::new())
+        .await;
+    assert!(h1.is_some() && h2.is_some() && h3.is_some());
+
+    let token = CancellationToken::new();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        canceller.cancel();
+    });
+    assert!(
+        gate.acquire_for(Some("idle"), &token).await.is_none(),
+        "the cancelled background waiter must not receive a permit"
+    );
+    drop((h1, h2, h3));
+    // Both background slots must be free again: the cancelled waiter's class
+    // slot was released, not leaked.
+    let a = gate.acquire_or_cancel(&CancellationToken::new()).await;
+    let b = gate.acquire_or_cancel(&CancellationToken::new()).await;
+    assert!(
+        a.is_some() && b.is_some(),
+        "background budget must be intact"
+    );
+}

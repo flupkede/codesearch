@@ -4188,7 +4188,8 @@ impl ServeState {
             Ok(s) => {
                 info!("Opened repo in write mode: {}", alias);
                 Ok(OpenedStores::Write(Arc::new(
-                    s.with_job_gate(Arc::clone(&self.job_gate)),
+                    s.with_job_gate(Arc::clone(&self.job_gate))
+                        .with_alias(alias),
                 )))
             }
             Err(write_err) => {
@@ -4208,7 +4209,10 @@ impl ServeState {
                 match SharedStores::new_readonly(db_path, dims) {
                     Ok(s) => {
                         info!("Opened repo in readonly mode: {}", alias);
-                        let stores_arc = Arc::new(s.with_job_gate(Arc::clone(&self.job_gate)));
+                        let stores_arc = Arc::new(
+                            s.with_job_gate(Arc::clone(&self.job_gate))
+                                .with_alias(alias),
+                        );
                         self.repos.insert(
                             alias.to_string(),
                             RepoState::Readonly {
@@ -8665,6 +8669,25 @@ pub async fn run_serve(
     // it. In particular the embedded TUI must NOT derive a poll cadence from it
     // — it never polls a federated peer on a timer at all.
     let serve_state = Arc::new(ServeState::new(config, None).with_default_model(default_model));
+
+    // Interactive-job classifier (todo #317, defect E): a repo that served a
+    // real tool call within the window classifies its heavy jobs as
+    // interactive, admitting them on the gate's reserved slot instead of
+    // behind a warmup storm. Weak on purpose — the gate is owned by the
+    // state, so a strong reference would be a cycle.
+    {
+        let weak = std::sync::Arc::downgrade(&serve_state);
+        serve_state
+            .job_gate
+            .set_interactive_oracle(std::sync::Arc::new(move |alias| {
+                weak.upgrade().is_some_and(|state| {
+                    state
+                        .last_tool_call
+                        .get(alias)
+                        .is_some_and(|e| e.value().1.elapsed() < crate::limits::INTERACTIVE_WINDOW)
+                })
+            }));
+    }
 
     // Backfill git identities for repos registered before identity capture
     // existed — awaited so the first status/TUI render already sees complete

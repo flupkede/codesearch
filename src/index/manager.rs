@@ -3809,6 +3809,7 @@ mod tests {
             readonly: false,
             changes_count: std::sync::atomic::AtomicU64::new(0),
             job_gate: None,
+            alias: None,
         }
     }
 

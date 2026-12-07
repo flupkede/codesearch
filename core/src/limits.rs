@@ -12,7 +12,7 @@
 //!
 //! | Variable | Default | Meaning |
 //! |---|---|---|
-//! | `CODESEARCH_INDEX_JOBS` | `1` | Max concurrent heavy repo jobs per process |
+//! | `CODESEARCH_INDEX_JOBS` | `1` | Max concurrent heavy *background* repo jobs per process (interactive jobs get one reserved extra slot) |
 //! | `CODESEARCH_EMBED_THREADS` | unset (ONNX default = all cores) | ONNX intra-op threads per session |
 //! | `CODESEARCH_DEVICE` | `auto` (GPU with CPU fallback) | `cpu` forces CPU-only; `gpu` warns when no GPU provider is compiled in |
 //! | `CODESEARCH_BATCH_SIZE` | adaptive by model dims | Local ONNX embedding mini-batch; values < 16 fall back to the default |
@@ -114,6 +114,17 @@ const MEMORY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MEMORY_WAIT_MAX: Duration = Duration::from_secs(30);
 /// Log when a job waited at least this long for a free slot.
 const SLOW_ACQUIRE_LOG_AFTER: Duration = Duration::from_secs(2);
+
+/// How recently a repo must have served a real tool call for its heavy jobs
+/// to classify as interactive (todo #317, defect E): warmup/reaper opens never
+/// stamp `last_tool_call`, so a serve-start warmup storm stays background
+/// class while the repo an audit is actively querying jumps its queue.
+pub const INTERACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Decides whether a repo's heavy jobs count as interactive. Attached by the
+/// serve at startup; `None` (standalone, tests) means every job is background
+/// class — exactly the previous single-queue behaviour.
+pub type InteractiveOracle = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 fn env_parsed<T: std::str::FromStr>(name: &str) -> Option<T> {
     std::env::var(name)
@@ -253,12 +264,26 @@ pub fn available_memory_mb() -> u64 {
 /// A "heavy job" is a whole refresh / reindex / vector-index build pass, not a
 /// single inference or a query. Query embeddings never take this gate, so
 /// interactive search stays responsive while a background job runs.
-#[derive(Debug)]
+///
+/// Two classes share the gate (todo #317, defect E): **background** jobs
+/// (serve-start warmup, idle-repo watcher batches — the incident's 17-repo
+/// queue) are capped at `index_jobs` concurrent runs, exactly as before.
+/// **Interactive** jobs — a repo that served a real tool call within
+/// [`INTERACTIVE_WINDOW`], per the attached [`InteractiveOracle`] — may also
+/// take one reserved extra slot, so the actively-queried repo's refresh never
+/// queues behind a warmup storm. Total concurrency is bounded at
+/// `index_jobs + 1`. (No `Debug`: the oracle is a closure.)
 pub struct JobGate {
+    /// Union of background + the one reserved interactive slot.
     permits: Arc<Semaphore>,
+    /// Background jobs must hold one of these as well — this is what caps
+    /// them at `index_jobs` and leaves the reserve free for interactive jobs.
+    background: Arc<Semaphore>,
     index_jobs: usize,
     min_free_mb: u64,
     memory_wait: Duration,
+    /// Set by the serve after startup; see [`InteractiveOracle`].
+    interactive: std::sync::RwLock<Option<InteractiveOracle>>,
 }
 
 impl JobGate {
@@ -281,16 +306,39 @@ impl JobGate {
     ) -> Arc<Self> {
         let index_jobs = index_jobs.max(1);
         Arc::new(Self {
-            permits: Arc::new(Semaphore::new(index_jobs)),
+            permits: Arc::new(Semaphore::new(index_jobs + 1)),
+            background: Arc::new(Semaphore::new(index_jobs)),
             index_jobs,
             min_free_mb,
             memory_wait,
+            interactive: std::sync::RwLock::new(None),
         })
     }
 
-    /// Number of concurrent job slots this gate allows.
+    /// Number of concurrent job slots this gate allows for background jobs
+    /// (interactive jobs get one reserved extra slot on top).
     pub fn index_jobs(&self) -> usize {
         self.index_jobs
+    }
+
+    /// Attach the interactive classifier (serve startup). Replacing an
+    /// existing oracle is allowed — the serve is the only writer.
+    pub fn set_interactive_oracle(&self, oracle: InteractiveOracle) {
+        if let Ok(mut slot) = self.interactive.write() {
+            *slot = Some(oracle);
+        }
+    }
+
+    /// Whether `alias` classifies as interactive right now. No oracle or no
+    /// alias (standalone processes, tests) means background class.
+    fn is_interactive(&self, alias: Option<&str>) -> bool {
+        let Some(alias) = alias else {
+            return false;
+        };
+        match self.interactive.read() {
+            Ok(guard) => guard.as_ref().is_some_and(|oracle| oracle(alias)),
+            Err(_) => false,
+        }
     }
 
     /// Acquire one job slot, then (when enabled) wait, bounded, for the free
@@ -300,13 +348,19 @@ impl JobGate {
     /// token; this variant waits unbounded because there is nothing to cancel
     /// it with.
     pub async fn acquire(&self) -> JobPermit {
-        self.acquire_or_cancel(&CancellationToken::new())
+        self.acquire_for(None, &CancellationToken::new())
             .await
             .expect("a never-cancelled token can never abort the acquire")
     }
 
-    /// Acquire one job slot, aborting promptly when `cancel` fires while
-    /// queued.
+    /// Cancellation-aware acquisition without a repo alias: background class.
+    pub async fn acquire_or_cancel(&self, cancel: &CancellationToken) -> Option<JobPermit> {
+        self.acquire_for(None, cancel).await
+    }
+
+    /// Cancellation-aware acquisition for a repo alias: interactive class
+    /// when the oracle says the repo was queried recently, background
+    /// otherwise.
     ///
     /// Returns `None` without consuming a slot when the token was already
     /// cancelled or fires before a slot is granted. A job cancelled while
@@ -314,14 +368,38 @@ impl JobGate {
     /// job's `Arc<SharedStores>` (and its LMDB env) alive for the permit
     /// holder's whole run, leaving "locked by another process" / double-open
     /// failures behind with nothing left to release them.
-    pub async fn acquire_or_cancel(&self, cancel: &CancellationToken) -> Option<JobPermit> {
+    pub async fn acquire_for(
+        &self,
+        alias: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Option<JobPermit> {
         let wait_start = Instant::now();
         if cancel.is_cancelled() {
             return None;
         }
+        let interactive = self.is_interactive(alias);
+        // Background jobs take their class slot FIRST: while they wait on
+        // the union semaphore the reserve stays reserved, so an interactive
+        // job arriving later still gets its slot immediately.
+        let background_permit = if interactive {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                permit = self.background.clone().acquire_owned() => {
+                    Some(permit.expect("background semaphore is never closed"))
+                }
+            }
+        };
         let permit = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return None,
+            _ = cancel.cancelled() => {
+                // Release the class slot before aborting: a cancelled
+                // waiter that kept it blocked a live job's admission.
+                drop(background_permit);
+                return None;
+            }
             permit = self.permits.clone().acquire_owned() => {
                 permit.expect("job gate semaphore is never closed")
             }
@@ -329,20 +407,24 @@ impl JobGate {
         let waited = wait_start.elapsed();
         if waited >= SLOW_ACQUIRE_LOG_AFTER {
             tracing::info!(
-                "⏳ Indexing job waited {:.1}s for a free slot ({} slot(s) total; CODESEARCH_INDEX_JOBS)",
+                "⏳ Indexing job waited {:.1}s for a free slot ({} background slot(s) + 1 interactive; {} class; CODESEARCH_INDEX_JOBS)",
                 waited.as_secs_f64(),
-                self.index_jobs
+                self.index_jobs,
+                if interactive { "interactive" } else { "background" },
             );
         }
         if self.min_free_mb > 0 {
             self.wait_for_memory().await;
         }
         // The memory wait above is bounded; a cancellation that lands during
-        // it still wins — release the slot rather than start cancelled work.
+        // it still wins — release the slots rather than start cancelled work.
         if cancel.is_cancelled() {
             return None;
         }
-        Some(JobPermit { _permit: permit })
+        Some(JobPermit {
+            _permit: permit,
+            _background: background_permit,
+        })
     }
 
     async fn wait_for_memory(&self) {
@@ -377,10 +459,12 @@ impl JobGate {
     }
 }
 
-/// Held for the duration of one heavy job; dropping it releases the slot.
+/// Held for the duration of one heavy job; dropping it releases the slot(s).
 #[derive(Debug)]
 pub struct JobPermit {
     _permit: OwnedSemaphorePermit,
+    /// The background-class slot, when this job is background class.
+    _background: Option<OwnedSemaphorePermit>,
 }
 
 /// Cancellation-aware acquisition outcome for a heavy job.
