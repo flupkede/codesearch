@@ -12,7 +12,7 @@
 //!
 //! | Variable | Default | Meaning |
 //! |---|---|---|
-//! | `CODESEARCH_INDEX_JOBS` | `1` | Max concurrent heavy *background* repo jobs per process (interactive jobs get one reserved extra slot) |
+//! | `CODESEARCH_INDEX_JOBS` | `2` | Max concurrent heavy *background* repo jobs per process (interactive jobs get one reserved extra slot) |
 //! | `CODESEARCH_EMBED_THREADS` | unset (ONNX default = all cores) | ONNX intra-op threads per session |
 //! | `CODESEARCH_DEVICE` | `auto` (GPU with CPU fallback) | `cpu` forces CPU-only; `gpu` warns when no GPU provider is compiled in |
 //! | `CODESEARCH_BATCH_SIZE` | adaptive by model dims | Local ONNX embedding mini-batch; values < 16 fall back to the default |
@@ -64,14 +64,17 @@ pub const FTS_WRITER_MB_ENV: &str = "CODESEARCH_FTS_WRITER_MB";
 /// Max FTS segments after which a commit compacts the index (0 = off).
 pub const FTS_MAX_SEGMENTS_ENV: &str = "CODESEARCH_FTS_MAX_SEGMENTS";
 
-/// Default for [`index_jobs`]: strictly one heavy repo job at a time.
+/// Default for [`index_jobs`]: two heavy background repo jobs at a time.
 ///
-/// Embedding is already serialised by the per-model mutex, so running another
-/// repo's refresh concurrently buys little throughput while multiplying peak
-/// memory (each queued job holds its own chunk window) and store-lock
-/// contention. Raise it deliberately, with `CODESEARCH_EMBED_THREADS` set, on
-/// machines with cores and memory to spare.
-pub const DEFAULT_INDEX_JOBS: usize = 1;
+/// Embedding already serialises on the per-model mutex, so a second job
+/// mostly overlaps its CPU-bound phases (chunking, SCIP, HNSW build) with
+/// the other's embedding waits. The interactive reserve slot (todo #317)
+/// keeps the actively-queried repo out of the queue entirely, and the
+/// post-#317 memory work (batch caps, no arena, model reaping) lowered the
+/// per-job footprint enough that one extra concurrent job no longer
+/// multiplies peak memory dangerously. Lower it back to 1 with
+/// `CODESEARCH_INDEX_JOBS=1` on constrained machines.
+pub const DEFAULT_INDEX_JOBS: usize = 2;
 
 const DEFAULT_EMBED_PAUSE_MS: u64 = 0;
 const DEFAULT_MIN_FREE_MB: u64 = 0;

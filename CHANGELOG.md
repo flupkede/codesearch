@@ -32,7 +32,17 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **Queued indexing passes are visible.** A pass waiting for a free heavy-job slot (`CODESEARCH_INDEX_JOBS`) now publishes a `queued` phase, so the TUI table shows `⏳ wait` instead of a misleading `idx`, and `index status` reports `Status: waiting` with the queue age. A live pass of the same repo is never relabeled as waiting.
 
+- **find_impact latency tripwire in `/status` (todo #317).** Per repo: wall-clock latency of the `find_impact` REST mirror (call count, slow calls over 2 s, last/max), the cold-open counter (the "Opened repo in write mode" storm signal), and the HNSW `needs_build` sample recorded at every cold open. Gate starvation and cold-open storms now read as rising numbers on the dashboard instead of requiring forensic serve-log analysis; `find_impact` and `graph_needs_build` keys are omitted until first observation.
+
+- **Interactive reserve slot on the heavy-job gate (todo #317).** Heavy jobs are admitted in two classes: background (serve-start warmup, idle-repo watcher batches; standalone and tests) stays capped at `CODESEARCH_INDEX_JOBS` concurrent runs, while a repo that served a real tool call within the last 5 minutes classifies as interactive and may also take one reserved extra slot — so the repo an audit is actively querying never queues behind a warmup storm (the incident: 17 queued full builds). Total concurrency is bounded at `index_jobs + 1`; a background waiter cancelled mid-acquire hands its class slot back.
+
+### Changed
+
+- **`CODESEARCH_INDEX_JOBS` defaults to 2** (was 1). Embedding already serialises on the per-model mutex, so a second background job mostly overlaps CPU-bound phases with the other's embedding waits; the post-#317 memory work (batch caps, arena off, model reaping) lowered the per-job footprint enough to make the extra concurrent job safe. Set `CODESEARCH_INDEX_JOBS=1` on constrained machines.
+
 ### Fixed
+
+- **Cold-opened stores are published before the HNSW build wait (todo #317).** A cold open whose graph needed a rebuild held the new stores unpublished for the whole build — minutes under a warmup wave — so every query for that repo waited or fell back while the index was actually complete and answerable. The freshly opened stores now enter the registry before the permit wait and the build, pinned by a test asserting the `ColdOpen` marker ends once the `Write` entry is published.
 
 - **Dead-but-registered MCP sessions answer 404 instead of 500 (vendored rmcp).** A session worker that exits on its own leaves its registration behind (only `close_session` unregisters), so the next client request passed the `has_session` check and then failed inside the session send with `SessionServiceTerminated` — a 500 that derails clients instead of sending them into reinitialize. The `SessionManager` trait gained `is_session_gone`, and the streamable-HTTP layer answers that classification with the spec-mandated 404 Not Found on the request, notification and standalone-stream paths.
 

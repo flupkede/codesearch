@@ -789,7 +789,7 @@ them without editing anything:
 
 | Knob | Default | Effect |
 |------|---------|--------|
-| `CODESEARCH_INDEX_JOBS` | `1` | Max repos doing a refresh / reindex / HNSW build at once. Queries never take this slot. |
+| `CODESEARCH_INDEX_JOBS` | `2` | Max repos doing a background refresh / reindex / HNSW build at once. A repo queried in the last 5 minutes gets one reserved extra slot on top, so it never queues behind a warmup storm. Queries never take these slots. |
 | `CODESEARCH_EMBED_THREADS` | unset (all cores) | ONNX intra-op threads per embedding session. |
 | `CODESEARCH_INCREMENTAL_BATCH_SIZE` | `200` | Files read/chunked per refresh batch. |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | `0` (off) | Split a batch early once it reaches this many chunks (a few huge files can produce more memory than many small ones). |
