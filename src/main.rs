@@ -100,3 +100,11 @@ async fn run() -> Result<()> {
     // For short-lived commands, the token is simply unused.
     cli::run(cancel_token).await
 }
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn hermetic_test_env() {
+    // Bins harness twin of the lib ctor in src/lib.rs — without it this
+    // harness's tests scratch into the real %TEMP%.
+    codesearch_core::testing::redirect_test_scratch();
+}
