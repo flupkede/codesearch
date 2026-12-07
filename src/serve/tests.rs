@@ -4105,6 +4105,75 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
     );
 }
 
+/// The lazy-open initial refresh publishes a progress entry but takes no
+/// indexing marker, so `is_indexing` alone misses it: the reaper evicted a
+/// repo whose first refresh was still embedding, and the eviction killed the
+/// refresh's FTS commit with os error 5 (2026-12-06 incident). A live
+/// progress entry for the repo's db must hold the eviction off the same way
+/// a marker does.
+#[tokio::test]
+#[serial]
+async fn idle_reaper_spares_a_repo_with_a_live_progress_entry() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "60")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("lazyrefresh".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("lazyrefresh", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+    state
+        .repos
+        .insert("lazyrefresh".to_string(), RepoState::Warm { stores });
+    let long_ago = || {
+        Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("monotonic clock at least 2 minutes old")
+    };
+    state
+        .last_access
+        .insert("lazyrefresh".to_string(), long_ago());
+
+    // The refresh's published entry (the pass owns the guard while running).
+    let guard = crate::index::progress::begin(&db_path);
+    state.evict_idle_repos();
+    assert!(
+        state.repos.contains_key("lazyrefresh"),
+        "a repo past the idle timeout must not be evicted while its initial refresh runs"
+    );
+    let age = state.last_access.get("lazyrefresh").unwrap().elapsed();
+    assert!(
+        age < Duration::from_secs(60),
+        "a sweep that sees the refresh must restart the idle clock, age was {age:?}"
+    );
+
+    // The pass finished (guard dropped): the restarted clock keeps it safe.
+    drop(guard);
+    state.evict_idle_repos();
+    assert!(
+        state.repos.contains_key("lazyrefresh"),
+        "the first sweep after the refresh must find the repo fresh, not idle"
+    );
+
+    // Control: once the idle period really passes, the reaper still evicts.
+    state
+        .last_access
+        .insert("lazyrefresh".to_string(), long_ago());
+    state.evict_idle_repos();
+    assert!(
+        !state.repos.contains_key("lazyrefresh"),
+        "a repo idle past the timeout with no refresh running must still be evicted"
+    );
+}
+
 /// The model a serve query is embedded with is read from the routed repo's own
 /// index metadata — never assumed to be the hub-wide default.
 ///

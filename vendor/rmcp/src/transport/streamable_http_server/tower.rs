@@ -44,7 +44,8 @@ use crate::{
             mcp_headers,
             server_side_http::{
                 BoxResponse, ServerSseMessage, accepted_response, expect_json,
-                internal_error_response, session_id_required_response, sse_stream_response,
+                internal_error_response, session_id_required_response, session_not_found_response,
+                sse_stream_response,
             },
         },
     },
@@ -2059,10 +2060,7 @@ where
                 .map_err(internal_error_response("restore session"))?;
             if !restored {
                 // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                return Ok(Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                    .expect("valid response"));
+                return Ok(session_not_found_response());
             }
         }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
@@ -2106,7 +2104,13 @@ where
             .session_manager
             .create_standalone_stream(&session_id)
             .await
-            .map_err(internal_error_response("create standalone stream"))?;
+            .map_err(|e| {
+                if M::is_session_gone(&e) {
+                    session_not_found_response()
+                } else {
+                    internal_error_response("create standalone stream")(e)
+                }
+            })?;
         let stream = if let Some(retry) = self.config.sse_retry {
             let priming = if self.session_manager.event_store().is_some() {
                 ServerSseMessage::retry(retry)
@@ -2199,10 +2203,7 @@ where
                         .map_err(internal_error_response("restore session"))?;
                     if !restored {
                         // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                        return Ok(Response::builder()
-                            .status(http::StatusCode::NOT_FOUND)
-                            .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                            .expect("valid response"));
+                        return Ok(session_not_found_response());
                     }
                 }
 
@@ -2235,7 +2236,13 @@ where
                             .session_manager
                             .create_stream(&session_id, message)
                             .await
-                            .map_err(internal_error_response("get session"))?;
+                            .map_err(|e| {
+                                if M::is_session_gone(&e) {
+                                    session_not_found_response()
+                                } else {
+                                    internal_error_response("get session")(e)
+                                }
+                            })?;
                         Ok(sse_stream_response(
                             stream,
                             self.config.sse_keep_alive,
@@ -2249,7 +2256,13 @@ where
                         self.session_manager
                             .accept_message(&session_id, message)
                             .await
-                            .map_err(internal_error_response("accept message"))?;
+                            .map_err(|e| {
+                                if M::is_session_gone(&e) {
+                                    session_not_found_response()
+                                } else {
+                                    internal_error_response("accept message")(e)
+                                }
+                            })?;
                         Ok(accepted_response())
                     }
                 }

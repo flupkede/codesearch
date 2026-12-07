@@ -108,6 +108,13 @@ impl SessionManager for LocalSessionManager {
         let sessions = self.sessions.read().await;
         Ok(sessions.contains_key(id))
     }
+
+    fn is_session_gone(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            LocalSessionManagerError::SessionError(SessionError::SessionServiceTerminated)
+        )
+    }
     async fn create_stream(
         &self,
         id: &SessionId,
