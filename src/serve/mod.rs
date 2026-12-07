@@ -5137,6 +5137,21 @@ impl ServeState {
         }
     }
 
+    /// Whether an indexing pass is running for `alias` right now, per the
+    /// in-process progress registry.
+    ///
+    /// The lazy-open initial refresh publishes a progress entry but takes no
+    /// indexing marker, so `is_indexing` alone misses it — the reaper then
+    /// evicted a repo whose first refresh was still embedding, killing the
+    /// refresh's FTS commit with os error 5 (2026-12-06 incident).
+    fn has_live_progress(&self, alias: &str) -> bool {
+        let path = match self.config.read() {
+            Ok(config) => config.resolve(alias),
+            Err(_) => return false,
+        };
+        path.is_some_and(|p| crate::index::progress::lookup(&p.join(DB_DIR_NAME)).is_some())
+    }
+
     /// Evict all repos that have been idle longer than the timeout.
     ///
     /// Closes DB handles, stops FSW, and releases memory. The repo will be
@@ -5159,10 +5174,12 @@ impl ServeState {
             .collect();
         let mut to_evict: Vec<String> = Vec::new();
         for (alias, last) in &snapshot {
-            if self.is_indexing(alias) {
+            if self.is_indexing(alias) || self.has_live_progress(alias) {
                 // Never evict a repo mid-build, and restart its idle clock: a
                 // build longer than the timeout would otherwise leave the repo
                 // "idle" the instant it finishes and evict it on the next sweep.
+                // The progress-entry half covers the lazy-open initial refresh,
+                // which publishes progress but takes no indexing marker.
                 self.touch_access(alias);
             } else if now.duration_since(*last) >= timeout {
                 to_evict.push(alias.clone());

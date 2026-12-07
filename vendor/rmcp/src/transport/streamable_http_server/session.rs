@@ -108,6 +108,16 @@ pub trait SessionManager: Send + Sync + 'static {
     fn has_session(&self, id: &SessionId)
     -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
+    /// Whether this error means the addressed session's worker is gone while
+    /// the manager may still list the session. The HTTP layer answers such
+    /// failures with 404 Not Found — the MCP-spec response for a terminated
+    /// session — so the client reinitializes instead of treating the server
+    /// as broken (a 500).
+    fn is_session_gone(error: &Self::Error) -> bool {
+        let _ = error;
+        false
+    }
+
     /// Close and remove the session. Corresponds to an HTTP DELETE request
     /// with `Mcp-Session-Id`.
     fn close_session(&self, id: &SessionId)
