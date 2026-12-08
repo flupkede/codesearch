@@ -1,8 +1,6 @@
 //! `codesearch hook edit-guard` / `codesearch hook edit-guard-post` — the
-//! native port of the Claude Code edit-guard hook scripts
-//! (`integrations/claude-code/hooks/edit-guard{,-post}.*` plus the shared
-//! `codesearch-common` helpers they source). One process per hook call: no
-//! pwsh/bash, no jq, no spawned `git`.
+//! Claude Code edit guards as native subcommands. One process per hook call:
+//! no pwsh/bash, no jq, no spawned `git`.
 //!
 //! Contract, identical to the scripts (spec: commit e5c7d5d):
 //! - the event JSON arrives on stdin
@@ -12,7 +10,7 @@
 //!   the entry points swallow every failure
 //!
 //! Windows drive-letter paths fold case in the comparisons (NTFS), UNC and
-//! POSIX paths compare case-sensitively — mirroring codesearch-common.ps1.
+//! POSIX paths compare case-sensitively.
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -22,7 +20,7 @@ use crate::utils::rename_retry::{
     is_transient_rename_error, RENAME_RETRY_ATTEMPTS, RENAME_RETRY_DELAY_MS,
 };
 
-/// Marker state file, shared with the script twins: `$TEMP/` (Windows) or
+/// Marker state file: `$TEMP/` (Windows) or
 /// `${TMPDIR:-/tmp}` plus this name.
 const STATE_FILE_NAME: &str = ".codesearch-edit-guard-state.json";
 /// A consultation unblocks edits for this many seconds (5 minutes).
@@ -275,7 +273,7 @@ fn upsert_state(keys: &[String], mark_tool: &str) {
 }
 
 // ---
-// Shared helpers (ports of codesearch-common)
+// Shared helpers
 // ---
 
 /// Target paths of an Edit/Write/MultiEdit event: the primary `file_path`
@@ -294,7 +292,7 @@ fn edit_target_paths(inp: &Value) -> Vec<String> {
     if let Some(edits) = obj.get("edits").filter(|v| !v.is_null()) {
         let items: Vec<&Value> = match edits {
             Value::Array(a) => a.iter().collect(),
-            other => vec![other], // a single object iterates once, like @() in the twin
+            other => vec![other], // a single object iterates once
         };
         for e in items {
             if let Some(v) = e.get("file_path") {
@@ -1119,8 +1117,8 @@ fn grep_target_paths_with_base(cmd: &str, cwd: &str) -> Vec<String> {
             let p = if looks_absolute(tok) {
                 tok.to_string()
             } else if let Some(rest) = tok.strip_prefix('~') {
-                // sh twin resolves HOME, the ps1 twin $env:USERPROFILE —
-                // honour both so `~/repo` operands resolve on every platform.
+                // HOME on POSIX, USERPROFILE on Windows — honour both so
+                // `~/repo` operands resolve on every platform.
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .unwrap_or_default();
@@ -1657,7 +1655,7 @@ mod tests {
         }
     }
 
-    // --- edit-guard cases (ported from run-tests.sh) ---
+    // --- edit-guard cases ---
 
     #[serial]
     #[test]
@@ -1777,7 +1775,7 @@ mod tests {
     #[test]
     fn multiedit_partial_marks_denied() {
         let fx = fixture();
-        // Mark the .cs first (as earlier cases in run-tests.sh do), so the
+        // Mark the .cs first (as earlier cases do), so the
         // denial names the unmarked .py — MultiEdit needs EVERY path marked.
         edit_guard_post(&post_find_impact(&fx.root_a.join("x.cs")));
         deny(
@@ -1802,7 +1800,7 @@ mod tests {
         );
     }
 
-    // --- edit-guard-post cases (ported from run-tests.sh) ---
+    // --- edit-guard-post cases ---
 
     #[serial]
     #[test]
@@ -2109,8 +2107,8 @@ mod tests {
         allow(&fx, &raw, "all-duplicate paths marked");
     }
 
-    // --- grep-guard (pure detector/target helpers; HTTP probes need a live
-    // serve and are covered by the twin-parity contract + manual e2e) ---
+    // --- grep-guard (detector/target helpers; the HTTP-probe paths are
+    // integration-tested against the in-process stub hub) ---
 
     #[test]
     fn grep_family_detector_matches_contract() {
