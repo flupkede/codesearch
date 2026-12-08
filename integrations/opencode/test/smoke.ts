@@ -686,6 +686,56 @@ async function main(): Promise<void> {
   await blocked.app.toolHooks["execute.after"][0](mdBashAfter)
   assert.doesNotMatch(String(mdBashAfter.result.output), /tip:/, "sanctioned md shell grep gets no bypass tip")
 
+  // An extension-less FILE operand is guarded even with an md include: the
+  // searcher reads an explicit file regardless of the glob, so the stat
+  // decides file-vs-dir, not the spelling. nested-parent is a real dir.
+  writeFileSync(join(nestedParent, "Makefile"), "all:\n\t@echo hi\n")
+  let makefileBlocked = ""
+  try {
+    await before({
+      tool: "grep",
+      input: { pattern: "x", path: join(nestedParent, "Makefile"), include: "*.md" },
+      sessionID: "s3",
+    })
+  } catch (err) {
+    makefileBlocked = String(err)
+  }
+  assert.match(makefileBlocked, /codesearch/, "extension-less file operand stays guarded despite the md include")
+  // Its directory stays exempt: the stat says directory.
+  await before({ tool: "grep", input: { pattern: "x", path: nestedParent, include: "*.md" }, sessionID: "s3" })
+
+  // A sanctioned docs grep that legitimately returns nothing gets no rescue
+  // promotion either — empty is a normal outcome for docs. The code sibling
+  // proves the promotion mechanism itself still fires.
+  const mdRescueAfter: Loose = {
+    tool: "grep",
+    status: "completed",
+    sessionID: "s3-md-rescue",
+    callID: "g-md-empty",
+    input: { pattern: "deprecated", path: "/work/my-service/README.md" },
+    result: { output: "" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](mdRescueAfter)
+  assert.doesNotMatch(
+    String(mdRescueAfter.result.output),
+    /\[codesearch\]/,
+    "sanctioned md grep with no hits gets no rescue promotion",
+  )
+  const codeRescueAfter: Loose = {
+    tool: "grep",
+    status: "completed",
+    sessionID: "s3-code-rescue",
+    callID: "g-code-empty",
+    input: { pattern: "deprecated", path: "/work/my-service/src" },
+    result: { output: "" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](codeRescueAfter)
+  assert.match(
+    String(codeRescueAfter.result.output),
+    /\[codesearch\]/,
+    "code grep with no hits still gets the rescue promotion",
+  )
+
   // The same denial names ast-grep once the session's tool map has it.
   const astBlocked = await setupPlugin("/work/my-service")
   const astContext = userMessage("s6", "agb1", "Migrate the call sites")

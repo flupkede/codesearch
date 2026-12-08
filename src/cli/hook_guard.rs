@@ -761,19 +761,21 @@ async fn grep_guard(raw: &str) -> String {
         "Grep" => {
             let path = inp.get("path").map(ps_string).unwrap_or_default();
             // A file target with a docs/log extension is exempt outright. A
-            // directory or cwd target (no extension in its last segment, or
-            // a dot-only cwd spelling like `.`) is exempt when a
-            // glob/include filter narrows it to md/log — an explicit file
-            // operand ignores such filters, so the extension alone decides
-            // there.
-            let file_name = path.rsplit(['/', '\\']).next().unwrap_or("");
-            let dir_ish = file_name.trim_matches('.').is_empty() || !file_name.contains('.');
+            // directory or cwd target is exempt when a glob/include filter
+            // narrows it to md/log. An explicit file operand ignores such
+            // filters (the searcher reads it regardless of the glob), so
+            // file-vs-dir is decided by the filesystem, not the spelling; an
+            // unresolvable path reads nothing either way and keeps the
+            // narrowed check.
+            let is_file = std::fs::metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false);
             let narrowed = ["glob", "include"].iter().any(|k| {
                 inp.get(*k)
                     .and_then(Value::as_str)
                     .is_some_and(filter_restricts_to_md_log)
             });
-            if is_md_log_target(&path) || (dir_ish && narrowed) {
+            if is_md_log_target(&path) || (!is_file && narrowed) {
                 return String::new();
             }
             resolve_target_git_root(&path).unwrap_or_default()
@@ -2533,6 +2535,40 @@ mod tests {
         let out = run_async(grep_guard(&event(root, "!**/*.md")));
         let v: Value = serde_json::from_str(&out).expect("negated glob: deny JSON");
         assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        drop(envs);
+    }
+
+    #[test]
+    fn grep_guard_extensionless_file_operand_stays_guarded() {
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        std::fs::write(fx.root_a.join("Makefile"), "all:\n\t@echo hi\n").unwrap();
+        let event = |path: String, glob: &str| {
+            json!({
+                "tool_name": "Grep",
+                "tool_input": { "path": path, "glob": glob }
+            })
+            .to_string()
+        };
+        // An explicit file operand ignores the glob: the searcher reads it
+        // regardless, so the md/log narrowing must not exempt it.
+        let out = run_async(grep_guard(&event(
+            fx.root_a.join("Makefile").display().to_string(),
+            "**/*.md",
+        )));
+        let v: Value = serde_json::from_str(&out).expect("file operand: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        // An unresolvable path reads nothing either way: the narrowed check
+        // still applies.
+        let out = run_async(grep_guard(&event(
+            fx.root_a.join("no-such-dir").display().to_string(),
+            "**/*.md",
+        )));
+        assert!(
+            out.is_empty(),
+            "unresolvable dir-ish path keeps the narrowed check, got {out}"
+        );
         drop(envs);
     }
 

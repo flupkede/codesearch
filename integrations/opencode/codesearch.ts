@@ -435,6 +435,16 @@ function fileExists(path: string): boolean {
   }
 }
 
+function isFilePath(path: string): boolean {
+  const fs = builtin("node:fs")
+  if (!fs || !path) return false
+  try {
+    return fs.statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
 function readTextFile(path: string): string | undefined {
   const fs = builtin("node:fs")
   if (!fs || !path) return undefined
@@ -1835,18 +1845,17 @@ export default {
 
     /**
      * A native grep whose target is md/log-only: a docs/log file path, or a
-     * directory/cwd target (no extension in its last segment, or a dot-only
-     * cwd spelling like `.`) narrowed by an include/glob filter to md/log.
-     * An explicit file operand ignores such filters, so the extension alone
-     * decides there.
+     * directory/cwd target narrowed by an include/glob filter to md/log. An
+     * explicit file operand ignores such filters (the searcher reads it
+     * regardless of the glob), so file-vs-dir is decided by the filesystem,
+     * not the spelling; an unresolvable path reads nothing either way and
+     * keeps the narrowed check.
      */
     function mdLogGrepEvent(event: Loose): boolean {
       const input = isPlainObject(event?.input) ? event.input : undefined
       const path = typeof input?.path === "string" ? input.path.trim() : ""
       if (isMdLogPath(path)) return true
-      const file_name = path.split(/[\\/]/).pop() ?? ""
-      const dirIsh = /^\.*$/.test(file_name) || !file_name.includes(".")
-      if (!dirIsh) return false
+      if (isFilePath(resolveShellPath(path, directory))) return false
       return ["include", "glob"].some((k) => {
         const v = input?.[k]
         return typeof v === "string" && filterRestrictsToMdLog(v)
@@ -2252,6 +2261,8 @@ export default {
     async function rescueEmptyResult(event: Loose, result: Loose, scope: ScopeInfo): Promise<void> {
       if (!settings.guards.rescue) return
       if (health.state === "down") return
+      // A sanctioned docs grep legitimately returns nothing: no promotion.
+      if (String(event?.tool ?? "").toLowerCase() === "grep" && mdLogGrepEvent(event)) return
       const pattern = extractPattern(event)
       if (!pattern || pattern.length > 500) return
       // Glob patterns are not search queries: skip when the pattern is just a
