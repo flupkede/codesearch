@@ -2162,7 +2162,7 @@ fn config_reload_picks_up_new_alias() {
 }
 
 #[tokio::test]
-async fn config_reload_drops_removed_alias() {
+async fn config_removed_alias_queries_fail_and_the_reaper_drains_the_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let config_file = tmp.path().join("repos.json");
 
@@ -2183,7 +2183,7 @@ async fn config_reload_drops_removed_alias() {
         .unwrap();
     config.save_to(&config_file).unwrap();
 
-    let state = ServeState::new(config, Some(config_file.clone()));
+    let state = Arc::new(ServeState::new(config, Some(config_file.clone())));
     // Open alias x so it lands in DashMap
     let _ = state.get_or_open_stores("x", true).await.unwrap();
     assert!(state.repos.contains_key("x"));
@@ -2205,7 +2205,13 @@ async fn config_reload_drops_removed_alias() {
         "expected unknown alias, got: {}",
         err
     );
+    // The touching query drains the ghost inline — cancel, drop, join — so
+    // the entry is gone right here, not only at the reaper's next sweep.
     assert!(!state.repos.contains_key("x"));
+    assert!(
+        state.fsw_tasks.get("x").is_none(),
+        "the inline drain must join and drop the FSW handle"
+    );
 }
 
 #[test]
@@ -4564,6 +4570,91 @@ async fn warmup_retries_a_stale_cached_conflict() {
             .get("stalewarm")
             .is_some_and(|entry| matches!(entry.value(), RepoState::Conflicted)),
         "after a successful warmup the repo must not be Conflicted anymore"
+    );
+}
+
+/// The reaper must pick up repos.json edits with no query in between and
+/// release the removed repo's handles deterministically. An `index rm` that
+/// did not reach this serve (direct repos.json edit, `--keep-config`, serve
+/// briefly unreachable) leaves the repo open — LMDB mmap plus the FSW task's
+/// directory-watch handle on the worktree — and the agent deleting that
+/// worktree right after trips over both until the drain runs. Regression for
+/// the 2026-12-08 worktree-cleanup pattern: the wt dir stayed undeletable
+/// until the 30-minute idle eviction or a lucky query.
+#[tokio::test]
+async fn reaper_drains_a_repo_removed_from_the_config_file() {
+    let (tmp, repo_path, state) = state_with_repo("reaprm");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("reaprm", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // A Write repo whose "FSW" task lingers 300 ms after the cancel before
+    // dropping its stores clone — the drain window the join must bound.
+    let cancel = CancellationToken::new();
+    let task_stores = stores.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(task_stores);
+    });
+    state.repos.insert(
+        "reaprm".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: cancel,
+        },
+    );
+    state.fsw_tasks.insert("reaprm".to_string(), handle);
+
+    // The external edit: rewrite repos.json without the alias — exactly what
+    // a non-delegated `codesearch index rm` leaves behind.
+    ReposConfig::default()
+        .save_to(&tmp.path().join("repos.json"))
+        .unwrap();
+
+    state.reaper_sweep().await;
+
+    assert!(
+        !state.repos.contains_key("reaprm"),
+        "the reaper must drop a repo its config no longer registers"
+    );
+    assert!(
+        state.fsw_tasks.get("reaprm").is_none(),
+        "the drain must join and drop the FSW handle"
+    );
+    let holders = crate::lmdb_registry::open_holders_under(&db_path);
+    assert!(
+        holders.is_empty(),
+        "after the drain the LMDB env must be released (worktree deletable), holders: {holders:?}"
+    );
+}
+
+/// `reload_if_changed` reports the aliases the new config dropped and swaps
+/// the config in, but leaves the open-state entries for the reaper's drain:
+/// the query-path callers only need the config view, and the drain needs the
+/// entries still in the map so it can cancel and join them.
+#[tokio::test]
+async fn reload_reports_removed_aliases_and_swaps_the_config() {
+    let (tmp, _repo_path, state) = state_with_repo("gone");
+    let state = Arc::new(state);
+    // Warm the mtime cache exactly as production's first reader pass does.
+    let _ = state.aliases();
+
+    // The external edit: the file no longer registers the alias.
+    ReposConfig::default()
+        .save_to(&tmp.path().join("repos.json"))
+        .unwrap();
+
+    let removed = state.reload_if_changed().expect("reload must succeed");
+    assert_eq!(removed, vec!["gone".to_string()]);
+    assert!(
+        !state.config_snapshot().repos.contains_key("gone"),
+        "the swapped-in config must no longer register the alias"
     );
 }
 

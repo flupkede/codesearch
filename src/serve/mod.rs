@@ -752,6 +752,18 @@ impl ServeState {
     /// idle past their window and persist last-use times. Split from the
     /// reaper loop so the wiring is directly testable.
     pub(crate) async fn reaper_sweep(self: &Arc<Self>) {
+        // Pick up external repos.json edits (an `index rm` that did not reach
+        // this serve, a hand edit) even when no query comes: without this the
+        // removed repo stays open — LMDB mmap plus the FSW task's watch handle
+        // on the worktree — until its 30-minute idle eviction, and the
+        // worktree cannot be deleted in between. The drain runs before the
+        // idle eviction so a removed repo is released on the first sweep
+        // after the edit, not on the idle clock.
+        let removed = self.reload_if_changed().unwrap_or_else(|e| {
+            warn!("reaper config reload failed: {e}");
+            Vec::new()
+        });
+        self.drain_removed_repos(&removed).await;
         let evicted = self.evict_idle_repos().await;
         self.sweep_index_tasks();
         self.recover_readonly_fallbacks();
@@ -2539,12 +2551,22 @@ impl ServeState {
     }
 
     /// Reload repos config from disk if the file has changed.
-    fn reload_if_changed(&self) -> anyhow::Result<()> {
+    ///
+    /// Returns the aliases the new config dropped. This fn deliberately does
+    /// NOT touch the open state for them: the query-path callers only need
+    /// the config view, and dropping an open repo here would detach its FSW
+    /// task — an unbounded drain holding the LMDB env and the repo's
+    /// directory-watch handle, exactly what the agent deleting that worktree
+    /// right after an `index rm` trips over. The reaper owns the drop: it
+    /// calls [`Self::drain_removed_repos`], which cancels, removes and
+    /// JOINS, so the handles are released within the cooperative budget even
+    /// when no query ever comes.
+    fn reload_if_changed(&self) -> anyhow::Result<Vec<String>> {
         let config_path = match self.config_path_override.as_ref() {
             Some(p) => p.clone(),
             None => match ReposConfig::path() {
                 Ok(p) => p,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Vec::new()),
             },
         };
 
@@ -2553,7 +2575,7 @@ impl ServeState {
         // CodeQL: path derives from env var (CODESEARCH_REPOS_CONFIG) — validate before use.
         let config_path = match safe_canonicalize(&config_path) {
             Ok(p) => p,
-            Err(_) => return Ok(()), // file doesn't exist yet — nothing to reload
+            Err(_) => return Ok(Vec::new()), // file doesn't exist yet — nothing to reload
         };
 
         let mtime = std::fs::metadata(&config_path)
@@ -2565,7 +2587,7 @@ impl ServeState {
             .read()
             .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
         if mtime == current_mtime {
-            return Ok(()); // no change
+            return Ok(Vec::new()); // no change
         }
 
         // Load new config; on parse error, keep old config but update mtime to avoid retry storm
@@ -2580,7 +2602,7 @@ impl ServeState {
                     .config_mtime
                     .write()
                     .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))? = mtime;
-                return Ok(());
+                return Ok(Vec::new());
             }
         };
 
@@ -2596,20 +2618,6 @@ impl ServeState {
                 .cloned()
                 .collect()
         };
-
-        // For each removed alias: fire cancel_token for Write repos, then drop from DashMap.
-        // Drop order matters — fire first, remove second, so the spawned FSW task sees
-        // cancellation before its RepoState drops.
-        for alias in &removed {
-            if let Some((_, RepoState::Write { cancel_token, .. })) = self.repos.remove(alias) {
-                cancel_token.cancel();
-            }
-            // Warm, Readonly, Conflicted just drop.
-            // Also detach the FSW task handle so it doesn't leak across a config
-            // shrink. Reload never deletes DB dirs, so a still-draining task
-            // holding LMDB open briefly is harmless (no delete to race with).
-            self.fsw_tasks.remove(alias);
-        }
 
         // Swap in the new config and mtime.
         // Note: these are two separate writes, so a concurrent reader could observe
@@ -2630,7 +2638,37 @@ impl ServeState {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Drop the repos a config reload removed, and join their FSW tasks.
+    ///
+    /// The reaper is the only caller: it is the one component that must make
+    /// the handles GONE, not merely cancelled. An `index rm` that did not
+    /// reach this serve (a direct repos.json edit, `--keep-config`, serve
+    /// briefly unreachable at rm time) leaves the repo open here — LMDB mmap
+    /// plus the FSW task's directory-watch handle on the worktree — and the
+    /// agent deleting that worktree right after trips over both until this
+    /// drain runs (≤ one reaper interval, no query needed). The join is
+    /// bounded, so a stuck task detaches with a warning instead of wedging
+    /// the reaper.
+    async fn drain_removed_repos(&self, removed: &[String]) {
+        for alias in removed {
+            // Remove first, cancel second — safe here: the token is shared
+            // with the task, and restart_fsw refuses an alias absent from
+            // config, so no restarted task can outlive the drain. (The old
+            // reload-path comment demanded the opposite order because it
+            // dropped the RepoState while the task read it; remove() returns
+            // the owned entry, so nothing reads a dropped state.)
+            // Warm/Readonly/Conflicted entries have no FSW task and just
+            // drop with the remove.
+            if let Some((_, RepoState::Write { cancel_token, .. })) = self.repos.remove(alias) {
+                cancel_token.cancel();
+            }
+            self.last_access.remove(alias);
+            self.await_fsw_shutdown(alias).await;
+            tracing::info!("🕐 Drained repo '{}' (removed from repos config)", alias);
+        }
     }
 
     /// Remove a repo: stop FSW, evict from memory, unregister from config, delete DB.
@@ -3797,6 +3835,23 @@ impl ServeState {
                 "Retrying open for '{}' (clearing cached conflict rather than replaying it)",
                 alias
             );
+        }
+
+        // A repo removed from the config must not keep serving from the cache.
+        // The reaper owns the routine drain (bounded release, no query needed),
+        // but a query that names the removed alias releases it right here —
+        // cancel, drop, join — and then fails as unknown, exactly as if it had
+        // never been open. Without this the fast path below would serve the
+        // ghost until the reaper's next sweep.
+        if self.repos.contains_key(alias)
+            && self
+                .config
+                .read()
+                .map(|c| !c.repos.contains_key(alias))
+                .unwrap_or(false)
+        {
+            self.drain_removed_repos(&[alias.to_string()]).await;
+            return Err(format!("Unknown alias '{}'", alias));
         }
 
         // Fast path: already opened
@@ -6583,7 +6638,7 @@ async fn reload_handler(
     }
 
     match state.reload_if_changed() {
-        Ok(()) => (
+        Ok(_) => (
             StatusCode::OK,
             axum::response::Json(json!({"status": "reloaded"})),
         ),
