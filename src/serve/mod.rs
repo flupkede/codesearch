@@ -2497,6 +2497,47 @@ impl ServeState {
         )
     }
 
+    /// Cache `RepoState::Conflicted` for a repo whose open just failed, and
+    /// build the error message naming the real blocker.
+    ///
+    /// When this serve process itself still holds the LMDB env (an
+    /// evicted-but-referenced stores clone, a leaked task), the generic
+    /// "locked by another codesearch process" advice is wrong twice over:
+    /// there is no other process to stop, and the holder is one of ours.
+    /// The next query retries either way — `get_or_open_stores` and
+    /// `warmup_repo` clear cached conflicts before re-opening.
+    fn cache_conflict(&self, alias: &str, db_path: &std::path::Path, cause: &str) -> String {
+        let holders = crate::lmdb_registry::open_holders_under(db_path);
+        self.repos.insert(alias.to_string(), RepoState::Conflicted);
+        if holders.is_empty() {
+            warn!("Failed to open repo '{}': {}", alias, cause);
+            return Self::conflicted_msg(alias);
+        }
+        warn!(
+            "Failed to open repo '{}' — its LMDB env is still held in-process ({}): {}",
+            alias,
+            holders.join(", "),
+            cause
+        );
+        format!(
+            "Repo '{}' is still held open in-process ({}) — a leaked or still-draining \
+             task from this serve keeps its LMDB env alive. The next query retries \
+             automatically; if this persists, restart serve.",
+            alias,
+            holders.join(", ")
+        )
+    }
+
+    /// Drop a cached `RepoState::Conflicted` so the caller falls through to a
+    /// fresh open attempt. Returns true when a conflict was cleared. A cached
+    /// conflict is a stale failure, never a terminal state — the full
+    /// analysis lives on `get_or_open_stores`.
+    fn clear_cached_conflict(&self, alias: &str) -> bool {
+        self.repos
+            .remove_if(alias, |_, v| matches!(v, RepoState::Conflicted))
+            .is_some()
+    }
+
     /// Reload repos config from disk if the file has changed.
     fn reload_if_changed(&self) -> anyhow::Result<()> {
         let config_path = match self.config_path_override.as_ref() {
@@ -3486,6 +3527,17 @@ impl ServeState {
     ) -> std::result::Result<(), String> {
         let _ = self.reload_if_changed();
 
+        // Same stale-failure rule as `get_or_open_stores`: a cached
+        // `Conflicted` is dropped so warmup re-attempts the open instead of
+        // replaying the cached error — a repo that is only ever warmed would
+        // otherwise stay conflicted for the serve lifetime.
+        if self.clear_cached_conflict(alias) {
+            tracing::info!(
+                "Retrying open for '{}' (clearing cached conflict rather than replaying it)",
+                alias
+            );
+        }
+
         // Fast path: already opened in any state
         if let Some(entry) = self.repos.get(alias) {
             match entry.value() {
@@ -3740,11 +3792,7 @@ impl ServeState {
         // the force-reindex path), and the unconditional removal would delete
         // that live entry instead — dropping its `cancel_token` without
         // cancelling it, unlike every other removal site in this file.
-        if self
-            .repos
-            .remove_if(alias, |_, v| matches!(v, RepoState::Conflicted))
-            .is_some()
-        {
+        if self.clear_cached_conflict(alias) {
             tracing::info!(
                 "Retrying open for '{}' (clearing cached conflict rather than replaying it)",
                 alias
@@ -4176,11 +4224,7 @@ impl ServeState {
                     );
                     Ok(OpenedStores::Readonly(stores_arc))
                 }
-                Err(e) => {
-                    warn!("Failed to open repo {}: {}", alias, e);
-                    self.repos.insert(alias.to_string(), RepoState::Conflicted);
-                    Err(Self::conflicted_msg(alias))
-                }
+                Err(e) => Err(self.cache_conflict(alias, db_path, &format!("{e:#}"))),
             };
         }
 
@@ -4221,11 +4265,7 @@ impl ServeState {
                         );
                         Ok(OpenedStores::Readonly(stores_arc))
                     }
-                    Err(e) => {
-                        warn!("Failed to open repo {}: {}", alias, e);
-                        self.repos.insert(alias.to_string(), RepoState::Conflicted);
-                        Err(Self::conflicted_msg(alias))
-                    }
+                    Err(e) => Err(self.cache_conflict(alias, db_path, &format!("{e:#}"))),
                 }
             }
         }
@@ -5284,9 +5324,10 @@ impl ServeState {
     ///
     /// Closes DB handles, stops FSW, and releases memory. The repo will be
     /// automatically re-opened (and re-warmed) on the next query. The
-    /// cancelled FSW task is joined (bounded) before the repo becomes
-    /// reopenable, so its `Arc<SharedStores>` clones — and the LMDB env —
-    /// are actually gone when this returns.
+    /// cancelled FSW task is joined (bounded) before this returns, so its
+    /// `Arc<SharedStores>` clones — and the LMDB env — are gone once it
+    /// does. A query racing the join window self-heals on its next retry;
+    /// the permanent wedge needed an unbounded holder.
     /// Active reindexes are never evicted, and their idle clock restarts on
     /// every sweep they are seen indexing.
     ///

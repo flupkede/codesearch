@@ -1073,7 +1073,7 @@ async fn not_found_error_mentions_fix_commands() {
 }
 
 #[tokio::test]
-async fn conflicted_error_mentions_stop_and_retry() {
+async fn conflicted_error_names_the_real_blocker() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_path = tmp.path().join("myrepo");
     std::fs::create_dir(&repo_path).unwrap();
@@ -1084,7 +1084,9 @@ async fn conflicted_error_mentions_stop_and_retry() {
     write!(f, "{{\"dimensions\":384}}").unwrap();
     drop(f);
 
-    // Open a write lock externally
+    // Hold the DB open from THIS process — the leak shape of the 2026-12-08
+    // opencode incident. The old assertion demanded "Stop that process"
+    // here, pinning the misattribution: there is no other process to stop.
     let _lock = SharedStores::new(&db_path, 384).unwrap();
 
     let mut config = ReposConfig::default();
@@ -1097,11 +1099,35 @@ async fn conflicted_error_mentions_stop_and_retry() {
         Err(e) => e,
         Ok(_) => panic!("expected conflict error"),
     };
-    assert!(err.contains("Stop"), "error should mention 'Stop': {}", err);
     assert!(
-        err.contains("retry"),
-        "error should mention 'retry': {}",
+        err.contains("in-process"),
+        "an own-process holder must be named as such: {}",
         err
+    );
+    assert!(
+        err.contains("retries automatically"),
+        "error should promise an automatic retry: {}",
+        err
+    );
+    assert!(
+        !err.contains("another codesearch process"),
+        "must not blame another process when the holder is this one: {}",
+        err
+    );
+
+    // The external-holder branch keeps the "stop that process" advice: a
+    // failed open with NO in-process holder is genuinely another process.
+    let external_path = tmp.path().join("other").join(DB_DIR_NAME);
+    let external = state.cache_conflict("external", &external_path, "some cause");
+    assert!(
+        external.contains("Stop"),
+        "external-holder advice should mention 'Stop': {}",
+        external
+    );
+    assert!(
+        external.contains("retry"),
+        "external-holder advice should mention 'retry': {}",
+        external
     );
 }
 
@@ -4364,9 +4390,30 @@ async fn eviction_joins_the_cancelled_fsw_task_before_releasing_the_repo() {
         .expect("repo must be immediately reopenable after eviction joined the FSW drain");
 }
 
-/// `warn_evicted_env_survivors` must name a holder that outlives the FSW
-/// join — the leak signature the old index-task-gated warning missed — and
-/// stay silent once every holder has dropped.
+/// Captures `tracing` output emitted on this thread into a shared buffer, so
+/// a test can assert a warning actually fired. `set_default` is thread-local
+/// and the current-thread test runtime keeps the future on this thread, so
+/// parallel tests are unaffected.
+struct CapturingWriter {
+    captured: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.captured.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `warn_evicted_env_survivors` must be wired into eviction itself: a Warm
+/// repo (no FSW task to join) whose env outlives eviction through a clone
+/// held elsewhere must produce the one naming warning line during the
+/// eviction sweep — pinning both the `had_stores` gate on the Warm arm and
+/// the after-join ordering. The same holder stays visible to the helper the
+/// wiring used, and disappears once every holder drops.
 #[tokio::test]
 #[serial]
 async fn eviction_names_surviving_in_process_env_holders() {
@@ -4387,20 +4434,136 @@ async fn eviction_names_surviving_in_process_env_holders() {
         panic!("brand-new repo must open Write");
     };
 
-    // Simulate the leak: the map entry is gone, but a clone survives the
-    // eviction's FSW join.
-    state.repos.remove("evictsurv");
+    // Warm repo (no FSW task) whose env outlives eviction through a clone
+    // held elsewhere — the leak shape the survivor naming exists for.
+    let leaked_clone = stores.clone();
+    state
+        .repos
+        .insert("evictsurv".to_string(), RepoState::Warm { stores });
+    state.last_access.insert(
+        "evictsurv".to_string(),
+        std::time::Instant::now() - Duration::from_secs(5),
+    );
+
+    let captured: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    let make_writer = {
+        let captured = captured.clone();
+        move || CapturingWriter {
+            captured: captured.clone(),
+        }
+    };
+    let _log_guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish(),
+    );
+    let evicted = state.evict_idle_repos().await;
+    drop(_log_guard);
+    assert_eq!(evicted, vec!["evictsurv".to_string()]);
+
+    let logged = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("Evicted 'evictsurv' but its LMDB env is still held in-process"),
+        "eviction itself must name the surviving holder in one warning line, got: {logged}"
+    );
+
     let survivors = state.warn_evicted_env_survivors("evictsurv");
     assert!(
         !survivors.is_empty(),
         "a live Arc<SharedStores> clone past eviction must be named as an env holder"
     );
 
-    drop(stores);
+    drop(leaked_clone);
     let survivors = state.warn_evicted_env_survivors("evictsurv");
     assert!(
         survivors.is_empty(),
         "with every holder dropped there is nothing left to warn about"
+    );
+}
+
+/// A reopen whose blocker is THIS process's own leaked LMDB env must not be
+/// reported as "locked by another codesearch process" — there is no other
+/// process to stop. The message names the in-process holders, and the next
+/// query still retries (cached conflicts are cleared before re-opening).
+#[tokio::test]
+#[serial]
+async fn own_holder_conflict_message_names_in_process_holders() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("ownhold".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("ownhold", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // The map entry is gone but a clone stays alive: every reopen attempt
+    // trips the double-open guard while the holder lives.
+    state.repos.remove("ownhold");
+    let err = match state.get_or_open_stores("ownhold", true).await {
+        Ok(_) => panic!("reopen under a live own-process holder must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("in-process"),
+        "the message must attribute the holder to this process, got: {err}"
+    );
+    assert!(
+        !err.contains("another codesearch process"),
+        "must not blame an external process when the holder is serve itself, got: {err}"
+    );
+
+    // The holder drops → the cached conflict is stale → the next query
+    // clears it and the repo reopens.
+    drop(stores);
+    state
+        .get_or_open_stores("ownhold", true)
+        .await
+        .expect("repo must reopen once the in-process holder drops");
+}
+
+/// `warmup_repo` must retry a stale cached conflict instead of replaying it
+/// — a repo that is only ever warmed (never queried) would otherwise stay
+/// conflicted for the serve lifetime.
+#[tokio::test]
+#[serial]
+async fn warmup_retries_a_stale_cached_conflict() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("stalewarm".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    state
+        .try_open_stores("stalewarm", &db_path, true, false, None)
+        .expect("open must succeed");
+    // A conflict cached by an earlier failed open; the DB itself is healthy.
+    state
+        .repos
+        .insert("stalewarm".to_string(), RepoState::Conflicted);
+
+    state
+        .warmup_repo("stalewarm")
+        .await
+        .expect("warmup must clear the stale conflict and re-open, not replay the cached error");
+    assert!(
+        !state
+            .repos
+            .get("stalewarm")
+            .is_some_and(|entry| matches!(entry.value(), RepoState::Conflicted)),
+        "after a successful warmup the repo must not be Conflicted anymore"
     );
 }
 
