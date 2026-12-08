@@ -335,6 +335,126 @@ async fn remove_repo_releases_cache_only_shared_env_before_delete() {
     );
 }
 
+/// `--keep-config` semantics through the serve endpoint: the files are gone
+/// and the handles released exactly as in a full removal, but the repos.json
+/// entry survives. The CLI delegates this mode instead of falling back to its
+/// local path, which cannot release serve's LMDB mmap or FSW watch handle —
+/// the worktree stayed undeletable until the idle eviction.
+#[tokio::test]
+async fn remove_repo_with_keep_config_releases_and_deletes_but_preserves_the_entry() {
+    let (_tmp, repo_path, state) = state_with_repo("keepcfg");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    // Create the DB on disk and put a Write entry in the map — both must be
+    // gone after the removal.
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("keepcfg", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+    state.repos.insert(
+        "keepcfg".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    let outcome = state
+        .remove_repo_with_budget(
+            "keepcfg",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            true,
+        )
+        .await
+        .expect("remove_repo_with_budget");
+
+    assert!(
+        outcome.db_deleted,
+        "keep_config must still delete the DB files, got: {:?}",
+        outcome.db_delete_error
+    );
+    assert!(!db_path.exists(), "DB directory must be removed from disk");
+    assert!(
+        !state.repos.contains_key("keepcfg"),
+        "keep_config must still evict the repo from memory"
+    );
+    assert!(
+        state.config_snapshot().repos.contains_key("keepcfg"),
+        "keep_config must PRESERVE the repos.json entry"
+    );
+}
+
+/// The wire format end to end: a real HTTP `DELETE /repos/{alias}?
+/// keep_config=true` through a real router must reach the removal as
+/// keep_config=true. Without this the Query→struct link is untested — a
+/// renamed field would make axum's Query silently drop the unknown param
+/// (serde default, no deny_unknown_fields), serve would unregister anyway,
+/// and every test would stay green with the defect back.
+#[tokio::test]
+async fn remove_repo_endpoint_keep_config_query_preserves_the_entry() {
+    let (_tmp, repo_path, state) = state_with_repo("wire");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("wire", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+    state.repos.insert(
+        "wire".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new()
+        .route(
+            "/repos/{alias}",
+            axum::routing::delete(crate::serve::remove_repo_handler),
+        )
+        .with_state(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let resp = reqwest::Client::new()
+        .delete(format!(
+            "http://127.0.0.1:{port}/repos/wire?keep_config=true"
+        ))
+        .send()
+        .await
+        .expect("DELETE must reach the stand-in router");
+    assert!(resp.status().is_success(), "status: {}", resp.status());
+    let body: serde_json::Value = resp.json().await.expect("JSON body");
+    assert_eq!(body["keep_config"], serde_json::json!(true));
+    assert!(
+        state.config_snapshot().repos.contains_key("wire"),
+        "the keep_config query string must preserve the config entry"
+    );
+    assert!(
+        !state.repos.contains_key("wire"),
+        "the repo must still be evicted from memory"
+    );
+    assert!(!db_path.exists(), "the DB dir must still be deleted");
+}
+
 #[tokio::test]
 async fn remove_repo_reports_db_locked_when_delete_fails() {
     // FINDINGS #2: when the DB path CANNOT be removed, `RepoRemovalOutcome`
@@ -417,6 +537,7 @@ async fn delete_repo_http_mapping_reports_a_quarantined_db_honestly() {
 
     let (status, body) = crate::serve::remove_repo_handler(
         axum::extract::Path("qmap".to_string()),
+        axum::extract::Query(crate::serve::RemoveRepoParams::default()),
         axum::extract::State(state),
     )
     .await;
@@ -7618,7 +7739,7 @@ async fn remove_repo_defers_db_delete_while_index_task_is_still_running() {
     );
 
     let outcome = state
-        .remove_repo_with_budget("slowrepo", Duration::from_millis(100))
+        .remove_repo_with_budget("slowrepo", Duration::from_millis(100), false)
         .await
         .expect("remove_repo should succeed");
 

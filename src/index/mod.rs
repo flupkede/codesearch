@@ -1990,48 +1990,54 @@ pub async fn remove_from_index(
     println!("{}", "=".repeat(60));
     println!("📂 Project: {}", canonical_path.display());
 
-    // Try delegating to a running serve instance first (unless --keep-config,
-    // which the serve endpoint doesn't support — serve always unregisters).
-    if !keep_config {
-        match try_delegate_rm_to_serve(&effective_path).await {
-            Ok(removed) => {
-                println!("\n{}", "✅ Delegated to running serve instance.".green());
-                println!("   Removed alias '{}'.", removed.alias);
+    // Delegate to a running serve instance first: it is the only path that
+    // releases the handles deterministically (FSW stop + bounded join evicts
+    // the LMDB mmap and the worktree watch handle before the DB delete), so
+    // --keep-config delegates too — serve skips just the unregister step.
+    // Only a serve that is not reachable falls through to the local path.
+    match try_delegate_rm_to_serve(&effective_path, keep_config).await {
+        Ok(removed) => {
+            println!("\n{}", "✅ Delegated to running serve instance.".green());
+            println!("   Removed alias '{}'.", removed.alias);
+            if keep_config {
+                println!("   FSW stopped, repo evicted from memory; repos.json entry preserved (--keep-config).");
+            } else {
                 println!("   FSW stopped, repo evicted from memory, unregistered from repos.json.");
-                if removed.db_deleted {
-                    println!("   Database files deleted.");
+            }
+            if removed.db_deleted {
+                println!("   Database files deleted.");
+            } else {
+                // Serve answered 200 but its DB dir survived the delete
+                // (`removed_db_locked`): report what actually happened —
+                // never claim a delete that did not occur. This stays Ok
+                // rather than Err because the removal itself succeeded (and
+                // without --keep-config serve has already unregistered the
+                // alias, so the leftover files are retryable — the next run
+                // skips delegation and finishes via the local file-delete
+                // path below).
+                let db_dir = removed.project_path.join(crate::constants::DB_DIR_NAME);
+                eprintln!(
+                    "⚠️ Database files could not be deleted and are still on disk at {}: {}",
+                    db_dir.display(),
+                    removed
+                        .db_delete_error
+                        .as_deref()
+                        .unwrap_or("unknown error")
+                );
+                if keep_config {
+                    eprintln!("The entry is preserved (--keep-config); re-run the same command to retry the file delete.");
                 } else {
-                    // Serve answered 200 but its DB dir survived the delete
-                    // (`removed_db_locked`): report what actually happened —
-                    // never claim a delete that did not occur. This stays Ok
-                    // rather than Err because serve has ALREADY unregistered
-                    // the alias: the Layer-1 local-path error text
-                    // ("repos.json was NOT modified") would be false here, and
-                    // the leftover files are retryable — with the alias gone
-                    // from repos.json the next run skips delegation and
-                    // finishes via the local file-delete path below.
-                    let db_dir = removed.project_path.join(crate::constants::DB_DIR_NAME);
-                    eprintln!(
-                        "⚠️ Database files could not be deleted and are still on disk at {}: {}",
-                        db_dir.display(),
-                        removed
-                            .db_delete_error
-                            .as_deref()
-                            .unwrap_or("unknown error")
-                    );
-                    eprintln!(
-                        "The alias is already unregistered; re-run the same command to retry the file delete."
-                    );
+                    eprintln!("The alias is already unregistered; re-run the same command to retry the file delete.");
                 }
-                if forget {
-                    record_tombstone(&removed.alias);
-                }
-                return Ok(());
             }
-            Err(reason) => {
-                // Serve not running or delegation failed — fall through to local operation.
-                tracing::debug!("remove_from_index: delegation skipped ({})", reason);
+            if forget {
+                record_tombstone(&removed.alias);
             }
+            return Ok(());
+        }
+        Err(reason) => {
+            // Serve not running or delegation failed — fall through to local operation.
+            tracing::debug!("remove_from_index: delegation skipped ({})", reason);
         }
     }
 
@@ -3026,6 +3032,7 @@ pub(crate) struct ServeRemoval {
 /// Returns `Err(reason)` with a human-readable reason if delegation failed.
 pub(crate) async fn try_delegate_rm_to_serve(
     path: &Option<PathBuf>,
+    keep_config: bool,
 ) -> std::result::Result<ServeRemoval, String> {
     use crate::constants::{resolve_serve_host, DEFAULT_SERVE_PORT, SERVE_PORT_ENV};
 
@@ -3110,7 +3117,12 @@ pub(crate) async fn try_delegate_rm_to_serve(
             + crate::constants::RM_DELEGATE_DELETE_MARGIN_SECS,
     ))?;
     let delete_resp = delete_client
-        .delete(format!("{}/repos/{}", base_url, alias))
+        .delete(format!(
+            "{}/repos/{}{}",
+            base_url,
+            alias,
+            if keep_config { "?keep_config=true" } else { "" }
+        ))
         .send()
         .await
         .map_err(|e| format!("delete failed: {}", e))?;
@@ -3882,7 +3894,7 @@ mod remove_order_tests {
         let _env = seed_repos_config(tmp.path(), &proj, port);
         let _canary = global_config_canary();
 
-        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()))
+        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()), false)
             .await
             .expect("delegation must succeed against a 200-answering serve");
 
@@ -3961,7 +3973,7 @@ mod remove_order_tests {
         let _env = seed_repos_config(tmp.path(), &proj, port);
         let _canary = global_config_canary();
 
-        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()))
+        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()), false)
             .await
             .expect("the DELETE must outlive a slow serve removal, not time out at 3 s");
 
@@ -3971,6 +3983,98 @@ mod remove_order_tests {
             "the slow-but-successful outcome must be carried"
         );
         assert_global_config_unchanged(_canary);
+    }
+
+    /// `--keep-config` must delegate too: the DELETE carries
+    /// `?keep_config=true` and serve skips only the unregister step. Before
+    /// this the CLI skipped delegation for `--keep-config` entirely and fell
+    /// back to its local path, which cannot release serve's LMDB mmap or FSW
+    /// watch handle — the worktree stayed undeletable until the idle
+    /// eviction (2026-12-08 worktree-cleanup pattern).
+    #[tokio::test]
+    #[serial]
+    async fn delegated_rm_keep_config_sends_the_query_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = make_proj(tmp.path(), "kcfg");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_h = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "codesearch_server": true }))
+                }),
+            )
+            .route(
+                "/repos/{alias}",
+                axum::routing::delete(move |uri: axum::http::Uri| async move {
+                    *seen_h.lock().unwrap() = uri.query().unwrap_or("").to_string();
+                    axum::Json(serde_json::json!({
+                        "status": "removed",
+                        "alias": "kcfg",
+                        "db_deleted": true,
+                        "db_delete_error": serde_json::Value::Null,
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        // Bounded readiness wait (same pattern as the serve e2e test — take
+        // `.port()`, never the SocketAddr, or URLs silently degrade).
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let _env = seed_repos_config(tmp.path(), &proj, port);
+        let _canary = global_config_canary();
+
+        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()), true)
+            .await
+            .expect("delegation must succeed with keep_config");
+        assert!(
+            removed.db_deleted,
+            "keep_config delegation must still delete the DB files"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_str(),
+            "keep_config=true",
+            "the DELETE must carry the keep_config flag for serve to skip the unregister"
+        );
+
+        // Control: a plain rm sends no query string.
+        *seen.lock().unwrap() = String::new();
+        let _ = super::try_delegate_rm_to_serve(&Some(proj.clone()), false)
+            .await
+            .expect("delegation must succeed without keep_config");
+        assert_eq!(
+            seen.lock().unwrap().as_str(),
+            "",
+            "a plain rm must not send a keep_config query string"
+        );
+
+        // Gate proof: `remove_from_index` itself must ATTEMPT delegation for
+        // --keep-config (the DELETE below only happens when the gate lets
+        // keep_config through; the old gate skipped it and fell back to the
+        // local path, leaving serve's handles in place).
+        *seen.lock().unwrap() = String::new();
+        super::remove_from_index(Some(proj.clone()), true, false)
+            .await
+            .expect("remove_from_index with keep_config must delegate");
+        assert_eq!(
+            seen.lock().unwrap().as_str(),
+            "keep_config=true",
+            "remove_from_index must delegate --keep-config to serve with the flag"
+        );
     }
 
     // --- --global store root: CODESEARCH_HOME-aware, collision-proof slugs ----

@@ -2679,6 +2679,7 @@ impl ServeState {
         self.remove_repo_with_budget(
             alias,
             std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
         )
         .await
     }
@@ -2686,10 +2687,18 @@ impl ServeState {
     /// [`Self::remove_repo`] with an injectable cooperative budget for the
     /// index-task wait (tests use a short one; production passes
     /// `BG_TASK_COOPERATIVE_TIMEOUT_SECS`).
+    ///
+    /// `keep_config` skips only the unregister step: the files are deleted and
+    /// the handles released exactly as in a full removal, but the repos.json
+    /// entry survives — the CLI's `--keep-config` semantics. Before this flag
+    /// the CLI skipped delegation for `--keep-config` entirely and fell back
+    /// to its local path, which cannot release serve's LMDB mmap or FSW watch
+    /// handle: the worktree stayed undeletable until the idle eviction.
     pub(crate) async fn remove_repo_with_budget(
         &self,
         alias: &str,
         index_task_budget: Duration,
+        keep_config: bool,
     ) -> Result<RepoRemovalOutcome> {
         // 1. Resolve project path from config
         let project_path = {
@@ -2734,8 +2743,10 @@ impl ServeState {
             .await_index_task_with_budget(alias, index_task_budget)
             .await;
 
-        // 3. Unregister from repos.json
-        {
+        // 3. Unregister from repos.json — skipped for keep_config: the caller
+        // wants the files gone and the handles released, but the registration
+        // kept (CLI `--keep-config` semantics).
+        if !keep_config {
             let mut config = self
                 .config
                 .write()
@@ -7849,8 +7860,17 @@ pub(crate) struct RepoRemovalOutcome {
 /// and deletes the database directory. Returns 200 on success (status is
 /// `"removed"` when the DB was deleted, `"removed_db_locked"` when the LMDB
 /// dir is still locked on disk — see BUG2).
+///
+/// `?keep_config=true` skips the unregister step (files deleted, handles
+/// released, registration kept) — the CLI's `--keep-config` delegation.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct RemoveRepoParams {
+    keep_config: Option<bool>,
+}
+
 async fn remove_repo_handler(
     axum::extract::Path(alias): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<RemoveRepoParams>,
     axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
 ) -> (
     axum::http::StatusCode,
@@ -7858,7 +7878,15 @@ async fn remove_repo_handler(
 ) {
     use axum::http::StatusCode;
 
-    match state.remove_repo(&alias).await {
+    let keep_config = params.keep_config.unwrap_or(false);
+    match state
+        .remove_repo_with_budget(
+            &alias,
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            keep_config,
+        )
+        .await
+    {
         Ok(outcome) => {
             // BUG2: report the real DB-delete outcome instead of always
             // claiming "DB deleted". When the LMDB dir is still locked on disk
@@ -7866,21 +7894,31 @@ async fn remove_repo_handler(
             // still functionally removed (config unregistered, evicted from
             // memory) but we say so honestly with a distinct status + reason.
             // Audit: middleware logs caller+status, this records the outcome.
-            tracing::info!(target: "audit", "AUDIT remove alias='{}' db_deleted={}", alias, outcome.db_deleted);
+            tracing::info!(target: "audit", "AUDIT remove alias='{}' db_deleted={} keep_config={}", alias, outcome.db_deleted, keep_config);
+            // Mode-aware wording: keep_config deliberately keeps the
+            // registration, so "unregistered" would be false in the body.
+            let reg_state = if keep_config {
+                "config entry preserved"
+            } else {
+                "unregistered"
+            };
             let (status, message) = if outcome.db_deleted {
                 (
                     "removed",
-                    "Repo removed: FSW stopped, evicted from memory, unregistered, DB deleted"
-                        .to_string(),
+                    format!(
+                        "Repo removed: FSW stopped, evicted from memory, {}, DB deleted",
+                        reg_state
+                    ),
                 )
             } else if let Some(quarantine) = &outcome.db_quarantined {
                 (
                     "removed_db_quarantined",
                     format!(
-                        "Repo removed: FSW stopped, evicted from memory, unregistered; \
+                        "Repo removed: FSW stopped, evicted from memory, {}; \
                          DB dir survived the delete budget and was quarantined to {} \
                          (a fresh registration builds from scratch; delete it manually \
                          when convenient)",
+                        reg_state,
                         quarantine.display()
                     ),
                 )
@@ -7888,8 +7926,9 @@ async fn remove_repo_handler(
                 (
                     "removed_db_locked",
                     format!(
-                        "Repo removed: FSW stopped, evicted from memory, unregistered; \
+                        "Repo removed: FSW stopped, evicted from memory, {}; \
                          DB delete failed (still on disk at {}): {}",
+                        reg_state,
                         outcome.db_path.display(),
                         outcome
                             .db_delete_error
@@ -7907,6 +7946,7 @@ async fn remove_repo_handler(
                     "db_deleted": outcome.db_deleted,
                     "db_delete_error": outcome.db_delete_error,
                     "db_quarantined": outcome.db_quarantined,
+                    "keep_config": keep_config,
                     "message": message,
                 })),
             )
