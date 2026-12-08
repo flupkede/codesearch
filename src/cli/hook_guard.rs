@@ -737,13 +737,21 @@ async fn grep_guard(raw: &str) -> String {
             }
             let targets = grep_target_paths(&cmd);
             let mut root = None;
+            let mut covered: Vec<String> = Vec::new();
             for candidate in &targets {
                 if let Some(r) = resolve_target_git_root(candidate) {
                     if target_registered(&r) {
-                        root = Some(r);
-                        break;
+                        covered.push(candidate.clone());
+                        if root.is_none() {
+                            root = Some(r);
+                        }
                     }
                 }
+            }
+            // Docs and logs are not code: an all-md/log grep of covered
+            // paths is allowed outright, before any hub probe.
+            if all_md_log_targets(&covered) {
+                return String::new();
             }
             // Every operand is outside every indexed repo: not an indexed search.
             match root {
@@ -754,6 +762,22 @@ async fn grep_guard(raw: &str) -> String {
         }
         "Grep" => {
             let path = inp.get("path").map(ps_string).unwrap_or_default();
+            // A file target with a docs/log extension is exempt outright. A
+            // directory or cwd target (no extension in its last segment, or
+            // a dot-only cwd spelling like `.`) is exempt when a
+            // glob/include filter narrows it to md/log — an explicit file
+            // operand ignores such filters, so the extension alone decides
+            // there.
+            let file_name = path.rsplit(['/', '\\']).next().unwrap_or("");
+            let dir_ish = file_name.trim_matches('.').is_empty() || !file_name.contains('.');
+            let narrowed = ["glob", "include"].iter().any(|k| {
+                inp.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(filter_restricts_to_md_log)
+            });
+            if is_md_log_target(&path) || (dir_ish && narrowed) {
+                return String::new();
+            }
             resolve_target_git_root(&path).unwrap_or_default()
         }
         _ => return String::new(),
@@ -886,7 +910,9 @@ error, you MUST pass project=\"<repo-alias>\" (single repo) or group=\"<group>\"
 available_groups — pick from that list (the alias may differ from the folder\n\
 name).\n\n\
 Grep is always allowed for targets outside any git repo, and for repos\n\
-codesearch does not cover (no local index, no CODESEARCH_SERVER)."
+codesearch does not cover (no local index, no CODESEARCH_SERVER). Grep on\n\
+.md/.log files (docs, logs) is allowed outright — this denial means the\n\
+command also reaches code files."
     .to_string()
 }
 
@@ -1135,6 +1161,37 @@ fn drop_redirections(s: &str) -> String {
     let s = dup.replace_all(s, " ");
     let s = to.replace_all(&s, " ");
     from.replace_all(&s, " ").into_owned()
+}
+
+/// Grep on these targets is allowed outright: docs (`.md`) and logs
+/// (`.log`) are prose/records, not code — the index adds nothing there and
+/// grep is the right tool. Matched as a case-insensitive path SUFFIX, so a
+/// `*.md` glob operand qualifies and a `.log.1` rotation does not; a
+/// directory whose name happens to end in the extension is exempted with it.
+const MD_LOG_EXTS: &[&str] = &[".md", ".log"];
+
+fn is_md_log_target(path: &str) -> bool {
+    let lower = path.trim().trim_end_matches(['/', '\\']).to_lowercase();
+    MD_LOG_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Every target a docs/log file and at least one target: the grep never
+/// reads code, so the guard steps aside before any hub probe.
+fn all_md_log_targets(targets: &[String]) -> bool {
+    !targets.is_empty() && targets.iter().all(|t| is_md_log_target(t))
+}
+
+/// A Grep-tool `glob`/`include` filter restricts to md/log when its FINAL
+/// path component selects only md/log files (`*.md`, `*.log`, or a literal
+/// md/log name) — glob semantics make the last component govern every
+/// match's extension. A negation (`!…`, whole pattern or final component)
+/// or brace list stays guarded.
+fn filter_restricts_to_md_log(value: &str) -> bool {
+    let lower = value.trim().to_lowercase();
+    let last = lower.rsplit('/').next().unwrap_or("");
+    !lower.starts_with('!')
+        && !last.starts_with('!')
+        && (last.ends_with(".md") || last.ends_with(".log"))
 }
 
 // ---
@@ -2149,6 +2206,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn md_log_target_predicate() {
+        for yes in [
+            "README.md",
+            "C:/logs/app.LOG",
+            "notes.Md",
+            "/repo/build/*.log",
+            "/repo/x.md/",
+        ] {
+            assert!(is_md_log_target(yes), "{yes}");
+        }
+        for no in ["src/main.rs", "/repo", "app.log.1", "notes.md.bak", ""] {
+            assert!(!is_md_log_target(no), "{no}");
+        }
+        assert!(all_md_log_targets(&["a.md".into(), "b.LOG".into()]));
+        assert!(!all_md_log_targets(&[]), "no targets: not exempt");
+        assert!(!all_md_log_targets(&["a.md".into(), "b.rs".into()]));
+    }
+
+    #[test]
+    fn glob_filter_md_log_predicate() {
+        for yes in ["*.md", "*.LOG", "**/*.md", "docs/*/*.log", "docs/notes.md"] {
+            assert!(filter_restricts_to_md_log(yes), "{yes}");
+        }
+        for no in [
+            "*.rs",
+            "*.{md,log}",
+            "!*.md",
+            "!**/*.md",
+            "!src/*.md",
+            "Makefile",
+            "",
+            "**/*",
+        ] {
+            assert!(!filter_restricts_to_md_log(no), "{no}");
+        }
+    }
+
     // --- grep-guard HTTP decision path (in-process stub hub) ---
 
     fn grep_event(path: &Path) -> String {
@@ -2365,6 +2460,81 @@ mod tests {
         let envs = grep_env(&dead_base_url(), "0");
         let out = run_async(grep_guard(&grep_event(&fx.root_b)));
         assert!(out.is_empty(), "unregistered repo: allow, got {out}");
+        drop(envs);
+    }
+
+    fn bash_event(cmd: &str) -> String {
+        json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }).to_string()
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_allows_md_log_targets_despite_live_hub() {
+        // The stub would deny a code target (live + fresh); an empty answer
+        // proves the md/log exemption fires before any probe.
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        std::fs::write(fx.root_a.join("README.md"), "").unwrap();
+        let out = run_async(grep_guard(&grep_event(&fx.root_a.join("README.md"))));
+        assert!(out.is_empty(), "md file target: silent allow, got {out}");
+        let log = format!(
+            "{}/app.log",
+            fx.root_a.display().to_string().replace('\\', "/")
+        );
+        let out = run_async(grep_guard(&bash_event(&format!("grep -n ERROR {log}"))));
+        assert!(out.is_empty(), "log operand: silent allow, got {out}");
+        drop(envs);
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_denies_mixed_md_and_code_targets() {
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        std::fs::write(fx.root_a.join("README.md"), "").unwrap();
+        let root = fx.root_a.display().to_string().replace('\\', "/");
+        let out = run_async(grep_guard(&bash_event(&format!(
+            "grep -n TODO {root}/README.md {root}/x.cs"
+        ))));
+        let v: Value = serde_json::from_str(&out).expect("mixed targets: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        drop(envs);
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_glob_narrowed_md_search_allowed_code_not() {
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        let event = |path: String, glob: &str| {
+            json!({
+                "tool_name": "Grep",
+                "tool_input": { "path": path, "glob": glob }
+            })
+            .to_string()
+        };
+        let root = fx.root_a.display().to_string();
+        let out = run_async(grep_guard(&event(root.clone(), "**/*.md")));
+        assert!(
+            out.is_empty(),
+            "md-narrowed dir search: silent allow, got {out}"
+        );
+        // A dot-only cwd spelling is a directory target, not a file.
+        let out = run_async(grep_guard(&event(format!("{root}/."), "**/*.md")));
+        assert!(
+            out.is_empty(),
+            "cwd-spelled dir target: silent allow, got {out}"
+        );
+        let out = run_async(grep_guard(&event(root.clone(), "*.rs")));
+        let v: Value = serde_json::from_str(&out).expect("code glob: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        // A negated glob selects everything BUT md: still guarded.
+        let out = run_async(grep_guard(&event(root, "!**/*.md")));
+        let v: Value = serde_json::from_str(&out).expect("negated glob: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
         drop(envs);
     }
 
