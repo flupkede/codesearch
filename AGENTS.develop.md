@@ -242,6 +242,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — `index rm` releases a running serve's handles (2026-12-08 worktree-cleanup pattern): the reaper picks up repos.json edits with no query needed and drains removed repos with a bounded FSW join, a query for a removed alias fails as unknown instead of serving the ghost, and `--keep-config` delegates to serve (`?keep_config=true`) so the worktree is deletable right after the rm.
+
 - **Pending** — idle-eviction LMDB wedge fixed (2026-12-08 opencode incident, todo #131 wedge family): eviction joins the cancelled FSW task (bounded) instead of detaching it, so a query can no longer cold-open against the task's still-held env and wedge the repo ✗-red until a serve restart; surviving in-process holders are named in one warning line, an own-holder reopen failure reports the real cause instead of "another codesearch process", and `warmup_repo` clears stale cached conflicts like `get_or_open_stores`.
 
 - **Pending** — idle-reaper hardening: the reaper no longer evicts a repo whose lazy-open initial refresh is still running (progress-entry liveness beside the indexing markers), and vendored-rmcp sessions whose worker died while still registered answer the MCP-spec 404 instead of a 500, so clients reinitialize instead of derailing.
