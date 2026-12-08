@@ -12,7 +12,7 @@
 import assert from "node:assert/strict"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
-import { astGrepToolNames, HealthRunner, shellGrepTargets, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
+import { allMdLogTargets, astGrepToolNames, filterRestrictsToMdLog, HealthRunner, isMdLogPath, shellGrepTargets, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
 
 type Loose = Record<string, any>
 
@@ -453,6 +453,28 @@ function testShellGrepTargetsWin32(): void {
 }
 
 /* ------------------------------------------------------------------ *
+ * md/log exemption — grep on docs and logs is allowed outright
+ * ------------------------------------------------------------------ */
+
+function testMdLogExemption(): void {
+  for (const yes of ["README.md", "C:/logs/app.LOG", "notes.Md", "/repo/build/*.log", "/repo/x.md/"]) {
+    assert.ok(isMdLogPath(yes), yes)
+  }
+  for (const no of ["src/main.rs", "/repo", "app.log.1", "notes.md.bak", ""]) {
+    assert.ok(!isMdLogPath(no), no)
+  }
+  assert.ok(allMdLogTargets(["a.md", "b.LOG"]))
+  assert.ok(!allMdLogTargets([]), "no targets: not exempt")
+  assert.ok(!allMdLogTargets(["a.md", "b.rs"]))
+  for (const yes of ["*.md", "*.LOG", "**/*.md", "docs/*/*.log", "docs/notes.md"]) {
+    assert.ok(filterRestrictsToMdLog(yes), yes)
+  }
+  for (const no of ["*.rs", "*.{md,log}", "!*.md", "!**/*.md", "!src/*.md", "Makefile", "", "**/*"]) {
+    assert.ok(!filterRestrictsToMdLog(no), no)
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * waitRebuildSettled — the rebuild-wait before a guard deny
  * ------------------------------------------------------------------ */
 
@@ -606,6 +628,7 @@ async function main(): Promise<void> {
   testAstGrepToolNames()
   testShellGrepTargets()
   testShellGrepTargetsWin32()
+  testMdLogExemption()
   await testWaitRebuildSettled()
   await testWaitRebuildSettledLongPoll()
   await testHealthRunner()

@@ -644,6 +644,48 @@ async function main(): Promise<void> {
   await before({ tool: "bash", input: { command: "find . -type f | grep -v x | sort" }, sessionID: "s3" })
   await before({ tool: "bash", input: { command: "grep -rn x .", workdir: "/tmp/elsewhere" }, sessionID: "s3" })
 
+  // md/log exemption: a docs/log target is allowed outright — native file
+  // path, md-narrowed directory search and shell operand alike — while a
+  // mixed md/code command stays guarded.
+  await before({ tool: "grep", input: { pattern: "x", path: "/work/my-service/README.md" }, sessionID: "s3" })
+  await before({ tool: "grep", input: { pattern: "x", path: "/work/my-service/docs", include: "*.md" }, sessionID: "s3" })
+  // A dot-only cwd spelling is a directory target, not a file.
+  await before({ tool: "grep", input: { pattern: "x", path: "/work/my-service/.", include: "*.md" }, sessionID: "s3" })
+  await before({ tool: "bash", input: { command: "grep -n TODO README.md" }, sessionID: "s3" })
+  let mixedBlocked = ""
+  try {
+    await before({ tool: "bash", input: { command: "grep -n x README.md src/" }, sessionID: "s3" })
+  } catch (err) {
+    mixedBlocked = String(err)
+  }
+  assert.match(mixedBlocked, /shell grep is blocked/, "mixed md/code targets stay guarded")
+  assert.match(mixedBlocked, /\.md\/\.log files/, "denial names the md/log allowance")
+
+  // Sanctioned greps must not get the post-hoc bypass tip either: the
+  // after-hook leaves an md/log grep's output untouched. Distinct session
+  // IDs so each assertion discriminates independently of the other's
+  // one-time-per-session marking.
+  const mdNativeAfter: Loose = {
+    tool: "grep",
+    status: "completed",
+    sessionID: "s3-md-native",
+    callID: "g-md",
+    input: { pattern: "x", path: "/work/my-service/README.md" },
+    result: { output: "README.md:1: x" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](mdNativeAfter)
+  assert.doesNotMatch(String(mdNativeAfter.result.output), /tip:/, "sanctioned native md grep gets no tip")
+  const mdBashAfter: Loose = {
+    tool: "bash",
+    status: "completed",
+    sessionID: "s3-md-bash",
+    callID: "b-md",
+    input: { command: "grep -n TODO README.md" },
+    result: { output: "README.md:1: TODO" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](mdBashAfter)
+  assert.doesNotMatch(String(mdBashAfter.result.output), /tip:/, "sanctioned md shell grep gets no bypass tip")
+
   // The same denial names ast-grep once the session's tool map has it.
   const astBlocked = await setupPlugin("/work/my-service")
   const astContext = userMessage("s6", "agb1", "Migrate the call sites")

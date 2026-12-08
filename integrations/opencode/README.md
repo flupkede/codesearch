@@ -332,6 +332,13 @@ The native `grep`/`glob` guards follow the same rule: a call carrying its own
 `path` is resolved from that path, so a Grep aimed into another indexed repo is
 denied by that repo's alias, and a path outside every index is allowed.
 
+**md/log exemption**: grep on `.md` and `.log` files is allowed outright in
+every mode — docs and logs are not code, so the index adds nothing there. The
+exemption applies when every file-reading target ends in `.md`/`.log`
+(case-insensitive): a shell grep's operands, a native Grep `path` pointing at
+a file, or a directory/cwd search narrowed by an `include`/`glob` filter of
+`*.md`/`*.log`. A mixed command (docs **and** code) stays guarded.
+
 Registration note: a registered PARENT directory that contains nested git
 repos (the "umbrella" shape) also triggers a scope line telling the model to
 run `codesearch index add .` in the child for a complete repo-local index.

@@ -1596,6 +1596,40 @@ function parseGrepArgs(args: string[]): { recursive: boolean; operands: string[]
   return { recursive, operands }
 }
 
+/* ------------------------------------------------------------------ *
+ * md/log exemption — grep on docs and logs is allowed outright
+ * ------------------------------------------------------------------ */
+
+/**
+ * `.md`/`.log` targets are prose and records, not code: the index adds
+ * nothing there and grep is the right tool. Matched as a case-insensitive
+ * path SUFFIX, so a `*.md` glob operand qualifies and a `.log.1` rotation
+ * does not; a directory whose name happens to end in the extension is
+ * exempted with it.
+ */
+export function isMdLogPath(path: string): boolean {
+  const lower = String(path ?? "").trim().replace(/[\\/]+$/, "").toLowerCase()
+  return lower.endsWith(".md") || lower.endsWith(".log")
+}
+
+/** Every target a docs/log file and at least one target: never reads code. */
+export function allMdLogTargets(targets: string[]): boolean {
+  return targets.length > 0 && targets.every(isMdLogPath)
+}
+
+/**
+ * A glob/include filter restricts to md/log when its FINAL path component
+ * selects only md/log files (`*.md`, `*.log`, or a literal md/log name) —
+ * glob semantics make the last component govern every match's extension. A
+ * negation (`!…`, whole pattern or final component) or brace list stays
+ * guarded.
+ */
+export function filterRestrictsToMdLog(value: string): boolean {
+  const v = String(value ?? "").trim().toLowerCase()
+  const last = v.split("/").pop() ?? ""
+  return !v.startsWith("!") && !last.startsWith("!") && (last.endsWith(".md") || last.endsWith(".log"))
+}
+
 /**
  * Resolve a shell operand to an absolute, lexically normalized path.
  *
@@ -1797,6 +1831,26 @@ export default {
       const target = typeof input?.path === "string" ? input.path.trim() : ""
       if (target) return projectForPath(resolveShellPath(target, directory))
       return projectForPath(directory)
+    }
+
+    /**
+     * A native grep whose target is md/log-only: a docs/log file path, or a
+     * directory/cwd target (no extension in its last segment, or a dot-only
+     * cwd spelling like `.`) narrowed by an include/glob filter to md/log.
+     * An explicit file operand ignores such filters, so the extension alone
+     * decides there.
+     */
+    function mdLogGrepEvent(event: Loose): boolean {
+      const input = isPlainObject(event?.input) ? event.input : undefined
+      const path = typeof input?.path === "string" ? input.path.trim() : ""
+      if (isMdLogPath(path)) return true
+      const file_name = path.split(/[\\/]/).pop() ?? ""
+      const dirIsh = /^\.*$/.test(file_name) || !file_name.includes(".")
+      if (!dirIsh) return false
+      return ["include", "glob"].some((k) => {
+        const v = input?.[k]
+        return typeof v === "string" && filterRestrictsToMdLog(v)
+      })
     }
 
     /* ---------------- health + status refresh ---------------- */
@@ -2055,6 +2109,9 @@ export default {
       if (astGrep.length > 0) {
         lines.push(`  - ${astGrep.join(" / ")} for syntax-shaped queries and multi-file rewrites (structure, not text)`)
       }
+      if (tool === "grep") {
+        lines.push(`Grep on .md/.log files (docs, logs) is allowed outright — this denial means the target also reaches code files.`)
+      }
       lines.push(
         `If codesearch is genuinely unavailable, set "guards": { "mode": "off" } in ~/.config/opencode/codesearch.json (or CODESEARCH_PLUGIN_GUARDS=off) and retry.`,
       )
@@ -2082,6 +2139,7 @@ export default {
         `  - find { project: "${alias}", symbol: "<name>", kind: "definition" | "usages" | "imports" | "dependents" }\n` +
         `  - get_chunk { project: "${alias}", chunk_id: <id> }\n` +
         `Stream filters (git log | grep -i fix) and greps outside every indexed project are not blocked.\n` +
+        `Grep on .md/.log files (docs, logs) is allowed outright — this denial means the command also reaches code files.\n` +
         `If codesearch is genuinely unavailable, set "guards": { "bash": false } in ~/.config/opencode/codesearch.json (or CODESEARCH_PLUGIN_BASH_GUARD=0) and retry.`
       )
     }
@@ -2125,6 +2183,7 @@ export default {
           const workdir = bashToolWorkdir(event) || directory
           const covered = coveredGrepTargets(command, workdir)
           if (!covered.length) return
+          if (allMdLogTargets(covered.map((c) => c.target))) return // docs/logs: grep is the right tool
           if (settings.guards.mode === "nudge") return
           if (health.state !== "ok") return // fail open unless the hub is confirmed up
           if (!(await guardRebuildSettled(covered[0].target))) return // still rebuilding at the cap: grep is all you have
@@ -2132,6 +2191,7 @@ export default {
         } else {
           if (settings.guards.mode !== "block") return
           if (!settings.guards.tools.includes(tool)) return
+          if (tool === "grep" && mdLogGrepEvent(event)) return // docs/logs: grep is the right tool
           const repo = projectForTool(event)
           if (!repo) return
           if (health.state !== "ok") return // fail open unless the hub is confirmed up
@@ -2178,6 +2238,7 @@ export default {
       if (!command) return
       const covered = coveredGrepTargets(command, bashToolWorkdir(event) || directory)
       if (!covered.length) return
+      if (allMdLogTargets(covered.map((c) => c.target))) return // sanctioned grep: no bypass tip
       const sessionID = String(event?.sessionID ?? "unknown")
       if (!markSeen(nudged, sessionID)) return
       const existing = typeof result.output === "string" ? result.output : ""
@@ -2228,6 +2289,7 @@ export default {
 
     function nudgeOnce(event: Loose, result: Loose, scope: ScopeInfo): void {
       if (settings.guards.mode === "off") return
+      if (String(event?.tool ?? "").toLowerCase() === "grep" && mdLogGrepEvent(event)) return // sanctioned grep: no tip
       const sessionID = String(event?.sessionID ?? "unknown")
       if (!markSeen(nudged, sessionID)) return
       const existing = typeof result.output === "string" ? result.output : ""
