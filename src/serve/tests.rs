@@ -4755,6 +4755,52 @@ async fn reaper_drains_a_repo_removed_from_the_config_file() {
     );
 }
 
+/// The sweep must reconcile open entries against the config, not trust the
+/// mtime-gated diff: a config edit landing inside a cold open re-creates a
+/// ghost AFTER the reload consumed the mtime (the open's insert into `repos`
+/// happens last), and the diff-based drain never sees it again — the ghost
+/// then held the LMDB mmap plus the worktree watch handle until the 30-minute
+/// idle eviction. The reconcile drains ANY open entry the config no longer
+/// registers, however it got there.
+#[tokio::test]
+async fn reaper_reconciles_open_entries_absent_from_the_config() {
+    let (tmp, repo_path, state) = state_with_repo("ghostrec");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("ghostrec", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // Consume the reload's mtime WITHOUT draining — the cold-open race shape:
+    // the config edit landed while the open was in flight, the earlier
+    // sweep's reload reported the removal and found nothing to drain.
+    ReposConfig::default()
+        .save_to(&tmp.path().join("repos.json"))
+        .unwrap();
+    let _ = state.reload_if_changed().unwrap();
+
+    // The cold open completes after that drain: the ghost lands in the map.
+    state.repos.insert(
+        "ghostrec".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    state.reaper_sweep().await;
+
+    assert!(
+        !state.repos.contains_key("ghostrec"),
+        "the sweep must reconcile open entries against the config, not trust \
+         the consumed mtime diff"
+    );
+}
+
 /// `reload_if_changed` reports the aliases the new config dropped and swaps
 /// the config in, but leaves the open-state entries for the reaper's drain:
 /// the query-path callers only need the config view, and the drain needs the

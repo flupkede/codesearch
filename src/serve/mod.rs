@@ -764,6 +764,29 @@ impl ServeState {
             Vec::new()
         });
         self.drain_removed_repos(&removed).await;
+        // Reconcile beyond the mtime-gated diff: a config edit landing inside
+        // a cold open re-creates a ghost AFTER the reload consumed the mtime
+        // (the open's insert into `repos` happens last), and the diff-based
+        // drain above never sees it again. Draining every open entry the
+        // config no longer registers makes the sweep independent of reload
+        // timing. A poisoned config lock skips ONLY the reconcile — an empty
+        // registered set here would drain every open repo.
+        let ghosts: Vec<String> = match self.config.read() {
+            Ok(c) => {
+                let registered: std::collections::HashSet<String> =
+                    c.repos.keys().cloned().collect();
+                self.repos
+                    .iter()
+                    .map(|e| e.key().clone())
+                    .filter(|a| !registered.contains(a))
+                    .collect()
+            }
+            Err(_) => {
+                warn!("reaper reconcile skipped: config lock poisoned");
+                Vec::new()
+            }
+        };
+        self.drain_removed_repos(&ghosts).await;
         let evicted = self.evict_idle_repos().await;
         self.sweep_index_tasks();
         self.recover_readonly_fallbacks();
