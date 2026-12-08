@@ -2,7 +2,7 @@
 //! Claude Code edit guards as native subcommands. One process per hook call:
 //! no pwsh/bash, no jq, no spawned `git`.
 //!
-//! Contract, identical to the scripts (spec: commit e5c7d5d):
+//! Contract (spec: commit e5c7d5d):
 //! - the event JSON arrives on stdin
 //! - stdout carries the same JSON the scripts write; a silent allow is
 //!   empty stdout

@@ -1186,7 +1186,7 @@ export class HealthRunner {
  * running at `waitMs` — grep is genuinely all you have. `waitMs <= 0` settles
  * immediately, preserving the pre-wait deny behavior. Probe failures and
  * non-404 HTTP errors do not settle: they mean "no fresh signal", so the wait
- * continues until the cap (mirrors the Claude grep-guard hook twins).
+ * continues until the cap (mirrors the native Claude grep-guard hook).
  * Exported for test/unit.ts.
  */
 export async function waitRebuildSettled(opts: {
