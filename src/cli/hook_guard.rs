@@ -4,7 +4,7 @@
 //!
 //! Contract (spec: commit e5c7d5d):
 //! - the event JSON arrives on stdin
-//! - stdout carries the same JSON the scripts write; a silent allow is
+//! - stdout carries the hook's JSON decision; a silent allow is
 //!   empty stdout
 //! - the process ALWAYS exits 0, even on internal error (fail-open), so
 //!   the entry points swallow every failure
@@ -26,7 +26,7 @@ const STATE_FILE_NAME: &str = ".codesearch-edit-guard-state.json";
 /// A consultation unblocks edits for this many seconds (5 minutes).
 const WINDOW_SECS: i64 = 300;
 /// Opts a pure remote-serve setup into enforcement without a local
-/// repos.json. No core constant exists; the script twins use the bare name.
+/// repos.json. No core constant exists.
 const SERVER_ENV: &str = "CODESEARCH_SERVER";
 
 /// `Edit`/`Write`/`MultiEdit` — the PreToolUse tools edit-guard fires on.
@@ -671,18 +671,18 @@ fn checked_recently(state: &Map<String, Value>, key: &str, now: i64) -> bool {
 }
 
 // ---
-// grep-guard (`codesearch hook grep-guard`) — port of grep-guard.{sh,ps1}
+// grep-guard (`codesearch hook grep-guard`)
 // ---
 
 /// The Bash-tool escape hatch: these tokens invoke the grep family (whole
 /// tokens, `.exe` and path prefixes stripped, quoted spans removed first).
 const GREP_FAMILY: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "rg"];
 /// In-flight-rebuild wait cap, parity with the opencode grep-guard plugin
-/// (0 = legacy instant WAIT deny; the twins use the bare env name).
+/// (0 = legacy instant WAIT deny).
 const GREP_WAIT_ENV: &str = "CODESEARCH_GREP_GUARD_WAIT_MS";
 const DEFAULT_WAIT_CAP_MS: u64 = 120_000;
-/// Bearer key for the /indexing probe on a network-bound serve (the twins
-/// use the bare name; distinct from the serve's management key).
+/// Bearer key for the /indexing probe on a network-bound serve (distinct
+/// from the serve's management key).
 const API_KEY_ENV: &str = "CODESEARCH_API_KEY";
 /// Liveness probe answer time — keeps grep latency low; /healthz is instant.
 const PROBE_TIMEOUT_SECS: u64 = 2;
@@ -1195,10 +1195,10 @@ fn filter_restricts_to_md_log(value: &str) -> bool {
 }
 
 // ---
-// web-guard (`codesearch hook web-guard`) — port of web-guard.{sh,ps1}
+// web-guard (`codesearch hook web-guard`)
 // ---
 
-/// Web-steer retry cache, shared with the script twins: `$TEMP` (Windows) or
+/// Web-steer retry cache: `$TEMP` (Windows) or
 /// `${TMPDIR:-/tmp}` plus this name; `{ "<tool>|<mount>": <unix secs> }`.
 const WEB_CACHE_FILE_NAME: &str = ".codesearch-web-guard.json";
 const WEB_CACHE_TTL_SECS: i64 = 300;
@@ -1395,8 +1395,7 @@ fn write_web_cache(cache: &Map<String, Value>) {
 }
 
 // ---
-// subagent-preamble (`codesearch hook subagent-preamble`) — port of
-// subagent-preamble.{sh,ps1}
+// subagent-preamble (`codesearch hook subagent-preamble`)
 // ---
 
 /// Idempotency marker: a prompt already carrying it is left untouched.
@@ -1414,9 +1413,8 @@ pub fn run_subagent_preamble() {
 
 /// The rewritten-input decision for one Agent event, or empty when nothing
 /// to inject (non-Agent tool, no prompt, marker already present). An EMPTY
-/// prompt is also skipped — a deliberate divergence from the twins, which
-/// rewrite it: the spawn fails downstream regardless, so there is nothing
-/// to steer.
+/// prompt is also skipped: the spawn fails downstream regardless, so there
+/// is nothing to steer.
 fn subagent_preamble(raw: &str) -> String {
     let Ok(data) = serde_json::from_str::<Value>(raw.trim()) else {
         return String::new();
@@ -2538,6 +2536,7 @@ mod tests {
         drop(envs);
     }
 
+    #[serial]
     #[test]
     fn grep_guard_extensionless_file_operand_stays_guarded() {
         let fx = fixture();
