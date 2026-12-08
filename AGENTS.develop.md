@@ -242,6 +242,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — idle-eviction LMDB wedge fixed (2026-12-08 opencode incident, todo #131 wedge family): eviction joins the cancelled FSW task (bounded) instead of detaching it, so a query can no longer cold-open against the task's still-held env and wedge the repo ✗-red until a serve restart; surviving in-process holders are named in one warning line, an own-holder reopen failure reports the real cause instead of "another codesearch process", and `warmup_repo` clears stale cached conflicts like `get_or_open_stores`.
+
 - **Pending** — idle-reaper hardening: the reaper no longer evicts a repo whose lazy-open initial refresh is still running (progress-entry liveness beside the indexing markers), and vendored-rmcp sessions whose worker died while still registered answer the MCP-spec 404 instead of a 500, so clients reinitialize instead of derailing.
 
 - **Pending** — audit debt fixes: the GPU embedding flag now requires a loadable DirectML runtime (no more GPU caps and GPU log on CPU-fallback hardware), the progress registry's check-and-insert is atomic so concurrent same-repo passes cannot blank each other's live progress, the idle reaper unloads embedding models in a blocking task instead of stalling its Tokio worker, and the Docker warmup ships only the model cache with a header that matches the runtime-stage design.
