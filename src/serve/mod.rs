@@ -752,7 +752,7 @@ impl ServeState {
     /// idle past their window and persist last-use times. Split from the
     /// reaper loop so the wiring is directly testable.
     pub(crate) async fn reaper_sweep(self: &Arc<Self>) {
-        let evicted = self.evict_idle_repos();
+        let evicted = self.evict_idle_repos().await;
         self.sweep_index_tasks();
         self.recover_readonly_fallbacks();
         self.spawn_auto_compacts(&evicted).await;
@@ -5233,41 +5233,36 @@ impl ServeState {
             .unwrap_or_else(|| std::time::Duration::from_secs(REPO_IDLE_TIMEOUT_SECS))
     }
 
-    /// Warn when an evicted repo's LMDB env is still held in-process.
+    /// Name every in-process holder that still keeps an evicted repo's LMDB
+    /// env open after the FSW join.
     ///
-    /// Eviction logs "DB closed", but that only drops *our* map entry: any
-    /// other live holder — most often a leaked indexing task — keeps the env
-    /// and the `.writer.lock` open, and every later write then fails with
-    /// "Database is locked by another process" on a repo the log said was
-    /// closed. Naming the holders turns a two-day silent failure into one
-    /// warning line.
+    /// A surviving holder means a leaked or still-running task kept its
+    /// `Arc<SharedStores>` clone alive past eviction: the repo cannot reopen
+    /// until it drops (every attempt trips the double-open guard), so the
+    /// next query's retry spins on a failure the log already called "DB
+    /// closed". Naming the holders turns that silent wedge into one
+    /// actionable warning line (2026-12-08 opencode incident: the repo
+    /// rendered ✗ error for hours, curable only by a serve restart).
     ///
-    /// Gated on a still-running index task: the idle reaper evicts repos only
-    /// when they are not indexing, so a live task at eviction time means its
-    /// marker is missing or was dropped by another flow (e.g. a stale
-    /// non-Reindex marker) — the leak/teardown signature. Without that gate
-    /// the warning would fire on every eviction, because a just-cancelled FSW
-    /// drains asynchronously and still holds the env for a moment.
-    fn warn_if_still_held(&self, alias: &str) {
-        let leaked_task = self
-            .index_tasks
-            .get(alias)
-            .is_some_and(|entry| !entry.value().handle.is_finished());
-        if !leaked_task {
-            return;
-        }
+    /// MUST run after [`Self::await_fsw_shutdown`] — before the join a
+    /// just-cancelled FSW task still legitimately holds the env for a
+    /// moment, and warning then would fire on every eviction.
+    ///
+    /// Returns the holder descriptions so tests can assert on them.
+    fn warn_evicted_env_survivors(&self, alias: &str) -> Vec<String> {
         let Some(project_path) = self.config.read().ok().and_then(|c| c.resolve(alias)) else {
-            return;
+            return Vec::new();
         };
         let holders = crate::lmdb_registry::open_holders_under(&project_path.join(DB_DIR_NAME));
         if !holders.is_empty() {
             tracing::warn!(
-                "⚠️ Evicted '{}' but its LMDB env is still open in-process ({}) — writes will \
-                 fail with \"locked by another process\" until the holder drops",
+                "⚠️ Evicted '{}' but its LMDB env is still held in-process ({}) — \
+                 the repo cannot reopen until the holder drops; the next query retries",
                 alias,
                 holders.join(", ")
             );
         }
+        holders
     }
 
     /// Whether an indexing pass is running for `alias` right now, per the
@@ -5288,13 +5283,16 @@ impl ServeState {
     /// Evict all repos that have been idle longer than the timeout.
     ///
     /// Closes DB handles, stops FSW, and releases memory. The repo will be
-    /// automatically re-opened (and re-warmed) on the next query.
+    /// automatically re-opened (and re-warmed) on the next query. The
+    /// cancelled FSW task is joined (bounded) before the repo becomes
+    /// reopenable, so its `Arc<SharedStores>` clones — and the LMDB env —
+    /// are actually gone when this returns.
     /// Active reindexes are never evicted, and their idle clock restarts on
     /// every sweep they are seen indexing.
     ///
     /// Returns the evicted aliases so the reaper can chain auto-compact
     /// maintenance ([`Self::spawn_auto_compacts`]) onto the eviction.
-    pub(crate) fn evict_idle_repos(&self) -> Vec<String> {
+    pub(crate) async fn evict_idle_repos(&self) -> Vec<String> {
         let timeout = self.idle_timeout();
         let now = std::time::Instant::now();
 
@@ -5340,23 +5338,20 @@ impl ServeState {
         }
 
         for alias in &to_evict {
-            // Detach the FSW handle (no-op for Warm/Readonly/Conflicted — they
-            // have no FSW task). Eviction frees memory; the DB dir is NOT
-            // deleted (the repo can be re-opened on the next query), so we
-            // don't need to await — the cancelled task drains on its own.
-            self.fsw_tasks.remove(alias);
             // Cached C# symbol-index state must not outlive the repo (see
             // clear_csharp_index_state): without this, an Error entry frozen
             // from a lost double-open race renders red forever.
             self.clear_csharp_index_state(alias);
+            let mut had_stores = false;
             match self.repos.remove(alias) {
                 Some((_, RepoState::Write { cancel_token, .. })) => {
                     cancel_token.cancel();
+                    had_stores = true;
                     self.last_access.remove(alias);
                     info!("🕐 Evicted idle repo '{}' (FSW stopped, DB closed)", alias);
-                    self.warn_if_still_held(alias);
                 }
                 Some((_, RepoState::Warm { .. } | RepoState::Readonly { .. })) => {
+                    had_stores = true;
                     self.last_access.remove(alias);
                     info!("🕐 Evicted idle repo '{}' (DB closed)", alias);
                 }
@@ -5366,6 +5361,17 @@ impl ServeState {
                 None => {
                     self.last_access.remove(alias);
                 }
+            }
+            // Join the cancelled FSW task (no-op when there is none) instead
+            // of detaching it: a query racing the detached drain cold-opened
+            // the repo while the task still held the LMDB env, tripped the
+            // double-open guard and cached Conflicted — every later retry
+            // failed while the holder lived (2026-12-08 opencode incident,
+            // repo rendered ✗ error until serve restarted). The join is
+            // bounded, so a stuck task still detaches.
+            self.await_fsw_shutdown(alias).await;
+            if had_stores {
+                self.warn_evicted_env_survivors(alias);
             }
         }
 

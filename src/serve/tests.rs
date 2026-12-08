@@ -3986,8 +3986,8 @@ async fn index_rm_deletes_db_while_serve_holds_real_lmdb_env() {
 /// on a repo whose rebuild lost a one-shot LMDB double-open race days
 /// earlier.
 #[serial_test::serial]
-#[test]
-fn evicting_idle_repo_clears_frozen_csharp_error_state() {
+#[tokio::test]
+async fn evicting_idle_repo_clears_frozen_csharp_error_state() {
     let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "1")]);
     let state = ServeState::new(ReposConfig::default(), None);
 
@@ -4005,7 +4005,7 @@ fn evicting_idle_repo_clears_frozen_csharp_error_state() {
         std::time::Instant::now() - std::time::Duration::from_secs(5),
     );
 
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
 
     assert!(
         !state.csharp_index_status.contains_key("frozen"),
@@ -4199,7 +4199,7 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
         .insert("longbuild".to_string(), long_ago());
     assert!(state.begin_indexing("longbuild", IndexingOwner::Reindex));
 
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         state.repos.contains_key("longbuild"),
         "a repo past the idle timeout must not be evicted while it is indexing"
@@ -4211,7 +4211,7 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
     );
 
     state.end_indexing("longbuild", IndexingOwner::Reindex);
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         state.repos.contains_key("longbuild"),
         "the first sweep after the build must find the repo fresh, not idle"
@@ -4221,7 +4221,7 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
     state
         .last_access
         .insert("longbuild".to_string(), long_ago());
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         !state.repos.contains_key("longbuild"),
         "a repo idle past the timeout with no build running must still be evicted"
@@ -4267,7 +4267,7 @@ async fn idle_reaper_spares_a_repo_with_a_live_progress_entry() {
 
     // The refresh's published entry (the pass owns the guard while running).
     let guard = crate::index::progress::begin(&db_path);
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         state.repos.contains_key("lazyrefresh"),
         "a repo past the idle timeout must not be evicted while its initial refresh runs"
@@ -4280,7 +4280,7 @@ async fn idle_reaper_spares_a_repo_with_a_live_progress_entry() {
 
     // The pass finished (guard dropped): the restarted clock keeps it safe.
     drop(guard);
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         state.repos.contains_key("lazyrefresh"),
         "the first sweep after the refresh must find the repo fresh, not idle"
@@ -4290,10 +4290,117 @@ async fn idle_reaper_spares_a_repo_with_a_live_progress_entry() {
     state
         .last_access
         .insert("lazyrefresh".to_string(), long_ago());
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         !state.repos.contains_key("lazyrefresh"),
         "a repo idle past the timeout with no refresh running must still be evicted"
+    );
+}
+
+/// Eviction must join the cancelled FSW task instead of detaching it.
+///
+/// A detached task keeps its `Arc<SharedStores>` clone — and therefore the
+/// LMDB env — open for a moment after eviction returns; a query arriving in
+/// that window cold-opened the repo, tripped the double-open guard and
+/// cached `Conflicted`, which then failed every retry while the holder lived
+/// (2026-12-08 opencode incident: repo rendered ✗ error until serve
+/// restarted). The join makes eviction return only after the env is
+/// actually released (bounded — a stuck task still detaches).
+#[tokio::test]
+#[serial]
+async fn eviction_joins_the_cancelled_fsw_task_before_releasing_the_repo() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "1")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("evictjoin".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("evictjoin", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // A Write repo whose "FSW" task lingers 300 ms AFTER the cancel before
+    // dropping its stores clone — exactly the detached-drain window.
+    let cancel = CancellationToken::new();
+    let task_stores = stores.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(task_stores);
+    });
+    state.repos.insert(
+        "evictjoin".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: cancel,
+        },
+    );
+    state.fsw_tasks.insert("evictjoin".to_string(), handle);
+    state.last_access.insert(
+        "evictjoin".to_string(),
+        std::time::Instant::now() - Duration::from_secs(5),
+    );
+
+    let evicted = state.evict_idle_repos().await;
+    assert_eq!(evicted, vec!["evictjoin".to_string()]);
+    assert!(
+        state.fsw_tasks.get("evictjoin").is_none(),
+        "eviction must join and drop the FSW handle, not leave it in the map"
+    );
+
+    // The join guarantees the env is released when eviction returns, so an
+    // immediate reopen must succeed — with the old detach it raced the
+    // 300 ms holder and failed with a double-open conflict.
+    state
+        .get_or_open_stores("evictjoin", true)
+        .await
+        .expect("repo must be immediately reopenable after eviction joined the FSW drain");
+}
+
+/// `warn_evicted_env_survivors` must name a holder that outlives the FSW
+/// join — the leak signature the old index-task-gated warning missed — and
+/// stay silent once every holder has dropped.
+#[tokio::test]
+#[serial]
+async fn eviction_names_surviving_in_process_env_holders() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "1")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("evictsurv".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("evictsurv", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // Simulate the leak: the map entry is gone, but a clone survives the
+    // eviction's FSW join.
+    state.repos.remove("evictsurv");
+    let survivors = state.warn_evicted_env_survivors("evictsurv");
+    assert!(
+        !survivors.is_empty(),
+        "a live Arc<SharedStores> clone past eviction must be named as an env holder"
+    );
+
+    drop(stores);
+    let survivors = state.warn_evicted_env_survivors("evictsurv");
+    assert!(
+        survivors.is_empty(),
+        "with every holder dropped there is nothing left to warn about"
     );
 }
 
