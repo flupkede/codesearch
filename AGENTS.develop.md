@@ -141,8 +141,9 @@ chunking only.
 
 GitHub Actions produces release binaries per tag (plain + `-with-csharp`
 variants): `codesearch-{windows-x86_64.zip,linux-x86_64.tar.gz,macos-arm64.tar.gz}`.
-Single-file native binaries, no runtime dependencies. macOS build is manual-trigger
-only (expensive runners).
+Single-file native binaries, no runtime dependencies. All three platforms
+build on every tag push; on a manual `workflow_dispatch` the macOS job can be
+skipped via its `include_macos` input (cost knob, default on).
 
 ---
 
