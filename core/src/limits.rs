@@ -193,6 +193,33 @@ pub fn embed_device() -> anyhow::Result<EmbedDevice> {
     anyhow::bail!("Invalid {EMBED_DEVICE_ENV}='{value}'; use cpu, gpu or auto")
 }
 
+/// Environment variable pinning the DirectML adapter index
+/// (`CODESEARCH_DIRECTML_DEVICE`).
+pub const DIRECTML_DEVICE_ENV: &str = "CODESEARCH_DIRECTML_DEVICE";
+
+/// Parse [`DIRECTML_DEVICE_ENV`]: the DXGI adapter index the DirectML EP
+/// should use. Unset/empty means DirectML's own default selection, which is
+/// driver-dependent on hybrid laptops — the adapter Windows enumerates first
+/// is not guaranteed to be the integrated one. An invalid value is an error,
+/// not a silent default: a typo must not land embedding on a different
+/// adapter than the one configured.
+pub fn directml_device() -> anyhow::Result<Option<i32>> {
+    let Ok(value) = std::env::var(DIRECTML_DEVICE_ENV) else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match value.parse::<i32>() {
+        Ok(id) if id >= 0 => Ok(Some(id)),
+        _ => anyhow::bail!(
+            "Invalid {DIRECTML_DEVICE_ENV}='{value}'; use a non-negative DXGI adapter index \
+             (Task Manager's GPU numbering is performance-sorted, not DXGI order)"
+        ),
+    }
+}
+
 /// Duty-cycle pause between background embedding mini-batches.
 pub fn embed_pause() -> Duration {
     Duration::from_millis(env_parsed::<u64>(EMBED_PAUSE_MS_ENV).unwrap_or(DEFAULT_EMBED_PAUSE_MS))

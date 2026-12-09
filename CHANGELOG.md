@@ -40,6 +40,10 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **`CODESEARCH_INDEX_JOBS` defaults to 2** (was 1). Embedding already serialises on the per-model mutex, so a second background job mostly overlaps CPU-bound phases with the other's embedding waits; the post-#317 memory work (batch caps, arena off, model reaping) lowered the per-job footprint enough to make the extra concurrent job safe. Set `CODESEARCH_INDEX_JOBS=1` on constrained machines.
 
+### Added
+
+- **`CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter.** DirectML's default adapter selection is driver-dependent on hybrid laptops (the "device 0 = iGPU" assumption was a one-machine observation), so embedding could land on the discrete GPU and pay PCIe for every spill. The knob pins the DXGI adapter index; the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N") so the choice is verifiable in Task Manager's Compute engine. An invalid value is an error naming the variable, never a silent default.
+
 ### Fixed
 
 - **Peer secrets can live in the environment instead of plaintext `repos.json`: `remote add --api-key-env VAR`.** The peer entry stores only the variable *name* (`api_key_env`), resolved at request time — an inline `api_key` still wins, a named-but-unset variable sends no key and the remote's own 401 surfaces through federation's warning path, and the two `remote add` key flags are mutually exclusive. All federation call sites (`post_search`, `get_chunk`, `send_management`) and the standalone-TUI key resolution now go through `effective_api_key()`; `GET /remotes` projects the variable name (never a value) alongside the existing api_key-less view.
