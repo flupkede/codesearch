@@ -15,6 +15,7 @@ mod rest_mirrors;
 mod tui;
 mod tui_common;
 mod tui_remote;
+mod wake;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9368,6 +9369,11 @@ pub async fn run_serve(
 fn spawn_status_refresher(state: Arc<ServeState>) {
     let handle = state.status_snapshot.clone();
     let interval = crate::mcp::status_snapshot::refresh_interval();
+    // Wake-sweep state lives in this task: only it reads the baselines, and
+    // a serve restart re-baselines by design (first pass never wakes). Option
+    // so the blocking pass can take it and hand it back each cycle.
+    let mut wake_sweep = Some(wake::WakeSweep::new());
+    let mut wake_last = std::time::Instant::now();
     tokio::spawn(async move {
         loop {
             let snap = tokio::task::spawn_blocking({
@@ -9387,6 +9393,34 @@ fn spawn_status_refresher(state: Arc<ServeState>) {
             // Worktree discovery rides the same cadence; the throttle inside
             // bounds it to one git-listing pass per interval.
             state.discover_worktrees().await;
+            // Wake sweep rides the same loop, throttled to its own (slower)
+            // interval: one spawn-free HEAD read per unwatched repo.
+            if wake::wake_enabled() && wake_last.elapsed() >= wake::wake_poll_interval() {
+                wake_last = std::time::Instant::now();
+                let detected = tokio::task::spawn_blocking({
+                    let state = state.clone();
+                    let mut sweep = wake_sweep.take().unwrap_or_default();
+                    move || {
+                        let wakes = sweep.detect(&state.config_snapshot(), &state);
+                        (sweep, wakes)
+                    }
+                })
+                .await
+                .map(|(sweep, wakes)| {
+                    wake_sweep = Some(sweep);
+                    wakes
+                })
+                .unwrap_or_default();
+                for candidate in detected {
+                    // Stage 4 replaces this with the debounced wake action.
+                    tracing::debug!(
+                        "wake sweep: branch switch on idle repo '{}' ({} → {})",
+                        candidate.alias,
+                        &candidate.old_head,
+                        &candidate.new_head
+                    );
+                }
+            }
             tokio::time::sleep(interval).await;
         }
     });

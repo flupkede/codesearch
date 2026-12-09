@@ -663,7 +663,7 @@ impl GitHeadWatcher {
     }
 
     /// Resolve the actual HEAD file path, handling worktrees.
-    fn resolve_head_path(git_root: &Path) -> PathBuf {
+    pub(crate) fn resolve_head_path(git_root: &Path) -> PathBuf {
         let git_entry = git_root.join(".git");
 
         if git_entry.is_file() {
