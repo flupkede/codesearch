@@ -11,6 +11,8 @@ fn clear_env() -> EnvRestore {
         EMBED_THREADS_ENV,
         EMBED_DEVICE_ENV,
         EMBED_BATCH_SIZE_ENV,
+        DIRECTML_DEVICE_ENV,
+        GPU_DUTY_TARGET_ENV,
         EMBED_PAUSE_MS_ENV,
         MIN_FREE_MB_ENV,
         MAX_CHUNKS_PER_BATCH_ENV,
@@ -114,6 +116,64 @@ fn env_overrides_parse() {
         Duration::ZERO,
         "0 must disable model unloading"
     );
+}
+
+/// CODESEARCH_GPU_DUTY_TARGET: unset/empty = 0.9 (the perceptible-threshold
+/// default), a fraction in [0.1, 1.0] pins that duty, 1.0 disables the
+/// duty pause, anything else is an error naming the variable.
+#[test]
+#[serial]
+fn gpu_duty_target_defaults_and_pins() {
+    let _env = clear_env();
+    assert_eq!(
+        gpu_duty_target().expect("unset must parse"),
+        0.9,
+        "unset means the 90% duty default"
+    );
+    let _set = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, "0.5")]);
+    assert!((gpu_duty_target().expect("0.5 must parse") - 0.5).abs() < 1e-9);
+    let _full = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, "1.0")]);
+    assert!((gpu_duty_target().expect("1.0 must parse") - 1.0).abs() < 1e-9);
+    let _blank = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, "")]);
+    assert!((gpu_duty_target().expect("empty must parse") - 0.9).abs() < 1e-9);
+    for bad in ["-1", "2", "abc", "0"] {
+        let _bad = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, bad)]);
+        let err = gpu_duty_target().unwrap_err().to_string();
+        assert!(
+            err.contains(GPU_DUTY_TARGET_ENV) && err.contains(bad),
+            "the error must name the env var and the bad value: {err}"
+        );
+    }
+}
+
+/// CODESEARCH_DIRECTML_DEVICE: unset = DirectML's driver-default adapter
+/// selection; a valid non-negative index pins the DXGI adapter; anything
+/// else is an error naming the variable, never a silent default.
+#[test]
+#[serial]
+fn directml_device_pins_or_defaults() {
+    let _env = clear_env();
+    assert_eq!(
+        directml_device().expect("unset must parse"),
+        None,
+        "unset means DirectML's own default selection"
+    );
+    let _set = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, "1")]);
+    assert_eq!(directml_device().expect("1 must parse"), Some(1));
+    let _blank = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, "")]);
+    assert_eq!(
+        directml_device().expect("empty must parse"),
+        None,
+        "empty is the default selection, not an error"
+    );
+    for bad in ["-1", "gpu", "1.5"] {
+        let _bad = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, bad)]);
+        let err = directml_device().unwrap_err().to_string();
+        assert!(
+            err.contains(DIRECTML_DEVICE_ENV) && err.contains(bad),
+            "the error must name the env var and the bad value: {err}"
+        );
+    }
 }
 
 #[test]

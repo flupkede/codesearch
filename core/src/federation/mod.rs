@@ -455,7 +455,7 @@ impl FederationClient {
                 .post(&url)
                 .timeout(Self::peer_timeout(peer))
                 .json(&body);
-            let req = attach_bearer(req, &peer.api_key);
+            let req = attach_bearer(req, &peer.effective_api_key());
 
             match req.send().await {
                 Ok(resp) => {
@@ -557,7 +557,7 @@ impl FederationClient {
                 peer_retry_backoff((attempt - 1) as usize).await;
             }
             let req = self.client.get(&url).timeout(Self::peer_timeout(peer));
-            let req = attach_bearer(req, &peer.api_key);
+            let req = attach_bearer(req, &peer.effective_api_key());
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -627,7 +627,7 @@ impl FederationClient {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let req = attach_bearer(req, &peer.api_key);
+        let req = attach_bearer(req, &peer.effective_api_key());
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -797,6 +797,7 @@ mod tests {
         RemotePeer {
             url,
             api_key: String::new(),
+            api_key_env: None,
             group: None,
             timeout_secs: Some(5),
         }
@@ -871,6 +872,7 @@ mod tests {
         let slow_peer = RemotePeer {
             url: format!("http://{addr}"),
             api_key: String::new(),
+            api_key_env: None,
             group: None,
             timeout_secs: Some(1),
         };

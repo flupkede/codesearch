@@ -72,6 +72,7 @@ async fn get_chunk_routes_mounted_remote_projects_through_federation() {
         crate::db_discovery::repos::RemotePeer {
             url: "http://127.0.0.1:1".to_string(),
             api_key: "test-key".to_string(),
+            api_key_env: None,
             group: None,
             timeout_secs: None,
         },
@@ -861,6 +862,7 @@ fn remote_peer_info_never_serializes_api_key() {
     let peer = RemotePeer {
         url: "https://codesearch-serve.example.internal".to_string(),
         api_key: "supersecret-LEAK-MARKER-do-not-serialize".to_string(),
+        api_key_env: None,
         group: Some("all".to_string()),
         timeout_secs: Some(90),
     };
@@ -869,6 +871,7 @@ fn remote_peer_info_never_serializes_api_key() {
         url: peer.url.clone(),
         group: peer.group.clone(),
         timeout_secs: peer.timeout_secs,
+        api_key_env: peer.api_key_env.clone(),
     };
 
     let json = serde_json::to_string(&info).expect("RemotePeerInfo must serialize");

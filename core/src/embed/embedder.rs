@@ -308,6 +308,13 @@ impl ModelType {
 /// through every call site.
 static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the active embedder runs on a GPU execution provider. Read by
+/// the yielding pool's duty-cycle pause: GPU batches pause proportionally
+/// to their measured duration, CPU batches keep the fixed pause.
+pub(crate) fn gpu_active() -> bool {
+    GPU_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Mini-batch cap when embedding on GPU: activations scale with
 /// batch × seq², and a 6 GB laptop GPU with ~2.4 GB free OOMs at 256 × 512.
 const GPU_BATCH_CAP: usize = 128;
@@ -394,17 +401,38 @@ impl FastEmbedder {
         if device != crate::limits::EmbedDevice::Cpu {
             #[cfg(all(target_os = "windows", feature = "directml"))]
             {
-                // Default device 0 measured faster than a HighPerformance
-                // (discrete) adapter on a hybrid laptop: the iGPU's native
-                // system-memory path suits MiniLM's small batches, while the
-                // dGPU pays PCIe for every spill plus wake-up and compile.
+                // Which adapter DirectML's default selection picks is
+                // driver-dependent on hybrids (the first-enumerated adapter
+                // is not guaranteed to be the iGPU — the earlier "device 0
+                // = iGPU" note was a one-machine observation). Pin the DXGI
+                // index with CODESEARCH_DIRECTML_DEVICE when the default
+                // lands on the wrong one; the startup log names the mode so
+                // the choice is visible in Task Manager terms.
                 // Pushed only when the DirectML runtime can actually load:
                 // the session decides placement later, and a session whose
                 // DirectML.dll cannot load silently runs on the CPU provider
                 // while GPU_ACTIVE stays true — GPU-sized mini-batches and a
                 // GPU log on hardware that never offloaded.
                 if super::directml_available() {
-                    eps.push(DirectML::default().build());
+                    let ep = match crate::limits::directml_device()? {
+                        Some(id) => {
+                            tracing::info!(
+                                "DirectML adapter pinned to DXGI device {id} \
+                                 ({}={id})",
+                                crate::limits::DIRECTML_DEVICE_ENV
+                            );
+                            DirectML::default().with_device_id(id).build()
+                        }
+                        None => {
+                            tracing::info!(
+                                "DirectML adapter: driver default selection \
+                                 (pin the DXGI index with {}=<n> to override)",
+                                crate::limits::DIRECTML_DEVICE_ENV
+                            );
+                            DirectML::default().build()
+                        }
+                    };
+                    eps.push(ep);
                     gpu_active = true;
                 } else {
                     tracing::info!(

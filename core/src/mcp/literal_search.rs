@@ -611,23 +611,39 @@ impl CodesearchService {
         let (low_confidence, suggested_tool) =
             compute_literal_low_confidence(top_score, &request.query);
 
-        // Build note
+        // Build note. Every branch must match the actual state: a fallback
+        // that ran and found NOTHING must say so — "showing … results" over an
+        // empty list is a claim the response does not keep (same honesty rule
+        // as qualify_empty_result: an empty answer is never dressed up as a
+        // weak one).
         let note = if auto_promoted {
             Some(format!(
                 "Query auto-promoted to regex mode (original: '{}', effective: '{}'). \
                  The query contained code-like punctuation that BM25 would tokenize incorrectly.",
                 request.query, effective_query
             ))
+        } else if relaxed_fallback && items.is_empty() {
+            Some(format!(
+                "Exact AND search matched nothing and the relaxed OR fallback found no chunk covering >=60% of the significant terms ({}).",
+                significant_terms.join(", ")
+            ))
         } else if relaxed_fallback {
             Some(format!(
                 "Exact AND search matched nothing; showing relaxed OR results covering >=60% of the significant terms ({}) and at least two of them.",
                 significant_terms.join(", ")
             ))
+        } else if scan_fallback && items.is_empty() {
+            Some(
+                "BM25 token-regex matched nothing and the raw chunk-content scan found no match either."
+                    .to_string(),
+            )
         } else if scan_fallback {
             Some(
                 "BM25 token-regex matched nothing; showing raw chunk-content scan results (unranked)."
                     .to_string(),
             )
+        } else if items.is_empty() {
+            Some("No matches in the indexed chunks for this query.".to_string())
         } else if low_confidence == Some(true) {
             suggested_tool.as_ref().map(|tool| {
                 format!(
@@ -694,6 +710,9 @@ impl CodesearchService {
                 if let Some(ref hint) = response.suggested_tool {
                     lines.push(format!("# low confidence — consider: {}", hint));
                 }
+            }
+            if response.results.is_empty() {
+                lines.push("# no matches in the indexed chunks".to_string());
             }
             for item in &response.results {
                 lines.push(format!(

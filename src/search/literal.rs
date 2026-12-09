@@ -267,11 +267,19 @@ fn emit(
     );
     println!("{}", "=".repeat(60));
     println!("Query: \"{}\"", query);
-    if scan_fallback {
+    if scan_fallback && !results.is_empty() {
         println!(
             "{}",
             "Token-regex matched nothing in the token index — showing unranked \
              raw chunk-content scan results."
+                .dimmed()
+        );
+    }
+    if scan_fallback && results.is_empty() {
+        println!(
+            "{}",
+            "Token-regex matched nothing in the token index — the raw \
+             chunk-content scan found no match either."
                 .dimmed()
         );
     }

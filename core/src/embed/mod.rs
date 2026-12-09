@@ -563,8 +563,15 @@ impl EmbeddingServicePool {
         let model = model.into();
         let service = self.get(model)?;
         let group_size = model.batch_size();
+        // GPU duty cap: a background pass that hammers the (often shared)
+        // iGPU at 100% makes desktop composition perceptible. After each GPU
+        // mini-batch, pause proportionally to the measured batch time so the
+        // pass occupies at most `duty` of the GPU's wall time; the fixed
+        // `pause` still applies (and is the only pause on the CPU path).
+        let duty = crate::limits::gpu_duty_target()?;
         let mut out: Vec<EmbeddedChunk> = Vec::with_capacity(chunks.len());
         for group in chunks.chunks(group_size) {
+            let start = std::time::Instant::now();
             {
                 // Recover from poisoning: a panicked embed service still yields
                 // a valid guard; the batch result carries correctness, and a
@@ -576,8 +583,15 @@ impl EmbeddingServicePool {
                 let mut embedded = guard.embed_chunks(group.to_vec())?;
                 out.append(&mut embedded);
             }
-            if !pause.is_zero() {
-                std::thread::sleep(pause);
+            let mut effective = pause;
+            if crate::embed::embedder::gpu_active() {
+                let duty_pause = start.elapsed().mul_f64((1.0 / duty - 1.0).max(0.0));
+                if duty_pause > effective {
+                    effective = duty_pause;
+                }
+            }
+            if !effective.is_zero() {
+                std::thread::sleep(effective);
             }
         }
         Ok(out)

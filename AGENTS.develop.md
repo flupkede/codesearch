@@ -141,8 +141,9 @@ chunking only.
 
 GitHub Actions produces release binaries per tag (plain + `-with-csharp`
 variants): `codesearch-{windows-x86_64.zip,linux-x86_64.tar.gz,macos-arm64.tar.gz}`.
-Single-file native binaries, no runtime dependencies. macOS build is manual-trigger
-only (expensive runners).
+Single-file native binaries, no runtime dependencies. All three platforms
+build on every tag push; on a manual `workflow_dispatch` the macOS job can be
+skipped via its `include_macos` input (cost knob, default on).
 
 ---
 
@@ -182,7 +183,7 @@ TUI `i` overlay. The TUI discovery tick is config-only (zero HTTP).
 - **Never write separate `AGENTS_xxx.md` sibling files** unless explicitly requested. OpenCode reads `AGENTS.md` only. Out-of-repo planning goes to `C:\WorkArea\AI\codesearch\instructions\`.
 - **Root file hygiene (markdown)**: root markdown is allowlisted — `AGENTS.develop.md`, `README.md`, `README_CSharp.md`, `CHANGELOG.md`, `RELEASING.md` always; `AGENTS.md` and `CLAUDE.md` on **feature branches only** (branch-local, dropped at finalization — the pre-commit guard rejects them on `develop`/`master`). Anything else (diagnoses, plans, test scenarios, worklogs) goes into `.docs/` (gitignored, local-only). Enforced by the `pre-commit` root-md allowlist guard and the `agent-files-check` CI workflow.
 - **Path normalization**: all path comparisons must go through a single normalize utility. Windows UNC prefixes (`\\?\C:\`), backslash/forward-slash mismatches, and worktree `.git` file resolution have each caused subtle bugs in the past.
-- **ONNX arena allocator**: off by default (`CODESEARCH_ONNX_ARENA=1` re-enables it); when on it grows via `kNextPowerOfTwo` and never returns memory to the OS (~2 GB during indexing on the CPU execution provider). GPU mode (DirectML, default on Windows — `CODESEARCH_DEVICE=cpu` opts out) sidesteps the arena for inference but needs `DirectML.dll` next to the deployed binary, and its mini-batches are bounded by the longest-text VRAM guard (README → *GPU embedding*): a batch whose fp32 attention footprint (batch × seq²) exceeds free VRAM collapses to 5x-slower-than-CPU via D3D12 system-memory heaps.
+- **ONNX arena allocator**: off by default (`CODESEARCH_ONNX_ARENA=1` re-enables it); when on it grows via `kNextPowerOfTwo` and never returns memory to the OS (~2 GB during indexing on the CPU execution provider). GPU mode (DirectML, default on Windows — `CODESEARCH_DEVICE=cpu` opts out) sidesteps the arena for inference but loads `DirectML.dll` via the default loader order (beside the binary, or the Windows 10 1903+ inbox copy in `System32` — no extra file on an up-to-date Windows; `PATH`-only copies are deliberately not probed), and its mini-batches are bounded by the longest-text VRAM guard (README → *GPU embedding*): a batch whose fp32 attention footprint (batch × seq²) exceeds free VRAM collapses to 5x-slower-than-CPU via D3D12 system-memory heaps.
 - **Git worktrees**: `find_git_root` returns the worktree directory itself. Each worktree is a separate indexable repo. Groups can be used to search across worktrees of the same base repo.
 
 ## Runtime locations
@@ -241,6 +242,10 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** — `CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter: the driver-default selection is machine-dependent on hybrid laptops (the "device 0 = iGPU" note was a one-machine assumption — a serve landed on the discrete RTX, 1.9 GiB VRAM, PCIe spills), so the DXGI index can be pinned and the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N"); invalid values error naming the variable, never a silent default. `CODESEARCH_GPU_DUTY_TARGET` (default 0.9) additionally caps background embedding's GPU wall-time share with a batch-proportional pause, so a full index run no longer hammers a shared iGPU to 100%.
+
+- **Pending** — peer secrets via environment variable: `remote add --api-key-env VAR` stores only the variable name in `repos.json` and resolves the secret at request time (inline `api_key` wins, unset var sends no key, both flags mutually exclusive); all federation call sites and the standalone-TUI key resolution go through `effective_api_key()`, and literal zero-hit notes now state what actually ran instead of claiming results over an empty list.
 
 - **Pending** — `index rm` releases a running serve's handles (2026-12-08 worktree-cleanup pattern): the reaper picks up repos.json edits with no query needed and drains removed repos with a bounded FSW join, a query for a removed alias fails as unknown instead of serving the ghost, and `--keep-config` delegates to serve (`?keep_config=true`) so the worktree is deletable right after the rm.
 

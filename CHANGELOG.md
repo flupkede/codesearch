@@ -14,6 +14,20 @@ more PRs land; when the release is actually tagged, the same section is
 finalized in place with a date — no renaming/migration step needed.
 -->
 
+## [1.9.9] - 2026-12-09
+
+### Added
+
+- **`CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter.** DirectML's default adapter selection is driver-dependent on hybrid laptops (the "device 0 = iGPU" assumption was a one-machine observation), so embedding could land on the discrete GPU and pay PCIe for every spill. The knob pins the DXGI adapter index; the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N") so the choice is verifiable in Task Manager's Compute engine. An invalid value is an error naming the variable, never a silent default.
+
+- **`CODESEARCH_GPU_DUTY_TARGET` caps background embedding's GPU share (default 0.9).** A background pass that runs the (often shared) iGPU at 100% makes desktop composition perceptible; after each GPU mini-batch the yielding pool now pauses proportionally to the measured batch time (`batch_time × (1/duty − 1)`), so the pass occupies at most the configured fraction of the GPU's wall time while the VRAM guard and batch sizing stay untouched. `1.0` restores the old unthrottled behavior; CPU embedding keeps the fixed `CODESEARCH_EMBED_PAUSE_MS` pause.
+
+### Fixed
+
+- **Peer secrets can live in the environment instead of plaintext `repos.json`: `remote add --api-key-env VAR`.** The peer entry stores only the variable *name* (`api_key_env`), resolved at request time — an inline `api_key` still wins, a named-but-unset variable sends no key and the remote's own 401 surfaces through federation's warning path, and the two `remote add` key flags are mutually exclusive. All federation call sites (`post_search`, `get_chunk`, `send_management`) and the standalone-TUI key resolution now go through `effective_api_key()`; `GET /remotes` projects the variable name (never a value) alongside the existing api_key-less view.
+
+- **Literal zero-hit notes state what actually ran.** The relaxed OR fallback said "showing relaxed OR results" over an empty list, the raw chunk-content scan said "showing … scan results" when the scan found nothing, and a bare zero hit inherited "Top result has weak BM25 score" from a top result that did not exist — an agent reading only the note then retried or escaped to grep. Every note branch now matches the actual state; the CLI banner and grep-format output carry the same split.
+
 ## [1.9.8] - 2026-12-09
 
 ### Added
