@@ -1,3 +1,4 @@
+mod adapter;
 mod batch;
 mod cache;
 mod config;

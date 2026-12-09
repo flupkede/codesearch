@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "codesearch"
-version = "1.9.9"
+version = "1.9.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -828,6 +828,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "windows",
 ]
 
 [[package]]

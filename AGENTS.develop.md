@@ -243,6 +243,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — `CODESEARCH_DIRECTML_DEVICE` accepts an adapter-name substring (`intel`, `nvidia`) beside the DXGI index: enumeration order is boot-dependent on hybrids, so an index pin silently moved to the discrete GPU after a reboot; a name pin resolves against the DXGI adapter descriptions at init (zero/ambiguous matches error listing candidates), and the startup log names the resolved adapter for every mode.
+
 - **Pending** — `CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter: the driver-default selection is machine-dependent on hybrid laptops (the "device 0 = iGPU" note was a one-machine assumption — a serve landed on the discrete RTX, 1.9 GiB VRAM, PCIe spills), so the DXGI index can be pinned and the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N"); invalid values error naming the variable, never a silent default. `CODESEARCH_GPU_DUTY_TARGET` (default 0.9) additionally caps background embedding's GPU wall-time share with a batch-proportional pause, so a full index run no longer hammers a shared iGPU to 100%.
 
 - **Pending** — peer secrets via environment variable: `remote add --api-key-env VAR` stores only the variable name in `repos.json` and resolves the secret at request time (inline `api_key` wins, unset var sends no key, both flags mutually exclusive); all federation call sites and the standalone-TUI key resolution go through `effective_api_key()`, and literal zero-hit notes now state what actually ran instead of claiming results over an empty list.

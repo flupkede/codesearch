@@ -404,29 +404,43 @@ impl FastEmbedder {
                 // Which adapter DirectML's default selection picks is
                 // driver-dependent on hybrids (the first-enumerated adapter
                 // is not guaranteed to be the iGPU — the earlier "device 0
-                // = iGPU" note was a one-machine observation). Pin the DXGI
-                // index with CODESEARCH_DIRECTML_DEVICE when the default
-                // lands on the wrong one; the startup log names the mode so
-                // the choice is visible in Task Manager terms.
+                // = iGPU" note was a one-machine observation). DXGI order
+                // is also boot-dependent, so an index pin can silently move
+                // to another physical GPU after a reboot; prefer a name
+                // substring (CODESEARCH_DIRECTML_DEVICE=intel) and check the
+                // startup log, which names the resolved adapter.
                 // Pushed only when the DirectML runtime can actually load:
                 // the session decides placement later, and a session whose
                 // DirectML.dll cannot load silently runs on the CPU provider
                 // while GPU_ACTIVE stays true — GPU-sized mini-batches and a
                 // GPU log on hardware that never offloaded.
                 if super::directml_available() {
+                    let adapters = super::adapter::enumerate_adapters();
                     let ep = match crate::limits::directml_device()? {
-                        Some(id) => {
+                        Some(crate::limits::DirectmlDevice::Name(name)) => {
+                            let (id, desc) = super::adapter::resolve_name(&name, &adapters)?;
                             tracing::info!(
-                                "DirectML adapter pinned to DXGI device {id} \
-                                 ({}={id})",
+                                "DirectML adapter '{name}' matched DXGI device {id} ({desc})"
+                            );
+                            DirectML::default().with_device_id(id).build()
+                        }
+                        Some(crate::limits::DirectmlDevice::Index(id)) => {
+                            let desc = adapters
+                                .iter()
+                                .find(|(i, _)| *i == id)
+                                .map(|(_, d)| d.as_str())
+                                .unwrap_or("description unavailable");
+                            tracing::info!(
+                                "DirectML adapter pinned to DXGI device {id} ({desc}); DXGI \
+                                 order is boot-dependent — prefer a name like {}=intel",
                                 crate::limits::DIRECTML_DEVICE_ENV
                             );
                             DirectML::default().with_device_id(id).build()
                         }
                         None => {
                             tracing::info!(
-                                "DirectML adapter: driver default selection \
-                                 (pin the DXGI index with {}=<n> to override)",
+                                "DirectML adapter: driver default selection (pin with \
+                                 {}=<index-or-name> to override)",
                                 crate::limits::DIRECTML_DEVICE_ENV
                             );
                             DirectML::default().build()
