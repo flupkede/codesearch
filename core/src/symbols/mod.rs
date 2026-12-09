@@ -897,6 +897,38 @@ pub fn symbol_index_status(
         .collect()
 }
 
+/// Languages whose stored SCIP head differs from `current_head` — the
+/// open-time drift check behind the watcher's branch-parity rebuild
+/// (todo #329). Unknown on either side (no stored stamp, failed
+/// resolution) is never drift: a rebuild fires only on a proven mismatch,
+/// never on unreadable state.
+pub fn drifted_symbol_languages(
+    registry: &SymbolIndexerRegistry,
+    project_path: &Path,
+    db_path: &Path,
+    current_head: Option<&str>,
+) -> Vec<String> {
+    registry
+        .available_languages()
+        .iter()
+        .filter_map(|lang| registry.get(lang))
+        .filter_map(|indexer| {
+            // Installed helpers only — the old inline loop polled
+            // installed_languages(); a rebuild without a helper cannot
+            // converge, so its drift is not actionable.
+            if !indexer.is_available() {
+                return None;
+            }
+            if !indexer.applies_to(project_path) || !indexer.has_index(db_path) {
+                return None;
+            }
+            let stored = indexer.index_head_sha(db_path)?;
+            let current = current_head?;
+            (stored != current).then(|| indexer.language().to_string())
+        })
+        .collect()
+}
+
 /// Which registered SCIP languages have each of `files` in their coverage
 /// table (`scip_files`, key `<scheme> <path>`).
 ///
@@ -1015,3 +1047,9 @@ mod helper_gate_tests;
 #[cfg(test)]
 #[path = "csharp_tests.rs"]
 mod csharp_tests;
+
+/// The shared classify ladder + open-time drift decision (todo #329).
+/// Sibling `_tests.rs` file per repo convention.
+#[cfg(test)]
+#[path = "classify_tests.rs"]
+mod classify_tests;

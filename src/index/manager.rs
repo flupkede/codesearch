@@ -2247,21 +2247,13 @@ impl IndexManager {
                 let drift_path = path.clone();
                 let drift_db = db_path.clone();
                 let drifted: Vec<String> = tokio::task::spawn_blocking(move || {
-                    let mut drifted = Vec::new();
-                    for lang in drift_registry.installed_languages() {
-                        let Some(indexer) = drift_registry.get(&lang) else {
-                            continue;
-                        };
-                        if !indexer.applies_to(&drift_path) || !indexer.has_index(&drift_db) {
-                            continue;
-                        }
-                        let stored = indexer.index_head_sha(&drift_db);
-                        let current = crate::symbols::current_git_head(&drift_path);
-                        if matches!((stored, current), (Some(s), Some(c)) if s != c) {
-                            drifted.push(lang);
-                        }
-                    }
-                    drifted
+                    let current = crate::symbols::current_git_head(&drift_path);
+                    crate::symbols::drifted_symbol_languages(
+                        &drift_registry,
+                        &drift_path,
+                        &drift_db,
+                        current.as_deref(),
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| {

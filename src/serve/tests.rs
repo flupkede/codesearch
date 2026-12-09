@@ -10065,3 +10065,67 @@ async fn discover_worktrees_skips_temp_worktrees_and_claims_throttle() {
         "the immediately-following pass is throttled"
     );
 }
+
+/// The probe (no rebuild cache in the map) must never answer Ready from
+/// file existence alone: a degraded or stale index reads Partial, absent
+/// reads None (todo #329 — BOIN.WT2 rendered "ready" beside a 21h-old
+/// degraded index after a serve restart emptied the rebuild cache).
+#[test]
+#[serial]
+fn probe_csharp_index_never_claims_ready_over_a_degraded_or_stale_index() {
+    use crate::constants::{
+        SCIP_INDEX_BUILDER_VERSION, SCIP_INDEX_BUILDER_VERSION_KEY, SCIP_INDEX_WARNINGS_KEY,
+        SCIP_REFS_COVERAGE_COMPLETE, SCIP_REFS_COVERAGE_KEY,
+    };
+    use crate::serve::CSharpIndexStatus;
+
+    let helper_root = tempfile::tempdir().unwrap();
+    let _helper = dummy_csharp_helper(helper_root.path());
+
+    // No index at all: nothing to serve.
+    let (_tmp, repo_path, state) = state_with_repo("probefault");
+    std::fs::write(repo_path.join("test.sln"), b"Solution File").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    assert_eq!(
+        state.probe_csharp_index(&repo_path, &db),
+        CSharpIndexStatus::None,
+        "a repo without a symbol index must not read Ready"
+    );
+
+    // Degraded meta (the helper survived build failures): Partial.
+    let (_tmp, repo_path, state) = state_with_repo("probedegraded");
+    std::fs::write(repo_path.join("test.sln"), b"Solution File").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    seed_scip_meta(
+        &db,
+        &[
+            (SCIP_INDEX_BUILDER_VERSION_KEY, SCIP_INDEX_BUILDER_VERSION),
+            (SCIP_REFS_COVERAGE_KEY, SCIP_REFS_COVERAGE_COMPLETE),
+            (
+                SCIP_INDEX_WARNINGS_KEY,
+                r#"["Broken.csproj: Msbuild failed when processing the file"]"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        state.probe_csharp_index(&repo_path, &db),
+        CSharpIndexStatus::Partial,
+        "a degraded index must never read Ready"
+    );
+
+    // Clean meta stamped by this build: Ready.
+    let (_tmp, repo_path, state) = state_with_repo("probeready");
+    std::fs::write(repo_path.join("test.sln"), b"Solution File").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    seed_scip_meta(
+        &db,
+        &[
+            (SCIP_INDEX_BUILDER_VERSION_KEY, SCIP_INDEX_BUILDER_VERSION),
+            (SCIP_REFS_COVERAGE_KEY, SCIP_REFS_COVERAGE_COMPLETE),
+        ],
+    );
+    assert_eq!(
+        state.probe_csharp_index(&repo_path, &db),
+        CSharpIndexStatus::Ready
+    );
+}

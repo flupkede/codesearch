@@ -80,25 +80,41 @@ impl WakeSweep {
     /// other process's lock, refresh in flight) drop any pending wake —
     /// their convergence is already owned.
     pub(crate) fn detect(&mut self, config: &ReposConfig, state: &Arc<ServeState>) {
-        for (alias, path) in &config.repos {
+        let repos: Vec<(String, std::path::PathBuf)> = config
+            .repos
+            .iter()
+            .map(|(a, p)| (a.clone(), p.clone()))
+            .collect();
+        let watched = |alias: &str| match state.repos.get(alias) {
+            Some(entry) => matches!(
+                entry.value(),
+                RepoState::Write { .. } | RepoState::Readonly { .. } | RepoState::Conflicted
+            ),
+            None => false,
+        };
+        let indexing = |alias: &str| state.is_indexing(alias);
+        self.sweep(&repos, &watched, &indexing);
+    }
+
+    /// The decision core, parameterized so the matrix is testable without
+    /// a `ServeState`.
+    fn sweep(
+        &mut self,
+        repos: &[(String, std::path::PathBuf)],
+        watched: &dyn Fn(&str) -> bool,
+        indexing: &dyn Fn(&str) -> bool,
+    ) {
+        for (alias, path) in repos {
             // Repos with their own watcher own their refresh cadence;
-            // Readonly/Conflicted are other processes' business.
-            let watched = match state.repos.get(alias.as_str()) {
-                Some(entry) => matches!(
-                    entry.value(),
-                    RepoState::Write { .. } | RepoState::Readonly { .. } | RepoState::Conflicted
-                ),
-                None => false,
-            };
-            if watched {
-                // The repo's own watcher (or a call-triggered open) now owns
-                // convergence — a pending wake would be a duplicate.
+            // Readonly/Conflicted are other processes' business. Either way
+            // a pending wake would be a duplicate — drop it.
+            if watched(alias) {
                 self.pending.remove(alias.as_str());
                 continue;
             }
             // A refresh already in flight (call-triggered or a previous
             // wake) makes this switch's convergence someone else's job.
-            if state.is_indexing(alias) {
+            if indexing(alias) {
                 self.pending.remove(alias.as_str());
                 continue;
             }
@@ -186,4 +202,170 @@ pub(crate) fn fire_wake(state: &Arc<ServeState>, candidate: WakeCandidate) {
             tracing::warn!("wake open for '{}' failed: {}", alias, e);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::SCIP_CSHARP_DEBOUNCE_MS;
+    use crate::testing::EnvRestore;
+
+    /// A minimal fake checkout: `<dir>/.git/HEAD` holding the given ref line.
+    fn fake_repo(head: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), head).unwrap();
+        dir
+    }
+
+    fn one_repo(alias: &str, path: &Path) -> Vec<(String, std::path::PathBuf)> {
+        vec![(alias.to_string(), path.to_path_buf())]
+    }
+
+    #[test]
+    fn first_sight_baselines_without_waking() {
+        let repo = fake_repo("ref: refs/heads/main\n");
+        let mut sweep = WakeSweep::new();
+        let repos = one_repo("wt", repo.path());
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        assert!(sweep.pending.is_empty());
+        assert_eq!(
+            sweep.heads.get("wt").map(String::as_str),
+            Some("ref: refs/heads/main\n")
+        );
+    }
+
+    #[test]
+    fn a_head_change_opens_the_window_and_later_switches_coalesce() {
+        let repo = fake_repo("ref: refs/heads/a\n");
+        let mut sweep = WakeSweep::new();
+        let repos = one_repo("wt", repo.path());
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        let p = sweep.pending.get("wt").expect("pending wake");
+        let first = p.first;
+        assert_eq!(p.candidate.old_head, "ref: refs/heads/a\n");
+        assert_eq!(p.candidate.new_head, "ref: refs/heads/b\n");
+
+        // A second switch inside the window refreshes `last` and the
+        // reported range but never restarts the clock.
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/c\n").unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        let p = sweep.pending.get("wt").expect("still pending");
+        assert_eq!(p.first, first, "first must stay");
+        assert!(p.last >= first);
+        assert_eq!(p.candidate.old_head, "ref: refs/heads/a\n");
+        assert_eq!(p.candidate.new_head, "ref: refs/heads/c\n");
+    }
+
+    #[test]
+    fn a_due_wake_fires_exactly_once() {
+        let repo = fake_repo("ref: refs/heads/a\n");
+        let mut sweep = WakeSweep::new();
+        let repos = one_repo("wt", repo.path());
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+
+        // Force the window into the past: the quiet window has elapsed.
+        let p = sweep.pending.get_mut("wt").unwrap();
+        p.first = Instant::now() - Duration::from_millis(SCIP_CSHARP_DEBOUNCE_MS + 1000);
+        p.last = p.first;
+
+        let now = Instant::now();
+        let due = sweep.due_wakes(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].alias, "wt");
+        assert_eq!(due[0].new_head, "ref: refs/heads/b\n");
+        assert!(sweep.due_wakes(now).is_empty(), "each wake fires once");
+    }
+
+    #[test]
+    fn an_unreadable_head_keeps_the_baseline_and_never_wakes() {
+        let repo = fake_repo("ref: refs/heads/main\n");
+        let mut sweep = WakeSweep::new();
+        let repos = one_repo("wt", repo.path());
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+
+        // The HEAD file vanishes (transient): unknown, never a change.
+        std::fs::remove_file(repo.path().join(".git/HEAD")).unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        assert!(sweep.pending.is_empty());
+        assert_eq!(
+            sweep.heads.get("wt").map(String::as_str),
+            Some("ref: refs/heads/main\n")
+        );
+
+        // Back again with different content: a real change vs the kept
+        // baseline — the window opens.
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        assert!(sweep.pending.contains_key("wt"));
+    }
+
+    #[test]
+    fn watched_and_indexing_repos_drop_their_pending_wake() {
+        let repo = fake_repo("ref: refs/heads/a\n");
+        let mut sweep = WakeSweep::new();
+        let repos = one_repo("wt", repo.path());
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        assert!(sweep.pending.contains_key("wt"));
+
+        // A real call opened the repo first: its watcher owns convergence.
+        sweep.sweep(&repos, &(|_| true), &(|_| false));
+        assert!(sweep.pending.is_empty());
+
+        // Reopen the window, then a call-triggered refresh starts.
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/c\n").unwrap();
+        sweep.sweep(&repos, &(|_| false), &(|_| false));
+        assert!(sweep.pending.contains_key("wt"));
+        sweep.sweep(&repos, &(|_| false), &(|_| true));
+        assert!(sweep.pending.is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn wake_poll_interval_env_overrides() {
+        let _g = EnvRestore::remove(&[WAKE_POLL_SECS_ENV]);
+        assert_eq!(
+            wake_poll_interval(),
+            Duration::from_secs(WAKE_POLL_DEFAULT_SECS)
+        );
+
+        let _g = EnvRestore::set(&[(WAKE_POLL_SECS_ENV, "5")]);
+        assert_eq!(wake_poll_interval(), Duration::from_secs(5));
+
+        let _g = EnvRestore::set(&[(WAKE_POLL_SECS_ENV, "nope")]);
+        assert_eq!(
+            wake_poll_interval(),
+            Duration::from_secs(WAKE_POLL_DEFAULT_SECS)
+        );
+
+        let _g = EnvRestore::set(&[(WAKE_POLL_SECS_ENV, "0")]);
+        assert_eq!(
+            wake_poll_interval(),
+            Duration::from_secs(WAKE_POLL_DEFAULT_SECS)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn wake_enabled_kill_switch() {
+        let _g = EnvRestore::remove(&[WAKE_ENABLED_ENV]);
+        assert!(wake_enabled());
+
+        let _g = EnvRestore::set(&[(WAKE_ENABLED_ENV, "0")]);
+        assert!(!wake_enabled());
+
+        let _g = EnvRestore::set(&[(WAKE_ENABLED_ENV, "false")]);
+        assert!(!wake_enabled());
+
+        let _g = EnvRestore::set(&[(WAKE_ENABLED_ENV, "1")]);
+        assert!(wake_enabled());
+    }
 }
