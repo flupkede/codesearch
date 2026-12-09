@@ -14,6 +14,12 @@ more PRs land; when the release is actually tagged, the same section is
 finalized in place with a date — no renaming/migration step needed.
 -->
 
+## [1.9.10]
+
+### Added
+
+- **`CODESEARCH_DIRECTML_DEVICE` accepts an adapter name, not just an index.** DXGI enumeration order is boot- and driver-dependent on hybrid laptops, so an index pin can silently move to another physical GPU after a reboot (observed: a serve pinned to "device 1" landed on the discrete NVIDIA after the adapter order flipped). A non-numeric value is now a case-insensitive substring of the DXGI adapter description (`intel`, `nvidia`, `uhd 770`), resolved at embedder init; zero matches and ambiguity are errors listing the candidates, never a silent pick. The startup log names the resolved adapter and its index for every mode ("'intel' matched DXGI device 0 (Intel(R) UHD Graphics 770)"), so a moved index pin is visible; a negative index is still an error naming the variable.
+
 ## [1.9.9] - 2026-12-09
 
 ### Added

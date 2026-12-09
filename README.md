@@ -277,14 +277,17 @@ DirectML's default selection is driver-dependent on hybrids — it takes
 whatever adapter the driver prefers, which is the discrete one on some
 machines and the integrated one on others. On our measured hybrid laptop
 the integrated device outperformed forcing the discrete adapter, which
-pays PCIe for every spill plus wake-up and session compile. The serve log
-names the active mode at startup ("DirectML adapter: driver default
-selection" / "pinned to DXGI device N"); if the default lands on the
-wrong adapter for your machine, pin it with
-`CODESEARCH_DIRECTML_DEVICE=<dxgi-index>` (Task Manager's GPU numbering
-is performance-sorted, not DXGI order — try indices until the Task
-Manager "Compute" engine of the intended adapter lights up during an
-index run). An explicit `CODESEARCH_BATCH_SIZE` still
+pays PCIe for every spill plus wake-up and session compile. If the default
+lands on the wrong adapter for your machine, pin it with
+`CODESEARCH_DIRECTML_DEVICE` — either a DXGI index or (preferred) a
+case-insensitive adapter-name substring like `intel` or `nvidia`, matched
+against the DXGI adapter descriptions. DXGI enumeration order is
+boot- and driver-dependent, so an index pin can silently move to another
+physical GPU after a reboot; a name pin cannot. The serve log names the
+resolved adapter for every mode ("driver default selection" /
+"'intel' matched DXGI device 0 (Intel(R) UHD Graphics 770)" /
+"pinned to DXGI device N (description)"), so a moved pin is visible in the
+log; Task Manager's GPU numbering is performance-sorted, not DXGI order. An explicit `CODESEARCH_BATCH_SIZE` still
 wins over the static cap; the longest-text guard always applies.
 
 ## MCP Configuration
@@ -782,7 +785,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_INDEX_JOBS` | Max concurrent heavy repo jobs — refresh / reindex / HNSW build — in one serve process (default: 2; a repo queried in the last 5 minutes gets one reserved extra slot; queries are never gated). See [Indexing limits](#indexing-limits) |
 | `CODESEARCH_EMBED_THREADS` | ONNX intra-op threads per embedding session (unset = ONNX default, all cores) |
 | `CODESEARCH_DEVICE` | `auto` (default: GPU with CPU fallback), `cpu`, or `gpu` — see [GPU embedding](#gpu-embedding-directml-windows-only) |
-| `CODESEARCH_DIRECTML_DEVICE` | Pin the DirectML adapter by DXGI index (unset = DirectML's driver-default selection, which is machine-dependent on hybrid laptops). Task Manager's GPU numbering is performance-sorted, not DXGI order — the serve log names the active mode |
+| `CODESEARCH_DIRECTML_DEVICE` | Pin the DirectML adapter by DXGI index or adapter-name substring like `intel` (unset = DirectML's driver-default selection, which is machine-dependent on hybrid laptops). DXGI order is boot-dependent, so prefer a name — the serve log names the resolved adapter and its index |
 | `CODESEARCH_GPU_DUTY_TARGET` | Fraction of wall time background embedding may occupy on the GPU (default 0.9; after each GPU mini-batch the pool pauses proportionally to the batch time, so the desktop keeps breathing; `1.0` disables). CPU embedding keeps the fixed `CODESEARCH_EMBED_PAUSE_MS` pause |
 | `CODESEARCH_EMBED_PAUSE_MS` | Pause (ms) between background embedding mini-batches, a duty cycle for shared machines (default: 0) |
 | `CODESEARCH_MIN_FREE_MB` | Free-memory floor (MB) a heavy job waits for (max 30 s, then proceeds with a warning) before starting (default: 0 = disabled) |

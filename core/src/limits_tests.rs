@@ -147,8 +147,10 @@ fn gpu_duty_target_defaults_and_pins() {
 }
 
 /// CODESEARCH_DIRECTML_DEVICE: unset = DirectML's driver-default adapter
-/// selection; a valid non-negative index pins the DXGI adapter; anything
-/// else is an error naming the variable, never a silent default.
+/// selection; a non-negative index pins the DXGI adapter; any other value
+/// is an adapter-name substring resolved later against the enumerated
+/// adapters; a negative index is an error naming the variable, never a
+/// silent default.
 #[test]
 #[serial]
 fn directml_device_pins_or_defaults() {
@@ -158,19 +160,31 @@ fn directml_device_pins_or_defaults() {
         None,
         "unset means DirectML's own default selection"
     );
-    let _set = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, "1")]);
-    assert_eq!(directml_device().expect("1 must parse"), Some(1));
+    let cases = [
+        ("1", Some(DirectmlDevice::Index(1))),
+        ("0", Some(DirectmlDevice::Index(0))),
+        ("intel", Some(DirectmlDevice::Name("intel".to_owned()))),
+        ("UHD 770", Some(DirectmlDevice::Name("UHD 770".to_owned()))),
+    ];
+    for (value, expected) in cases {
+        let _set = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, value)]);
+        assert_eq!(
+            directml_device().expect("value must parse"),
+            expected,
+            "'{value}' must parse to {expected:?}"
+        );
+    }
     let _blank = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, "")]);
     assert_eq!(
         directml_device().expect("empty must parse"),
         None,
         "empty is the default selection, not an error"
     );
-    for bad in ["-1", "gpu", "1.5"] {
+    for bad in ["-1", "-2"] {
         let _bad = EnvRestore::set(&[(DIRECTML_DEVICE_ENV, bad)]);
         let err = directml_device().unwrap_err().to_string();
         assert!(
-            err.contains(DIRECTML_DEVICE_ENV) && err.contains(bad),
+            err.contains(DIRECTML_DEVICE_ENV) && err.contains(bad.trim()),
             "the error must name the env var and the bad value: {err}"
         );
     }

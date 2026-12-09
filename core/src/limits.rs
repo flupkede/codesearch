@@ -193,17 +193,33 @@ pub fn embed_device() -> anyhow::Result<EmbedDevice> {
     anyhow::bail!("Invalid {EMBED_DEVICE_ENV}='{value}'; use cpu, gpu or auto")
 }
 
-/// Environment variable pinning the DirectML adapter index
-/// (`CODESEARCH_DIRECTML_DEVICE`).
+/// Environment variable pinning the DirectML adapter
+/// (`CODESEARCH_DIRECTML_DEVICE`): a DXGI adapter index or an adapter-name
+/// substring.
 pub const DIRECTML_DEVICE_ENV: &str = "CODESEARCH_DIRECTML_DEVICE";
 
-/// Parse [`DIRECTML_DEVICE_ENV`]: the DXGI adapter index the DirectML EP
-/// should use. Unset/empty means DirectML's own default selection, which is
-/// driver-dependent on hybrid laptops — the adapter Windows enumerates first
-/// is not guaranteed to be the integrated one. An invalid value is an error,
-/// not a silent default: a typo must not land embedding on a different
-/// adapter than the one configured.
-pub fn directml_device() -> anyhow::Result<Option<i32>> {
+/// Parsed [`DIRECTML_DEVICE_ENV`] value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectmlDevice {
+    /// Explicit DXGI adapter index. DXGI order is boot- and driver-dependent
+    /// on hybrid laptops, so an index pin can silently move to another
+    /// physical GPU after a reboot — the startup log names the resolved
+    /// adapter so a moved pin is visible.
+    Index(i32),
+    /// Case-insensitive substring of the DXGI adapter description (e.g.
+    /// "intel", "nvidia"), resolved against the enumerated adapters at
+    /// embedder init — immune to adapter-order changes.
+    Name(String),
+}
+
+/// Parse [`DIRECTML_DEVICE_ENV`]. Unset/empty means DirectML's own default
+/// selection, which is driver-dependent on hybrid laptops — the adapter
+/// Windows enumerates first is not guaranteed to be the integrated one. A
+/// non-negative integer pins the DXGI index; any other value is an
+/// adapter-name substring resolved later against the enumerated adapters. A
+/// negative index is an error, not a silent default: a typo must not land
+/// embedding on a different adapter than the one configured.
+pub fn directml_device() -> anyhow::Result<Option<DirectmlDevice>> {
     let Ok(value) = std::env::var(DIRECTML_DEVICE_ENV) else {
         return Ok(None);
     };
@@ -212,11 +228,12 @@ pub fn directml_device() -> anyhow::Result<Option<i32>> {
         return Ok(None);
     }
     match value.parse::<i32>() {
-        Ok(id) if id >= 0 => Ok(Some(id)),
-        _ => anyhow::bail!(
+        Ok(id) if id >= 0 => Ok(Some(DirectmlDevice::Index(id))),
+        Ok(_) => anyhow::bail!(
             "Invalid {DIRECTML_DEVICE_ENV}='{value}'; use a non-negative DXGI adapter index \
-             (Task Manager's GPU numbering is performance-sorted, not DXGI order)"
+             or an adapter-name substring like 'intel'"
         ),
+        Err(_) => Ok(Some(DirectmlDevice::Name(value.to_owned()))),
     }
 }
 
