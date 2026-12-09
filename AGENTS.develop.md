@@ -243,6 +243,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — `CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter: the driver-default selection is machine-dependent on hybrid laptops (the "device 0 = iGPU" note was a one-machine assumption — a serve landed on the discrete RTX, 1.9 GiB VRAM, PCIe spills), so the DXGI index can be pinned and the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N"); invalid values error naming the variable, never a silent default.
+
 - **Pending** — peer secrets via environment variable: `remote add --api-key-env VAR` stores only the variable name in `repos.json` and resolves the secret at request time (inline `api_key` wins, unset var sends no key, both flags mutually exclusive); all federation call sites and the standalone-TUI key resolution go through `effective_api_key()`, and literal zero-hit notes now state what actually ran instead of claiming results over an empty list.
 
 - **Pending** — `index rm` releases a running serve's handles (2026-12-08 worktree-cleanup pattern): the reaper picks up repos.json edits with no query needed and drains removed repos with a bounded FSW join, a query for a removed alias fails as unknown instead of serving the ghost, and `--keep-config` delegates to serve (`?keep_config=true`) so the worktree is deletable right after the rm.
