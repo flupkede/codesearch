@@ -783,6 +783,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_EMBED_THREADS` | ONNX intra-op threads per embedding session (unset = ONNX default, all cores) |
 | `CODESEARCH_DEVICE` | `auto` (default: GPU with CPU fallback), `cpu`, or `gpu` — see [GPU embedding](#gpu-embedding-directml-windows-only) |
 | `CODESEARCH_DIRECTML_DEVICE` | Pin the DirectML adapter by DXGI index (unset = DirectML's driver-default selection, which is machine-dependent on hybrid laptops). Task Manager's GPU numbering is performance-sorted, not DXGI order — the serve log names the active mode |
+| `CODESEARCH_GPU_DUTY_TARGET` | Fraction of wall time background embedding may occupy on the GPU (default 0.9; after each GPU mini-batch the pool pauses proportionally to the batch time, so the desktop keeps breathing; `1.0` disables). CPU embedding keeps the fixed `CODESEARCH_EMBED_PAUSE_MS` pause |
 | `CODESEARCH_EMBED_PAUSE_MS` | Pause (ms) between background embedding mini-batches, a duty cycle for shared machines (default: 0) |
 | `CODESEARCH_MIN_FREE_MB` | Free-memory floor (MB) a heavy job waits for (max 30 s, then proceeds with a warning) before starting (default: 0 = disabled) |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | Hard cap on chunks held in memory per refresh batch; splits the batch early (default: 0 = disabled) |

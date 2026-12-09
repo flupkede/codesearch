@@ -308,6 +308,13 @@ impl ModelType {
 /// through every call site.
 static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the active embedder runs on a GPU execution provider. Read by
+/// the yielding pool's duty-cycle pause: GPU batches pause proportionally
+/// to their measured duration, CPU batches keep the fixed pause.
+pub(crate) fn gpu_active() -> bool {
+    GPU_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Mini-batch cap when embedding on GPU: activations scale with
 /// batch × seq², and a 6 GB laptop GPU with ~2.4 GB free OOMs at 256 × 512.
 const GPU_BATCH_CAP: usize = 128;

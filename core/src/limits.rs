@@ -220,6 +220,39 @@ pub fn directml_device() -> anyhow::Result<Option<i32>> {
     }
 }
 
+/// Environment variable capping the GPU duty cycle of background embedding
+/// (`CODESEARCH_GPU_DUTY_TARGET`).
+pub const GPU_DUTY_TARGET_ENV: &str = "CODESEARCH_GPU_DUTY_TARGET";
+
+/// Parse [`GPU_DUTY_TARGET_ENV`]: the fraction of wall time background
+/// embedding may occupy on the GPU (default 0.9 — above that, desktop
+/// composition on a shared iGPU becomes perceptible). After each GPU
+/// mini-batch the yielding pool pauses `batch_time × (1/duty − 1)`, so
+/// duty 0.9 sleeps ~11% of the batch duration; `1.0` disables the extra
+/// pause. CPU embedding keeps the fixed [`EMBED_PAUSE_MS_ENV`] pause. An
+/// invalid value is an error naming the variable, never a silent default.
+pub fn gpu_duty_target() -> anyhow::Result<f64> {
+    const DEFAULT: f64 = 0.9;
+    let Ok(value) = std::env::var(GPU_DUTY_TARGET_ENV) else {
+        return Ok(DEFAULT);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(DEFAULT);
+    }
+    let duty: f64 = value.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid {GPU_DUTY_TARGET_ENV}='{value}'; use a fraction between 0.1 and 1.0"
+        )
+    })?;
+    if !(0.1..=1.0).contains(&duty) {
+        anyhow::bail!(
+            "Invalid {GPU_DUTY_TARGET_ENV}='{value}'; use a fraction between 0.1 and 1.0"
+        );
+    }
+    Ok(duty)
+}
+
 /// Duty-cycle pause between background embedding mini-batches.
 pub fn embed_pause() -> Duration {
     Duration::from_millis(env_parsed::<u64>(EMBED_PAUSE_MS_ENV).unwrap_or(DEFAULT_EMBED_PAUSE_MS))
