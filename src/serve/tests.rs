@@ -912,7 +912,7 @@ fn state_with_config(config: ReposConfig) -> ServeState {
 ///
 /// Callers that need to seed a `.codesearch.db` inside the repo do so from the
 /// returned `repo_path` after this call.
-fn state_with_repo(alias: &str) -> (tempfile::TempDir, std::path::PathBuf, ServeState) {
+pub(crate) fn state_with_repo(alias: &str) -> (tempfile::TempDir, std::path::PathBuf, ServeState) {
     let tmp = tempfile::tempdir().unwrap();
     let config_file = tmp.path().join("repos.json");
     let repo_path = tmp.path().join(alias);

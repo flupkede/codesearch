@@ -1434,6 +1434,21 @@ impl ServeState {
         any_left
     }
 
+    /// Whether the only live indexing marker for `alias` is a `Warmup` one —
+    /// the phase-1 startup refresh, which converges text only and never runs
+    /// the drift check. The wake sweep must not drop a pending branch-switch
+    /// wake behind it (todo #329): the symbol convergence would be lost until
+    /// the next call. Read-only: no marker eviction (call `is_indexing` for
+    /// the evicting variant).
+    pub(crate) fn warmup_only_indexing(&self, alias: &str) -> bool {
+        match self.active_reindexes.get(alias) {
+            Some(owners) if !owners.is_empty() => {
+                owners.iter().all(|(o, _)| *o == IndexingOwner::Warmup)
+            }
+            _ => false,
+        }
+    }
+
     /// Any TEXT-indexing owner (warmup, watcher, reindex) holds a marker for
     /// `alias`. Only these flows rewrite the text index, so only these own
     /// the general "Indexing" status; a symbol-only marker keeps the repo on
