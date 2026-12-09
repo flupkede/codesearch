@@ -631,7 +631,7 @@ pub trait SymbolIndexer: Send + Sync {
     /// Classify the on-disk state of this language's index in the shared
     /// precedence order — THE ladder, so every consumer (status snapshot,
     /// TUI probe, find_impact surfaces) reads one truth instead of
-    /// copy-pasting it and drifting (the BOIN.WT2 "ready beside a degraded
+    /// copy-pasting it and drifting (the observed "ready beside a degraded
     /// index" class). Composes the predicate methods above; adapters
     /// override those, not this.
     fn classify(&self, project_path: &Path, db_path: &Path) -> SymbolIndexState {

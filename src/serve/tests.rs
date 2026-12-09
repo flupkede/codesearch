@@ -10068,7 +10068,7 @@ async fn discover_worktrees_skips_temp_worktrees_and_claims_throttle() {
 
 /// The probe (no rebuild cache in the map) must never answer Ready from
 /// file existence alone: a degraded or stale index reads Partial, absent
-/// reads None (todo #329 — BOIN.WT2 rendered "ready" beside a 21h-old
+/// reads None (todo #329 — observed live: "ready" beside a 21h-old
 /// degraded index after a serve restart emptied the rebuild cache).
 #[test]
 #[serial]

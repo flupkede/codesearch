@@ -5074,7 +5074,7 @@ impl ServeState {
     /// C# status when no rebuild populated the cache: helper available and
     /// the trait's shared classify ladder — file existence alone claimed
     /// Ready while the index was degraded/stale or a restore gate was live
-    /// (BOIN.WT2: "ready" beside a 21h-old degraded index).
+    /// (observed live: "ready" beside a 21h-old degraded index).
     fn probe_csharp_index(&self, path: &Path, db_path: &Path) -> CSharpIndexStatus {
         let Some(indexer) = self.symbol_registry.get(LANG_CSHARP) else {
             return CSharpIndexStatus::None;

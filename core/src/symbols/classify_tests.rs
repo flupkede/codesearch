@@ -1,7 +1,7 @@
 //! The shared index-state ladder ([`SymbolIndexer::classify`]) and the
 //! open-time drift decision ([`drifted_symbol_languages`], todo #329) —
 //! matrix-tested against a mock adapter so a state added or reordered in
-//! one consumer can never drift away from the others (the BOIN.WT2
+//! one consumer can never drift away from the others (the observed
 //! "ready beside a degraded index" class).
 
 use super::*;
