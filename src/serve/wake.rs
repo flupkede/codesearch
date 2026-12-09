@@ -104,7 +104,13 @@ impl WakeSweep {
         };
         let indexing = |alias: &str| state.is_indexing(alias);
         let warmup_only = |alias: &str| state.warmup_only_indexing(alias);
-        self.sweep(&repos, &watched, &indexing, &warmup_only);
+        let converging = |alias: &str| {
+            matches!(
+                state.repos.get(alias),
+                Some(entry) if matches!(entry.value(), RepoState::Write { .. })
+            )
+        };
+        self.sweep(&repos, &watched, &indexing, &warmup_only, &converging);
     }
 
     /// The decision core, parameterized so the matrix is testable without
@@ -115,17 +121,21 @@ impl WakeSweep {
         watched: &dyn Fn(&str) -> bool,
         indexing: &dyn Fn(&str) -> bool,
         warmup_only: &dyn Fn(&str) -> bool,
+        converging: &dyn Fn(&str) -> bool,
     ) {
         for (alias, path) in repos {
             // Repos with their own watcher own their refresh cadence;
             // Readonly/Conflicted are other processes' business. Either way
-            // a pending wake would be a duplicate — drop it, AND drop the
-            // stale baseline: the watcher healed everything up to now, so
-            // the next unwatched period must re-baseline instead of waking
-            // a pointless cold open for a switch already converged.
+            // a pending wake would be a duplicate — drop it. The stale
+            // baseline goes too, but ONLY behind Write: a transient
+            // Readonly window (an external writer lock) converges nothing,
+            // so a switch inside it must still wake once the window lifts —
+            // dropping the baseline there would silently swallow it.
             if watched(alias) {
                 self.pending.remove(alias.as_str());
-                self.heads.remove(alias.as_str());
+                if converging(alias) {
+                    self.heads.remove(alias.as_str());
+                }
                 continue;
             }
             // A refresh already in flight (call-triggered or a previous
@@ -248,7 +258,13 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/main\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.is_empty());
         assert_eq!(
             sweep.heads.get("wt").map(String::as_str),
@@ -261,10 +277,22 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/a\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
 
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         let p = sweep.pending.get("wt").expect("pending wake");
         let first = p.first;
         assert_eq!(p.candidate.old_head, "ref: refs/heads/a\n");
@@ -273,7 +301,13 @@ mod tests {
         // A second switch inside the window refreshes `last` and the
         // reported range but never restarts the clock.
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/c\n").unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         let p = sweep.pending.get("wt").expect("still pending");
         assert_eq!(p.first, first, "first must stay");
         assert!(p.last >= first);
@@ -286,9 +320,21 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/a\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
 
         // Force the window into the past: the quiet window has elapsed.
         let p = sweep.pending.get_mut("wt").unwrap();
@@ -308,11 +354,23 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/main\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
 
         // The HEAD file vanishes (transient): unknown, never a change.
         std::fs::remove_file(repo.path().join(".git/HEAD")).unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.is_empty());
         assert_eq!(
             sweep.heads.get("wt").map(String::as_str),
@@ -322,7 +380,13 @@ mod tests {
         // Back again with different content: a real change vs the kept
         // baseline — the window opens.
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.contains_key("wt"));
     }
 
@@ -331,22 +395,89 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/a\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.contains_key("wt"));
 
         // A real call opened the repo first: its watcher owns convergence.
-        sweep.sweep(&repos, &(|_| true), &(|_| false), &(|_| false));
+        sweep.sweep(&repos, &(|_| true), &(|_| false), &(|_| false), &(|_| true));
         assert!(sweep.pending.is_empty());
 
         // Reopen the window, then a call-triggered refresh starts.
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/c\n").unwrap();
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.contains_key("wt"));
-        sweep.sweep(&repos, &(|_| false), &(|_| true), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| true),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.is_empty());
+    }
+
+    #[test]
+    fn a_switch_inside_a_transient_readonly_window_still_wakes() {
+        let repo = fake_repo("ref: refs/heads/a\n");
+        let mut sweep = WakeSweep::new();
+        let repos = one_repo("wt", repo.path());
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
+        // An external writer lock puts the serve in a transient Readonly
+        // state; the switch happens entirely inside that window. Readonly
+        // converges nothing, so the baseline must survive and the switch
+        // must wake once the window lifts.
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
+        sweep.sweep(
+            &repos,
+            &(|_| true),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
+        assert!(
+            sweep.pending.contains_key("wt"),
+            "a switch inside a Readonly window must still wake afterwards"
+        );
     }
 
     #[test]
@@ -354,11 +485,17 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/a\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
         // A Warmup marker is live (phase-1 startup refresh): text only, no
         // drift check — the pending wake must survive it.
-        sweep.sweep(&repos, &(|_| false), &(|_| true), &(|_| true));
+        sweep.sweep(&repos, &(|_| false), &(|_| true), &(|_| true), &(|_| false));
         assert!(
             sweep.pending.contains_key("wt"),
             "a warmup-only refresh must not drop the pending wake"
@@ -375,14 +512,26 @@ mod tests {
         let repo = fake_repo("ref: refs/heads/a\n");
         let mut sweep = WakeSweep::new();
         let repos = one_repo("wt", repo.path());
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         // The switch happens while the repo is Write (its watcher converges);
         // the stale baseline must go with the skip, not survive it.
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/b\n").unwrap();
-        sweep.sweep(&repos, &(|_| true), &(|_| false), &(|_| false));
+        sweep.sweep(&repos, &(|_| true), &(|_| false), &(|_| false), &(|_| true));
         // Later the repo goes idle again: first sight re-baselines — no
         // spurious wake for the already-converged switch.
-        sweep.sweep(&repos, &(|_| false), &(|_| false), &(|_| false));
+        sweep.sweep(
+            &repos,
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+            &(|_| false),
+        );
         assert!(sweep.pending.is_empty(), "no wake for a converged switch");
         assert_eq!(
             sweep.heads.get("wt").map(String::as_str),
