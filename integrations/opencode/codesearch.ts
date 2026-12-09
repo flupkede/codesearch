@@ -127,6 +127,7 @@ interface CodeSearchSettings {
     initialDelayMs: number
     maxBackoffMs: number
     reconnect: boolean
+    reloadMinIntervalMs: number
     autoStart: boolean
     startCommand: string
   }
@@ -203,6 +204,7 @@ const DEFAULTS: CodeSearchSettings = {
     initialDelayMs: 60_000,
     maxBackoffMs: 900_000,
     reconnect: true,
+    reloadMinIntervalMs: 300_000,
     autoStart: false,
     startCommand: "codesearch serve --quiet",
   },
@@ -428,6 +430,16 @@ function fileExists(path: string): boolean {
   try {
     fs.statSync(path)
     return true
+  } catch {
+    return false
+  }
+}
+
+function isFilePath(path: string): boolean {
+  const fs = builtin("node:fs")
+  if (!fs || !path) return false
+  try {
+    return fs.statSync(path).isFile()
   } catch {
     return false
   }
@@ -1009,13 +1021,17 @@ function buildScopePrelude(scope: ScopeInfo, extra: string[]): string {
  * ------------------------------------------------------------------ */
 
 /**
- * Periodic `/healthz` probe with backoff and optional MCP reload. Exported for
- * `test/unit.ts`; the host consumes the default export only.
+ * Periodic `/healthz` probe with backoff and optional MCP reload. While the
+ * hub is down the reload re-attempts a dead connection; on recovery and while
+ * the hub is healthy it repairs the host-side MCP client, which never retries
+ * after a transport error on its own. Exported for `test/unit.ts`; the host
+ * consumes the default export only.
  */
 export class HealthRunner {
   private timer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private failures = 0
+  private lastReloadAt = 0
   state: "unknown" | "ok" | "down" = "unknown"
   lastError = ""
   private readonly ctx: PluginContext
@@ -1065,6 +1081,9 @@ export class HealthRunner {
     if (before === "down" && this.state === "ok") {
       this.log(`hub recovered at ${this.url}`)
       this.onRecovered()
+      // The MCP connection dies with the serve process, and the host never
+      // retries after a transport error — recovery must reload explicitly.
+      await this.tryReconnect()
     }
     let delay = this.settings.health.intervalMs
     if (this.state === "down") {
@@ -1074,6 +1093,7 @@ export class HealthRunner {
       if (this.settings.health.autoStart && this.failures === 1) await this.tryAutoStart()
     } else {
       this.failures = 0
+      await this.checkMcpServer()
     }
     this.schedule(delay)
   }
@@ -1100,6 +1120,7 @@ export class HealthRunner {
 
   private async tryReconnect(): Promise<void> {
     if (!this.settings.health.reconnect) return
+    this.lastReloadAt = Date.now()
     try {
       if (this.ctx.mcp && typeof this.ctx.mcp.reload === "function") {
         await this.ctx.mcp.reload()
@@ -1108,6 +1129,34 @@ export class HealthRunner {
     } catch (err) {
       this.warn(`MCP reload failed: ${err instanceof Error ? err.message : err}`)
     }
+  }
+
+  /**
+   * While the hub is healthy the `/healthz` probe cannot see a dead MCP
+   * connection (it probes the hub, not the host's MCP client), so a serve
+   * restart that kills the client leaves the tools gone until the session
+   * ends. Detect the configured server reporting "failed" and reload —
+   * rate-limited, and only on positive evidence; disabled/pending/needs_auth
+   * states are not ours to fix and an unreadable list fails open.
+   */
+  private async checkMcpServer(): Promise<void> {
+    // reconnect is the master switch for every reload path; without it the
+    // warn below would fire every tick without ever reloading.
+    if (!this.settings.health.reconnect) return
+    if (!this.ctx.mcp || typeof this.ctx.mcp.list !== "function") return
+    let listed: unknown
+    try {
+      listed = await this.ctx.mcp.list()
+    } catch {
+      return
+    }
+    const data = (listed as Loose)?.data
+    const entries: Loose[] = Array.isArray(data) ? data : Array.isArray(listed) ? (listed as Loose[]) : []
+    const entry = entries.find((s) => isPlainObject(s) && s.name === this.settings.mcpServer)
+    if (!isPlainObject(entry) || entry.status?.status !== "failed") return
+    if (Date.now() - this.lastReloadAt < this.settings.health.reloadMinIntervalMs) return
+    this.warn(`codesearch MCP server reports failed while the hub is healthy; reloading`)
+    await this.tryReconnect()
   }
 
   private async tryAutoStart(): Promise<void> {
@@ -1119,7 +1168,7 @@ export class HealthRunner {
         cwd: this.ctx.location?.directory || process.cwd(),
         shell: true,
         detached: true,
-        stdio: "ignore",
+        stdio: "ignore", windowsHide: true,
       })
       child.unref?.()
       this.log(`started: ${this.settings.health.startCommand}`)
@@ -1147,7 +1196,7 @@ export class HealthRunner {
  * running at `waitMs` — grep is genuinely all you have. `waitMs <= 0` settles
  * immediately, preserving the pre-wait deny behavior. Probe failures and
  * non-404 HTTP errors do not settle: they mean "no fresh signal", so the wait
- * continues until the cap (mirrors the Claude grep-guard hook twins).
+ * continues until the cap (mirrors the native Claude grep-guard hook).
  * Exported for test/unit.ts.
  */
 export async function waitRebuildSettled(opts: {
@@ -1557,6 +1606,40 @@ function parseGrepArgs(args: string[]): { recursive: boolean; operands: string[]
   return { recursive, operands }
 }
 
+/* ------------------------------------------------------------------ *
+ * md/log exemption — grep on docs and logs is allowed outright
+ * ------------------------------------------------------------------ */
+
+/**
+ * `.md`/`.log` targets are prose and records, not code: the index adds
+ * nothing there and grep is the right tool. Matched as a case-insensitive
+ * path SUFFIX, so a `*.md` glob operand qualifies and a `.log.1` rotation
+ * does not; a directory whose name happens to end in the extension is
+ * exempted with it.
+ */
+export function isMdLogPath(path: string): boolean {
+  const lower = String(path ?? "").trim().replace(/[\\/]+$/, "").toLowerCase()
+  return lower.endsWith(".md") || lower.endsWith(".log")
+}
+
+/** Every target a docs/log file and at least one target: never reads code. */
+export function allMdLogTargets(targets: string[]): boolean {
+  return targets.length > 0 && targets.every(isMdLogPath)
+}
+
+/**
+ * A glob/include filter restricts to md/log when its FINAL path component
+ * selects only md/log files (`*.md`, `*.log`, or a literal md/log name) —
+ * glob semantics make the last component govern every match's extension. A
+ * negation (`!…`, whole pattern or final component) or brace list stays
+ * guarded.
+ */
+export function filterRestrictsToMdLog(value: string): boolean {
+  const v = String(value ?? "").trim().toLowerCase()
+  const last = v.split("/").pop() ?? ""
+  return !v.startsWith("!") && !last.startsWith("!") && (last.endsWith(".md") || last.endsWith(".log"))
+}
+
 /**
  * Resolve a shell operand to an absolute, lexically normalized path.
  *
@@ -1758,6 +1841,25 @@ export default {
       const target = typeof input?.path === "string" ? input.path.trim() : ""
       if (target) return projectForPath(resolveShellPath(target, directory))
       return projectForPath(directory)
+    }
+
+    /**
+     * A native grep whose target is md/log-only: a docs/log file path, or a
+     * directory/cwd target narrowed by an include/glob filter to md/log. An
+     * explicit file operand ignores such filters (the searcher reads it
+     * regardless of the glob), so file-vs-dir is decided by the filesystem,
+     * not the spelling; an unresolvable path reads nothing either way and
+     * keeps the narrowed check.
+     */
+    function mdLogGrepEvent(event: Loose): boolean {
+      const input = isPlainObject(event?.input) ? event.input : undefined
+      const path = typeof input?.path === "string" ? input.path.trim() : ""
+      if (isMdLogPath(path)) return true
+      if (isFilePath(resolveShellPath(path, directory))) return false
+      return ["include", "glob"].some((k) => {
+        const v = input?.[k]
+        return typeof v === "string" && filterRestrictsToMdLog(v)
+      })
     }
 
     /* ---------------- health + status refresh ---------------- */
@@ -2016,6 +2118,9 @@ export default {
       if (astGrep.length > 0) {
         lines.push(`  - ${astGrep.join(" / ")} for syntax-shaped queries and multi-file rewrites (structure, not text)`)
       }
+      if (tool === "grep") {
+        lines.push(`Grep on .md/.log files (docs, logs) is allowed outright — this denial means the target also reaches code files.`)
+      }
       lines.push(
         `If codesearch is genuinely unavailable, set "guards": { "mode": "off" } in ~/.config/opencode/codesearch.json (or CODESEARCH_PLUGIN_GUARDS=off) and retry.`,
       )
@@ -2043,6 +2148,7 @@ export default {
         `  - find { project: "${alias}", symbol: "<name>", kind: "definition" | "usages" | "imports" | "dependents" }\n` +
         `  - get_chunk { project: "${alias}", chunk_id: <id> }\n` +
         `Stream filters (git log | grep -i fix) and greps outside every indexed project are not blocked.\n` +
+        `Grep on .md/.log files (docs, logs) is allowed outright — this denial means the command also reaches code files.\n` +
         `If codesearch is genuinely unavailable, set "guards": { "bash": false } in ~/.config/opencode/codesearch.json (or CODESEARCH_PLUGIN_BASH_GUARD=0) and retry.`
       )
     }
@@ -2086,6 +2192,7 @@ export default {
           const workdir = bashToolWorkdir(event) || directory
           const covered = coveredGrepTargets(command, workdir)
           if (!covered.length) return
+          if (allMdLogTargets(covered.map((c) => c.target))) return // docs/logs: grep is the right tool
           if (settings.guards.mode === "nudge") return
           if (health.state !== "ok") return // fail open unless the hub is confirmed up
           if (!(await guardRebuildSettled(covered[0].target))) return // still rebuilding at the cap: grep is all you have
@@ -2093,6 +2200,7 @@ export default {
         } else {
           if (settings.guards.mode !== "block") return
           if (!settings.guards.tools.includes(tool)) return
+          if (tool === "grep" && mdLogGrepEvent(event)) return // docs/logs: grep is the right tool
           const repo = projectForTool(event)
           if (!repo) return
           if (health.state !== "ok") return // fail open unless the hub is confirmed up
@@ -2139,6 +2247,7 @@ export default {
       if (!command) return
       const covered = coveredGrepTargets(command, bashToolWorkdir(event) || directory)
       if (!covered.length) return
+      if (allMdLogTargets(covered.map((c) => c.target))) return // sanctioned grep: no bypass tip
       const sessionID = String(event?.sessionID ?? "unknown")
       if (!markSeen(nudged, sessionID)) return
       const existing = typeof result.output === "string" ? result.output : ""
@@ -2152,6 +2261,8 @@ export default {
     async function rescueEmptyResult(event: Loose, result: Loose, scope: ScopeInfo): Promise<void> {
       if (!settings.guards.rescue) return
       if (health.state === "down") return
+      // A sanctioned docs grep legitimately returns nothing: no promotion.
+      if (String(event?.tool ?? "").toLowerCase() === "grep" && mdLogGrepEvent(event)) return
       const pattern = extractPattern(event)
       if (!pattern || pattern.length > 500) return
       // Glob patterns are not search queries: skip when the pattern is just a
@@ -2189,6 +2300,7 @@ export default {
 
     function nudgeOnce(event: Loose, result: Loose, scope: ScopeInfo): void {
       if (settings.guards.mode === "off") return
+      if (String(event?.tool ?? "").toLowerCase() === "grep" && mdLogGrepEvent(event)) return // sanctioned grep: no tip
       const sessionID = String(event?.sessionID ?? "unknown")
       if (!markSeen(nudged, sessionID)) return
       const existing = typeof result.output === "string" ? result.output : ""
@@ -2314,7 +2426,7 @@ export default {
                 cwd: directory || process.cwd(),
                 shell: true,
                 detached: true,
-                stdio: "ignore",
+                stdio: "ignore", windowsHide: true,
               })
               child.unref?.()
               await promptSession(

@@ -1,8 +1,9 @@
 //! TypeScript symbol indexer adapter.
 //!
 //! Detects `scip-typescript` (Sourcegraph's Node CLI, invoked via `npx` unless
-//! overridden by `CODESEARCH_SCIP_TYPESCRIPT`), invokes it against a repo's root
-//! `tsconfig.json`, parses the standard SCIP protobuf output via
+//! overridden by `CODESEARCH_SCIP_TYPESCRIPT`), invokes it against a repo's
+//! root `tsconfig.json` — or a repo-root `tsconfig.scip.json` override when
+//! present — parses the standard SCIP protobuf output via
 //! [`super::scip_proto::parse_scip_protobuf`], and stores references in LMDB.
 //!
 //! ## Single-pass reference model (simpler than the C# two-phase model)
@@ -27,15 +28,22 @@ use crate::lmdb_registry::{create_named_db, open_named_db, TrackedEnv};
 use anyhow::{Context, Result};
 use heed::types::{Bytes, Str};
 use heed::Database;
-use serde::{Deserialize, Serialize};
 
+use super::scip_parse::{
+    deserialize_keys_v1, deserialize_refs, extract_simple_name, fuzzy_symbol_match,
+    serialize_keys_v1, serialize_refs, simple_name_key, StoredReference,
+};
 use super::scip_proto;
-use super::{ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, SymbolReference};
+use super::{
+    delete_scip_file_positions, delete_scip_prefixed, ImpactQuery, KeyMatch, RebuildScope,
+    RebuildSummary, SymbolIndexer, SymbolReference,
+};
 
 use crate::constants::{
-    LANG_TYPESCRIPT, SCIP_POSITION_DB_NAME, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
+    LANG_TYPESCRIPT, SCIP_FILES_DB_NAME, SCIP_POSITION_DB_NAME, SCIP_SCHEME_TYPESCRIPT,
+    SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SIMPLE_NAME_SEP, SCIP_SYMBOLS_DB_NAME,
     SCIP_TYPESCRIPT_HEAD_SHA_KEY, SCIP_TYPESCRIPT_HELPER_ENV, SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY,
-    SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
+    SCIP_TYPESCRIPT_INSTALL_STATE_KEY, SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
 };
 
 // ── Constants ─────────────────────────────────────────────────────
@@ -67,116 +75,180 @@ const META_INDEX_WARNINGS: &str = SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY;
 /// Key in the meta database storing the count of indexed symbols.
 const META_SYMBOL_COUNT: &str = "symbol_count:typescript";
 
-// ── Serialized reference type (stored in LMDB via bincode) ────────
+/// Meta key for the dependency install gate (see `crate::constants`).
+const META_INSTALL_STATE: &str = SCIP_TYPESCRIPT_INSTALL_STATE_KEY;
 
-/// Schema version byte prepended to all bincode payloads stored in LMDB.
-const STORED_REFERENCE_SCHEMA_VERSION: u8 = 1;
+/// Caller-facing warning find_impact attaches to every answer from a repo
+/// whose dependency install is running (the TS analogue of C#'s
+/// restore-pending warning).
+pub const INSTALL_PENDING_INDEX_WARNING: &str =
+    "dependency install in progress — index refresh pending; this answer comes from the previous index.";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredReference {
-    file: PathBuf,
-    start_line: u32,
-    end_line: u32,
-    kind: String,
+// ── Dependency install gate ───────────────────────────────────────
+
+/// Marker file written inside `node_modules` after a successful
+/// codesearch-triggered install. Lives (and dies) with `node_modules`
+/// itself, so removing `node_modules` resets the gate to `Missing`.
+const INSTALL_MARKER_FILE: &str = ".codesearch-install";
+
+/// Dependency-install freshness for a TypeScript repo: `Missing` (no
+/// `node_modules` or no marker — install needed), `Stale` (a lockfile is
+/// newer than the marker — dependencies out of date), `Ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallState {
+    Ready,
+    Missing,
+    Stale,
 }
 
-fn serialize_refs(refs: &[StoredReference]) -> Result<Vec<u8>> {
-    let payload = bincode::serde::encode_to_vec(refs, bincode::config::legacy())
-        .with_context(|| "bincode serialize failed")?;
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(STORED_REFERENCE_SCHEMA_VERSION);
-    buf.extend_from_slice(&payload);
-    Ok(buf)
+/// The lockfile-matched package manager for a repo. `None` = no recognized
+/// lockfile: no auto-install (unpredictable what would resolve), the
+/// helper run below fails on its own and lands as an index warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallCommand {
+    Bun,
+    Pnpm,
+    Npm,
 }
 
-fn deserialize_refs(bytes: &[u8]) -> Result<Vec<StoredReference>> {
-    if bytes.is_empty() {
-        anyhow::bail!("Empty stored value");
+impl InstallCommand {
+    /// Map a repo's lockfile to its package manager. First match wins —
+    /// a repo with several lockfiles is driven by the first listed here
+    /// (bun, then pnpm, then npm), the order mirroring typical monorepo
+    /// migration direction.
+    fn detect(repo_path: &Path) -> Option<Self> {
+        if repo_path.join("bun.lock").is_file() || repo_path.join("bun.lockb").is_file() {
+            Some(Self::Bun)
+        } else if repo_path.join("pnpm-lock.yaml").is_file() {
+            Some(Self::Pnpm)
+        } else if repo_path.join("package-lock.json").is_file() {
+            Some(Self::Npm)
+        } else {
+            None
+        }
     }
-    let version = bytes[0];
-    if version != STORED_REFERENCE_SCHEMA_VERSION {
+
+    fn program(&self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+            Self::Pnpm => "pnpm",
+            Self::Npm => "npm",
+        }
+    }
+
+    fn args(&self) -> &'static [&'static str] {
+        match self {
+            // Frozen lockfile everywhere: the install must reproduce the
+            // committed resolution, never re-resolve.
+            Self::Bun | Self::Pnpm => &["install", "--frozen-lockfile"],
+            Self::Npm => &["ci"],
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("{} {}", self.program(), self.args().join(" "))
+    }
+}
+
+/// Newest mtime among the recognized lockfiles, as unix seconds.
+fn newest_lockfile_mtime(repo_path: &Path) -> Option<u64> {
+    [
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+    ]
+    .iter()
+    .filter_map(|f| file_mtime_secs(&repo_path.join(f)))
+    .max()
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn detect_install_state(repo_path: &Path) -> InstallState {
+    let node_modules = repo_path.join("node_modules");
+    if !node_modules.is_dir() {
+        return InstallState::Missing;
+    }
+    let Some(marker_ts) = file_mtime_secs(&node_modules.join(INSTALL_MARKER_FILE)) else {
+        return InstallState::Missing;
+    };
+    match newest_lockfile_mtime(repo_path) {
+        Some(lock_ts) if lock_ts > marker_ts => InstallState::Stale,
+        _ => InstallState::Ready,
+    }
+}
+
+/// Run the lockfile-matched install to completion. Output is captured and
+/// mirrored into the structured log (the same policy as the helper
+/// invocation above); the marker is written LAST, after a successful exit,
+/// so its mtime is the freshness stamp `detect_install_state` compares the
+/// lockfiles against. Postinstall scripts run (no `--ignore-scripts`):
+/// esbuild-class packages need them to place their native binary, and
+/// without it tsc cannot run — the supply-chain trade-off is documented in
+/// the README.
+fn run_install(cmd: InstallCommand, repo_path: &Path) -> Result<()> {
+    let mut c = if cfg!(windows) {
+        // Same shim problem as `npx` above: bun/pnpm/npm are `.cmd` shims
+        // on Windows; route through `cmd /C` so the shell resolves them.
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd.program());
+        c
+    } else {
+        Command::new(cmd.program())
+    };
+    for a in cmd.args() {
+        c.arg(a);
+    }
+    c.current_dir(repo_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    tracing::info!(
+        "Running dependency install in {:?}: {} (scip-typescript needs installed dependencies)",
+        repo_path,
+        cmd.describe()
+    );
+    let output = c.output().with_context(|| {
+        format!(
+            "Failed to execute {} for {}",
+            cmd.describe(),
+            repo_path.display()
+        )
+    })?;
+
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if !line.is_empty() {
+            tracing::info!("[{}] {}", cmd.program(), line);
+        }
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if !line.is_empty() {
+            tracing::debug!("[{}] {}", cmd.program(), line);
+        }
+    }
+
+    if !output.status.success() {
         anyhow::bail!(
-            "Unsupported stored reference schema version {} (expected {}). \
-             Run `codesearch reindex --symbols` to rebuild.",
-            version,
-            STORED_REFERENCE_SCHEMA_VERSION
+            "{} exited with {} for {} — dependencies not installed",
+            cmd.describe(),
+            super::exit_status_text(&output.status),
+            repo_path.display()
         );
     }
-    bincode::serde::decode_from_slice::<Vec<StoredReference>, _>(
-        &bytes[1..],
-        bincode::config::legacy(),
-    )
-    .map(|(refs, _)| refs)
-    .with_context(|| "bincode deserialize failed")
-}
 
-const KEYS_LIST_SCHEMA_VERSION: u8 = 1;
-
-fn serialize_keys_v1(keys: &[String]) -> Result<Vec<u8>> {
-    let payload = bincode::serde::encode_to_vec(keys, bincode::config::legacy())
-        .with_context(|| "bincode serialize keys failed")?;
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(KEYS_LIST_SCHEMA_VERSION);
-    buf.extend_from_slice(&payload);
-    Ok(buf)
-}
-
-fn deserialize_keys_v1(bytes: &[u8]) -> Result<Vec<String>> {
-    if bytes.is_empty() {
-        anyhow::bail!("Empty stored key list");
-    }
-    let version = bytes[0];
-    if version != KEYS_LIST_SCHEMA_VERSION {
-        anyhow::bail!(
-            "Unsupported key list schema version {} (expected {}). \
-             Run `codesearch reindex --symbols` to rebuild.",
-            version,
-            KEYS_LIST_SCHEMA_VERSION
-        );
-    }
-    bincode::serde::decode_from_slice::<Vec<String>, _>(&bytes[1..], bincode::config::legacy())
-        .map(|(keys, _)| keys)
-        .with_context(|| "bincode deserialize keys failed")
-}
-
-/// Extracts the last segment of a canonical SCIP symbol as a simple name.
-///
-/// SCIP-typescript symbols look like:
-/// `scip-typescript npm mypkg 1.0.0 src/math/`add`().` or similar path-scoped
-/// forms; we take the last `/` or `.`-delimited, non-empty segment and strip
-/// trailing `()`/backtick noise.
-fn extract_simple_name(scip_symbol: &str) -> String {
-    let cleaned = scip_symbol
-        .trim_end_matches('.')
-        .trim_end_matches("()")
-        .trim_end_matches('#');
-    let last_segment = cleaned
-        .rsplit(['#', '.', '/'])
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or(cleaned)
-        .trim();
-    last_segment
-        .trim_matches('`')
-        .split('(')
-        .next()
-        .unwrap_or(last_segment)
-        .trim_matches('`')
-        .trim()
-        .to_string()
-}
-
-/// Fuzzy matching heuristic for symbol names (mirrors the C# adapter's version).
-fn fuzzy_symbol_match(query: &str, candidate: &str) -> bool {
-    let query_parts: Vec<&str> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if query_parts.is_empty() {
-        return false;
-    }
-
-    query_parts.iter().all(|part| candidate.contains(part))
+    let marker = repo_path.join("node_modules").join(INSTALL_MARKER_FILE);
+    std::fs::write(&marker, b"")
+        .with_context(|| format!("Failed to write install marker at {}", marker.display()))?;
+    Ok(())
 }
 
 // ── TypeScriptSymbolIndexer ────────────────────────────────────────
@@ -280,6 +352,16 @@ impl TypeScriptSymbolIndexer {
         }
     }
 
+    /// The tsconfig `scip-typescript` should index: a repo-root
+    /// `tsconfig.scip.json` override when present (machine-local, selective
+    /// — tsc follows imports, so a narrow include still pulls the
+    /// transitive closure), else `None` and the helper discovers the root
+    /// `tsconfig.json` itself (the historical invocation, byte-identical).
+    fn resolve_tsconfig_override(repo_path: &Path) -> Option<PathBuf> {
+        let candidate = repo_path.join("tsconfig.scip.json");
+        candidate.is_file().then_some(candidate)
+    }
+
     /// Open the shared SCIP LMDB environment for a given repo database path.
     ///
     /// Delegates to [`crate::symbols::get_shared_scip_env`] — TS shares the
@@ -290,8 +372,62 @@ impl TypeScriptSymbolIndexer {
         crate::symbols::get_shared_scip_env(db_path)
     }
 
+    /// Persist the install-gate state into the shared `scip_meta` table so
+    /// the status composition and `find_impact` (running on other threads)
+    /// see `install-pending` while the install subprocess runs. `None`
+    /// deletes the key. Plain meta writes only — never touches the index
+    /// tables.
+    fn write_install_state(&self, db_path: &Path, state: Option<&str>) -> Result<()> {
+        let env = self.open_scip_env(db_path)?;
+        let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
+        let mut wtxn = env.write_txn()?;
+        match state {
+            Some(s) => meta_db.put(&mut wtxn, META_INSTALL_STATE, s)?,
+            None => {
+                meta_db.delete(&mut wtxn, META_INSTALL_STATE)?;
+            }
+        }
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    /// Persist index-level warnings into `scip_meta[index_warnings]` — the
+    /// durable channel the TUI's symbol-warnings section reads. A later
+    /// successful rebuild overwrites the entry with an empty array.
+    fn persist_index_warnings(&self, db_path: &Path, warnings: &[String]) -> Result<()> {
+        let env = self.open_scip_env(db_path)?;
+        let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
+        let mut wtxn = env.write_txn()?;
+        meta_db.put(
+            &mut wtxn,
+            META_INDEX_WARNINGS,
+            serde_json::to_string(warnings)
+                .context("Failed to serialize TypeScript index warnings")?
+                .as_str(),
+        )?;
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    /// Read the persisted install state (`None` = no gate activity).
+    fn read_install_state(&self, db_path: &Path) -> Option<String> {
+        let env = self.open_scip_env(db_path).ok()?;
+        let meta_db = open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)
+            .ok()
+            .flatten()?;
+        let rtxn = env.read_txn().ok()?;
+        meta_db
+            .get(&rtxn, META_INSTALL_STATE)
+            .ok()
+            .flatten()
+            .map(str::to_string)
+    }
+
     /// Invoke `scip-typescript index` against `project_root`, writing the SCIP
-    /// protobuf index to `output_path`. Returns the completeness warning when
+    /// protobuf index to `output_path`. `tsconfig_override` (a repo-root
+    /// `tsconfig.scip.json`) is passed as the positional project argument;
+    /// `None` keeps the historical discovery-based invocation. Returns the
+    /// completeness warning when
     /// the run exited non-zero (partial output is acceptable, mirroring the
     /// C# adapter) — the caller persists it so the partial index stays honest.
     fn invoke_index_helper(
@@ -299,6 +435,7 @@ impl TypeScriptSymbolIndexer {
         invocation: &HelperInvocation,
         project_root: &Path,
         output_path: &Path,
+        tsconfig_override: Option<&Path>,
     ) -> Result<Option<String>> {
         let mut cmd = match invocation {
             HelperInvocation::Direct(path) => Command::new(path),
@@ -334,6 +471,11 @@ impl TypeScriptSymbolIndexer {
             .current_dir(project_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Positional project argument AFTER the flags — commander parses
+        // them in any order, this reads like the documented usage.
+        if let Some(tsconfig) = tsconfig_override {
+            cmd.arg(tsconfig);
+        }
 
         tracing::info!(
             "Running scip-typescript index in {:?}: {:?}",
@@ -402,7 +544,10 @@ impl TypeScriptSymbolIndexer {
         }
 
         let simple = extract_simple_name(symbol);
-        let candidates: Vec<String> = match simple_names_db.get(&rtxn, &simple as &str)? {
+        // Scheme-namespaced: the shared table holds several languages'
+        // simple-name lists side by side.
+        let key = simple_name_key(SCIP_SCHEME_TYPESCRIPT, &simple);
+        let candidates: Vec<String> = match simple_names_db.get(&rtxn, key.as_str())? {
             Some(b) => deserialize_keys_v1(b)?,
             None => return Ok(KeyMatch::NotFound),
         };
@@ -457,10 +602,75 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
             anyhow::bail!("No tsconfig.json found in {}", repo_path.display());
         }
         // scip-typescript discovers tsconfig.json from project_root itself,
-        // so we only need to confirm one exists above - the path itself is
-        // never passed to the CLI.
+        // so we only need to confirm one exists above — the root path is
+        // never passed to the CLI. The one exception is the
+        // `tsconfig.scip.json` override, which travels as the positional
+        // project argument (see `resolve_tsconfig_override`).
 
         let start = std::time::Instant::now();
+
+        // ── Dependency install gate ────────────────────────────────
+        // scip-typescript drives tsc; a repo without installed dependencies
+        // fails the run instantly and the index stays absent forever. C#
+        // waits for an external restorer (exit 75); TS has none, so the
+        // adapter installs proactively. ONE attempt per rebuild, no retry
+        // loop: a first monorepo install takes minutes and a C#-style
+        // backoff would only delay the same outcome. Failure degrades to
+        // stale-but-usable — the previous index stands untouched and the
+        // failure travels as an index warning, never a red error.
+        if detect_install_state(repo_path) == InstallState::Ready {
+            // Reconcile a crashed run: a process that died between the
+            // marker write and the terminal meta write leaves `installing`
+            // behind, and this gate is the only writer — without the
+            // reconcile the pending flag would stick forever, breaching
+            // the trait's "lifts when the install ends either way".
+            if self.read_install_state(db_path).as_deref() == Some("installing") {
+                self.write_install_state(db_path, Some("ready"))?;
+            }
+        } else {
+            match InstallCommand::detect(repo_path) {
+                Some(cmd) => {
+                    self.write_install_state(db_path, Some("installing"))?;
+                    match run_install(cmd, repo_path) {
+                        Ok(()) => {
+                            self.write_install_state(db_path, Some("ready"))?;
+                        }
+                        Err(e) => {
+                            let warning = format!(
+                                "dependency install failed — symbol index left unchanged: {e:#}"
+                            );
+                            tracing::warn!("{warning}");
+                            self.write_install_state(db_path, Some("failed"))?;
+                            // Durable record on the channel every sibling
+                            // failure path uses; the next successful
+                            // rebuild overwrites it with an empty array.
+                            self.persist_index_warnings(db_path, std::slice::from_ref(&warning))?;
+                            return Ok(RebuildSummary {
+                                symbols_indexed: 0,
+                                references_stored: 0,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                index_warnings: vec![warning],
+                            });
+                        }
+                    }
+                }
+                None => {
+                    // No recognized lockfile: auto-install would be
+                    // unpredictable (whatever versions resolve). The helper
+                    // run below fails on its own and its warning lands in
+                    // the normal index-warning path. Also reconcile: a
+                    // crashed install whose lockfile has since been
+                    // removed would otherwise leave `installing` behind.
+                    if self.read_install_state(db_path).as_deref() == Some("installing") {
+                        self.write_install_state(db_path, None)?;
+                    }
+                    tracing::warn!(
+                        "no node_modules and no recognized lockfile in {} — skipping auto-install",
+                        repo_path.display()
+                    );
+                }
+            }
+        }
 
         let temp_dir = std::env::temp_dir().join("codesearch-scip-ts");
         std::fs::create_dir_all(&temp_dir)?;
@@ -487,7 +697,20 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         }
         let _output_guard = TempFileGuard(output_path.clone());
 
-        let index_warning = self.invoke_index_helper(&invocation, repo_path, &output_path)?;
+        let tsconfig_override = Self::resolve_tsconfig_override(repo_path);
+        if tsconfig_override.is_some() {
+            tracing::info!(
+                "tsconfig.scip.json override present in {} — indexing the selective tsconfig",
+                repo_path.display()
+            );
+        }
+
+        let index_warning = self.invoke_index_helper(
+            &invocation,
+            repo_path,
+            &output_path,
+            tsconfig_override.as_deref(),
+        )?;
 
         let index_data = std::fs::read(&output_path)
             .with_context(|| format!("Failed to read SCIP index at {}", output_path.display()))?;
@@ -502,18 +725,50 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
         let positions_db = create_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)?;
         let simple_names_db = create_named_db::<Str, Bytes>(&env, SCIP_NAMES_DB_NAME)?;
+        let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+
+        // The previously indexed files of THIS language, read before the
+        // write txn: the position entries to delete are derived from them.
+        let scheme_prefix = format!("{SCIP_SCHEME_TYPESCRIPT} ");
+        let old_files: Vec<String> = {
+            let rtxn = env.read_txn()?;
+            let mut out = Vec::new();
+            if let Some(db) = open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)? {
+                let cursor = db.range(
+                    &rtxn,
+                    &(
+                        std::ops::Bound::Included(scheme_prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ),
+                )?;
+                for item in cursor {
+                    let (key, _) = item?;
+                    if !key.starts_with(&scheme_prefix) {
+                        break;
+                    }
+                    out.push(key[scheme_prefix.len()..].to_string());
+                }
+            }
+            out
+        };
+
         let mut wtxn = env.write_txn()?;
 
-        // Full rebuild only (MVP): wipe and repopulate this language's entries.
-        // NOTE: scip_symbols/scip_positions/scip_simple_names are shared physical
-        // tables with the C# adapter. Clearing them here would destroy C#'s data
-        // if both languages share the same db_path. In practice each repo has at
-        // most one applicable language's tsconfig.json/.sln, so this is safe for
-        // the MVP; a follow-up should namespace keys by language if repos ever
-        // mix both indexers against the same db_path.
-        symbols_db.clear(&mut wtxn)?;
-        positions_db.clear(&mut wtxn)?;
-        simple_names_db.clear(&mut wtxn)?;
+        // Scheme-scoped deletes: this language's own slice of the shared
+        // tables, never another language's data. (The pre-multi-language
+        // MVP cleared the whole tables; polyglot repos made that a data
+        // loss across languages, so deletes are scoped by scheme and the
+        // simple names are namespaced `<scheme>|<name>`.)
+        delete_scip_prefixed(&symbols_db, &mut wtxn, &scheme_prefix)?;
+        delete_scip_prefixed(
+            &simple_names_db,
+            &mut wtxn,
+            &format!("{SCIP_SCHEME_TYPESCRIPT}{}", SCIP_SIMPLE_NAME_SEP),
+        )?;
+        for file in &old_files {
+            delete_scip_file_positions(&positions_db, &mut wtxn, file)?;
+        }
+        delete_scip_prefixed(&files_db, &mut wtxn, &scheme_prefix)?;
 
         let mut total_symbols = 0usize;
         let mut total_refs = 0usize;
@@ -571,10 +826,23 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
                     .push(symbol_name.clone());
             }
         }
-        for (key, keys) in &all_simple_names {
+        for (simple, keys) in &all_simple_names {
             let bytes = serialize_keys_v1(keys)
-                .with_context(|| format!("Failed to serialize simple name key: {}", key))?;
+                .with_context(|| format!("Failed to serialize simple name key: {}", simple))?;
+            let key = simple_name_key(SCIP_SCHEME_TYPESCRIPT, simple);
             simple_names_db.put(&mut wtxn, key.as_str(), &bytes)?;
+        }
+
+        let mut indexed_files: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for refs in index.values() {
+            for r in refs.iter().filter(|r| r.kind == "definition") {
+                indexed_files.insert(r.file.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        for file in &indexed_files {
+            let key = super::scip_parse::indexed_file_key(SCIP_SCHEME_TYPESCRIPT, file);
+            files_db.put(&mut wtxn, key.as_str(), &[])?;
         }
 
         let now = SystemTime::now()
@@ -739,6 +1007,13 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    /// True while the proactive dependency install is running — the meta
+    /// state the rebuild gate wrote before spawning the install subprocess,
+    /// so answers served while it runs carry the install-pending warning.
+    fn install_pending(&self, db_path: &Path) -> bool {
+        self.read_install_state(db_path).as_deref() == Some("installing")
+    }
+
     fn index_age(&self, db_path: &Path) -> u64 {
         let env = match self.open_scip_env(db_path) {
             Ok(e) => e,
@@ -816,6 +1091,9 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbols::scip_parse::{
+        deserialize_refs, KEYS_LIST_SCHEMA_VERSION, STORED_REFERENCE_SCHEMA_VERSION,
+    };
 
     /// Golden bytes produced by real bincode 1.3.3 (`bincode::serialize`) for
     /// `vec!["alpha", "b"]`. Pins `config::legacy()` to the bincode-1 wire
@@ -947,6 +1225,91 @@ mod tests {
         assert!(deserialize_refs(&[99, 1, 2, 3]).is_err());
     }
 
+    /// The `tsconfig.scip.json` override wins over the root tsconfig when
+    /// present; without it the helper keeps its discovery-based invocation.
+    #[test]
+    fn tsconfig_scip_json_preferred_over_root_tsconfig() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_eq!(
+            TypeScriptSymbolIndexer::resolve_tsconfig_override(dir),
+            None
+        );
+        std::fs::write(dir.join("tsconfig.scip.json"), "{}").unwrap();
+        assert_eq!(
+            TypeScriptSymbolIndexer::resolve_tsconfig_override(dir),
+            Some(dir.join("tsconfig.scip.json"))
+        );
+    }
+
+    const ARGV_HELPER_SRC: &str = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    std::fs::write("argv.txt", args.join("\n")).unwrap();
+}
+"#;
+
+    /// The override must actually REACH the helper as the positional project
+    /// argument — a resolver-only test stays green if the wiring is deleted.
+    /// A rustc-compiled fake helper captures its argv (the C# adapter's
+    /// `build_fake_csharp_helper` pattern); the child's cwd is the project
+    /// root, so it drops `argv.txt` there.
+    #[test]
+    fn override_tsconfig_reaches_the_helper_as_positional_arg() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let helper = {
+            let src = dir.join("argv_helper.rs");
+            std::fs::write(&src, ARGV_HELPER_SRC).unwrap();
+            let exe = dir.join(if cfg!(windows) {
+                "argv-helper.exe"
+            } else {
+                "argv-helper"
+            });
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .args(["--edition", "2021", "-Cdebuginfo=0"])
+                .arg("-o")
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .expect("spawn rustc to build the argv-capture helper");
+            assert!(status.success(), "rustc failed to compile the argv helper");
+            exe
+        };
+        std::fs::write(dir.join("tsconfig.scip.json"), "{}").unwrap();
+        let indexer = TypeScriptSymbolIndexer::new();
+        let invocation = HelperInvocation::Direct(helper);
+
+        // With the override: the positional arg carries the override path.
+        let out1 = dir.join("out1.scip");
+        indexer
+            .invoke_index_helper(
+                &invocation,
+                dir,
+                &out1,
+                Some(&dir.join("tsconfig.scip.json")),
+            )
+            .unwrap();
+        let argv1 = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+        assert!(
+            argv1.lines().any(|a| a.ends_with("tsconfig.scip.json")),
+            "override must reach the helper as the positional project arg: {argv1}"
+        );
+
+        // Without: the historical discovery invocation, no positional arg.
+        std::fs::remove_file(dir.join("argv.txt")).unwrap();
+        let out2 = dir.join("out2.scip");
+        indexer
+            .invoke_index_helper(&invocation, dir, &out2, None)
+            .unwrap();
+        let argv2 = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+        assert!(
+            !argv2.lines().any(|a| a.contains("tsconfig")),
+            "no override must mean no positional arg (discovery invocation): {argv2}"
+        );
+    }
+
     #[test]
     fn test_find_tsconfig_requires_root_file() {
         // Use tempfile::TempDir so cleanup runs on panic too. The previous
@@ -958,6 +1321,79 @@ mod tests {
         std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
         assert!(TypeScriptSymbolIndexer::find_tsconfig(dir).is_some());
         // `tmp` dropped at end of scope → dir removed even on panic.
+    }
+
+    /// Lockfile → package-manager mapping, priority order bun > pnpm > npm.
+    #[test]
+    fn lockfile_detects_bun_pnpm_and_npm() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_eq!(
+            InstallCommand::detect(dir),
+            None,
+            "no lockfile, no auto-install"
+        );
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(InstallCommand::detect(dir), Some(InstallCommand::Npm));
+        std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(InstallCommand::detect(dir), Some(InstallCommand::Pnpm));
+        std::fs::write(dir.join("bun.lock"), "").unwrap();
+        assert_eq!(InstallCommand::detect(dir), Some(InstallCommand::Bun));
+
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp2.path().join("bun.lockb"), "").unwrap();
+        assert_eq!(
+            InstallCommand::detect(tmp2.path()),
+            Some(InstallCommand::Bun)
+        );
+    }
+
+    #[test]
+    fn missing_node_modules_reports_missing_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("bun.lock"), "").unwrap();
+        assert_eq!(detect_install_state(dir), InstallState::Missing);
+        std::fs::create_dir(dir.join("node_modules")).unwrap();
+        // node_modules without an install marker is still Missing.
+        assert_eq!(detect_install_state(dir), InstallState::Missing);
+    }
+
+    /// Marker freshness decides Ready vs Stale: a lockfile newer than the
+    /// marker means the committed resolution changed since the install.
+    /// Mtimes are pinned explicitly (std FileTimes) — no sleeps, no
+    /// filesystem timestamp-granularity races.
+    #[test]
+    fn stale_lockfile_reports_stale_state() {
+        use std::fs::FileTimes;
+        let stamp = |path: &Path, secs_ago: u64| {
+            let f = std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .unwrap();
+            let past = SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+            f.set_times(FileTimes::new().set_modified(past)).unwrap();
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir(dir.join("node_modules")).unwrap();
+        stamp(&dir.join("node_modules").join(INSTALL_MARKER_FILE), 50);
+        std::fs::write(dir.join("bun.lock"), "").unwrap();
+        stamp(&dir.join("bun.lock"), 100);
+        assert_eq!(
+            detect_install_state(dir),
+            InstallState::Ready,
+            "marker newer than the lockfile = install is current"
+        );
+
+        stamp(&dir.join("bun.lock"), 10);
+        assert_eq!(
+            detect_install_state(dir),
+            InstallState::Stale,
+            "lockfile newer than the marker = dependencies out of date"
+        );
     }
 }
 

@@ -10,6 +10,7 @@
 pub mod csharp;
 pub(crate) mod helper_gate;
 pub mod resident;
+pub mod scip_cli;
 pub mod scip_parse;
 pub mod scip_proto;
 pub mod typescript;
@@ -17,9 +18,15 @@ pub mod typescript;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use heed::types::{Bytes, Str};
+use heed::Database;
 use serde::{Deserialize, Serialize};
 
-use crate::lmdb_registry::create_named_db;
+use crate::constants::{
+    LANG_CSHARP, LANG_PYTHON, LANG_RUST, LANG_TYPESCRIPT, SCIP_FILES_DB_NAME, SCIP_SCHEME_CSHARP,
+    SCIP_SCHEME_PYTHON, SCIP_SCHEME_RUST, SCIP_SCHEME_TYPESCRIPT,
+};
+use crate::lmdb_registry::{create_named_db, open_named_db};
 
 // ── Helper rendering ──────────────────────────────────────────────
 
@@ -434,9 +441,90 @@ pub fn get_shared_scip_env(
                 env,
                 crate::constants::SCIP_REF_WARNINGS_DB_NAME,
             )?;
+            create_named_db::<heed::types::Str, heed::types::Bytes>(
+                env,
+                crate::constants::SCIP_FILES_DB_NAME,
+            )?;
             Ok(())
         },
     )
+}
+
+// ── Scheme-scoped deletes (multi-language coexistence) ────────────
+
+/// Delete every entry whose key starts with `prefix`, via a cursor range
+/// scan that stops at the first non-matching key. Returns the deleted count.
+///
+/// The `scip_symbols`/`scip_simple_names`/`scip_files` tables are shared
+/// physical tables across all adapters' languages, so a single-pass rebuild
+/// may only clear its own scheme-prefixed slice — a whole-table `clear()`
+/// would destroy every other language's index (the pre-multi-language MVP
+/// could assume one language per repo; polyglot repos cannot).
+pub(crate) fn delete_scip_prefixed(
+    db: &Database<'static, heed::types::Str, heed::types::Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    prefix: &str,
+) -> Result<usize> {
+    let mut cursor = db.range_mut(
+        wtxn,
+        &(
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        ),
+    )?;
+    let mut deleted = 0usize;
+    loop {
+        let matches = match cursor.next() {
+            Some(Ok((key, _))) => key.starts_with(prefix),
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        };
+        if !matches {
+            break;
+        }
+        // SAFETY: deleting the entry the cursor currently points at is the
+        // documented in-transaction cursor operation.
+        unsafe {
+            cursor.del_current()?;
+        }
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+/// Delete every `file:line` position entry of one file. Position keys are
+/// `<file>:<line>` and `:` sorts directly before `;`, so the half-open
+/// range covers exactly that file's lines — a rebuild may not touch the
+/// positions of files another language indexed.
+pub(crate) fn delete_scip_file_positions(
+    db: &Database<'static, heed::types::Str, heed::types::Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    file: &str,
+) -> Result<usize> {
+    let start = format!("{file}:");
+    let end = format!("{file};");
+    let mut cursor = db.range_mut(
+        wtxn,
+        &(
+            std::ops::Bound::Included(start.as_str()),
+            std::ops::Bound::Excluded(end.as_str()),
+        ),
+    )?;
+    let mut deleted = 0usize;
+    loop {
+        match cursor.next() {
+            Some(Ok(_)) => {
+                // SAFETY: see `delete_scip_prefixed`.
+                unsafe {
+                    cursor.del_current()?;
+                }
+                deleted += 1;
+            }
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        }
+    }
+    Ok(deleted)
 }
 
 /// Summary returned after a rebuild completes.
@@ -530,6 +618,16 @@ pub trait SymbolIndexer: Send + Sync {
         false
     }
 
+    /// True while this adapter is proactively installing the repo's
+    /// dependencies (TypeScript install gate — TS has no external restorer
+    /// to wait for, so the adapter runs the install itself). Callers attach
+    /// one caller-facing warning to answers served from the previous index;
+    /// the flag lifts when the install ends either way. Default false —
+    /// adapters without an install gate are never pending.
+    fn install_pending(&self, _db_path: &Path) -> bool {
+        false
+    }
+
     /// Which codesearch build produced the current symbol index
     /// (`scip_meta[index_builder_version]`). `None` means absent or
     /// unreadable — the C# rebuild gate treats that as stale, so a newly
@@ -618,6 +716,8 @@ impl SymbolIndexerRegistry {
             indexers: vec![
                 Box::new(csharp::CSharpSymbolIndexer::new()),
                 Box::new(typescript::TypeScriptSymbolIndexer::new()),
+                Box::new(scip_cli::ScipCliIndexer::rust()),
+                Box::new(scip_cli::ScipCliIndexer::python()),
             ],
         }
     }
@@ -697,8 +797,8 @@ impl Default for SymbolIndexerRegistry {
 pub struct SymbolIndexStatus {
     /// Symbol language this entry describes (e.g. `csharp`).
     pub language: String,
-    /// `ready` | `degraded` | `stale` | `restore-pending` | `absent` |
-    /// `not-applicable`.
+    /// `ready` | `degraded` | `stale` | `restore-pending` |
+    /// `install-pending` | `absent` | `not-applicable`.
     pub state: String,
     /// Seconds since the last rebuild; the unknown-age sentinel
     /// (`u64::MAX`) serializes as null and a null payload deserializes back
@@ -718,6 +818,7 @@ pub struct SymbolIndexStatus {
 
 /// Compose [`SymbolIndexStatus`] for every registered symbol language, in
 /// registration order. Priority when several states apply:
+/// `install-pending` (a live dependency install) > `absent` >
 /// `restore-pending` (a live gate) > `stale` (a rebuild is imminent) >
 /// `degraded` (serving but incomplete) > `ready`.
 pub fn symbol_index_status(
@@ -744,7 +845,9 @@ pub fn symbol_index_status(
                     ..base
                 };
             }
-            let state = if !indexer.has_index(db_path) {
+            let state = if indexer.install_pending(db_path) {
+                "install-pending"
+            } else if !indexer.has_index(db_path) {
                 "absent"
             } else if indexer.restore_pending(db_path) {
                 "restore-pending"
@@ -759,6 +862,48 @@ pub fn symbol_index_status(
                 state: state.to_string(),
                 ..base
             }
+        })
+        .collect()
+}
+
+/// Which registered SCIP languages have each of `files` in their coverage
+/// table (`scip_files`, key `<scheme> <path>`).
+///
+/// One env + one read txn for the whole batch; per file one `get` per
+/// registered scheme. A file missing from every table answers an empty
+/// language list — the caller grades that file's impact unknown, never a
+/// proven zero, because a symbol the index never saw cannot be distinguished
+/// from a symbol with no callers.
+pub fn scip_coverage(db_path: &Path, files: &[String]) -> Result<Vec<Vec<String>>> {
+    const SCHEMES: [(&str, &str); 4] = [
+        (SCIP_SCHEME_CSHARP, LANG_CSHARP),
+        (SCIP_SCHEME_TYPESCRIPT, LANG_TYPESCRIPT),
+        (SCIP_SCHEME_RUST, LANG_RUST),
+        (SCIP_SCHEME_PYTHON, LANG_PYTHON),
+    ];
+    let Some(env) = get_shared_scip_env(db_path)
+        .ok()
+        .filter(|_| !files.is_empty())
+    else {
+        return Ok(vec![Vec::new(); files.len()]);
+    };
+    let files_db: Option<Database<'static, Str, Bytes>> =
+        open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+    let Some(files_db) = files_db else {
+        return Ok(vec![Vec::new(); files.len()]);
+    };
+    let rtxn = env.read_txn()?;
+    files
+        .iter()
+        .map(|file| {
+            let mut covered = Vec::new();
+            for (scheme, lang) in SCHEMES {
+                let key = scip_parse::indexed_file_key(scheme, file);
+                if files_db.get(&rtxn, key.as_str())?.is_some() {
+                    covered.push(lang.to_string());
+                }
+            }
+            Ok(covered)
         })
         .collect()
 }
@@ -778,6 +923,41 @@ mod tests {
         let env1 = get_shared_scip_env(&db_path).unwrap();
         let env2 = get_shared_scip_env(&db_path).unwrap();
         assert!(std::sync::Arc::ptr_eq(&env1, &env2));
+    }
+
+    /// The coverage read answers per file exactly the languages whose
+    /// scheme-prefixed key sits in `scip_files`; an unknown file and an
+    /// empty request answer empty lists, never an error.
+    #[test]
+    fn scip_coverage_answers_per_language_and_tolerates_unknown_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("codesearch.db");
+        let env = get_shared_scip_env(&db_path).unwrap();
+        let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME).unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        for key in [
+            "csharp src/a.cs",
+            "rust-analyzer src/lib.rs",
+            "rust-analyzer src/other.rs",
+        ] {
+            files_db.put(&mut wtxn, key, &[]).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let out = scip_coverage(
+            &db_path,
+            &[
+                "src/a.cs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/gone.rs".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out[0], vec!["csharp".to_string()]);
+        assert_eq!(out[1], vec!["rust".to_string()]);
+        assert!(out[2].is_empty(), "an uncovered file answers no language");
+
+        assert!(scip_coverage(&db_path, &[]).unwrap().is_empty());
     }
 }
 

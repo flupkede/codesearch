@@ -672,6 +672,36 @@ impl IndexManager {
     /// and once per batch. Callers tracking an `active_reindexes` marker pass
     /// a closure that renews it; without renewal a refresh running past
     /// `MAX_INDEXING_SECS` loses the marker and races the reaper/FSW.
+    /// Acquire the heavy-job permit, publishing a `queued`-phase progress
+    /// entry for the wait: the TUI and `index status` then show "waiting"
+    /// instead of an active-looking indexer. Dropping the guard right after
+    /// the grant unregisters the entry; the running pass's own `begin()`
+    /// publishes the live one. Cancellation unregisters via the guard.
+    /// `pub(crate)`: the serve's force-reindex build_index wait uses it too.
+    pub(crate) async fn acquire_job_permit_publishing_queue(
+        stores: &SharedStores,
+        db_path: &Path,
+        cancel_token: &CancellationToken,
+    ) -> Result<Option<crate::limits::JobPermit>> {
+        // Only label the wait when no live pass holds the entry: a same-repo
+        // pass already embedding must not be relabeled as waiting by a second
+        // pass queuing behind the gate (begin() would replace its entry).
+        // `begin_if_absent` is the atomic check-and-insert — the lookup-then-
+        // begin pair this replaced left a window where a concurrent publisher
+        // could land between the two statements and leave the live pass
+        // without visible progress for the rest of its run.
+        let queued = crate::index::progress::begin_if_absent(db_path)
+            .inspect(|guard| guard.set_phase(crate::index::progress::PHASE_QUEUED));
+        let permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
+            crate::limits::JobAcquire::Ready(permit) => permit,
+            crate::limits::JobAcquire::Cancelled => {
+                return Err(anyhow::anyhow!("indexing cancelled"));
+            }
+        };
+        drop(queued);
+        Ok(permit)
+    }
+
     pub async fn perform_incremental_refresh_with_stores(
         codebase_path: &Path,
         db_path: &Path,
@@ -686,12 +716,8 @@ impl IndexManager {
         // `CODESEARCH_INDEX_JOBS` repos do this at once. Queries never take it.
         // Cancellation-aware: a queued job that was cancelled aborts here and
         // drops its stores instead of parking for the holder's whole run.
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
         Self::perform_incremental_refresh_inner(
             codebase_path,
             db_path,
@@ -722,6 +748,10 @@ impl IndexManager {
 
         info!("🔄 Performing incremental refresh with shared stores...");
         let start = std::time::Instant::now();
+
+        // Publish live progress for `index status` / the TUI info overlay.
+        // The guard unregisters on every exit path (return, error, unwind).
+        let progress = crate::index::progress::begin(db_path);
 
         // Bail out before reading/deriving anything if a cancellation already
         // arrived (e.g. remove_repo ran while this task was scheduled).
@@ -826,6 +856,7 @@ impl IndexManager {
             changed_files.len(),
             deleted_files.len()
         );
+        progress.set_files_total(changed_files.len());
 
         // If no changes, we're done
         if changed_files.is_empty() && deleted_files.is_empty() {
@@ -976,6 +1007,31 @@ impl IndexManager {
         if changed_files.is_empty() {
             return Ok(0);
         }
+
+        // Attach to the live progress registry. The refresh pass registered
+        // the entry (and owns its lifecycle); the FSW-batch and branch-refresh
+        // paths call this directly, so fall back to an owned entry spanning
+        // this call. Chunk totals are unknown until each batch has chunked.
+        // The loop is panic-free and clobber-free: attach to a live entry,
+        // else claim one atomically (`begin_if_absent`), and when a
+        // concurrent publisher's entry vanishes between those two steps
+        // (its pass ended), simply retry — never an unconditional begin,
+        // which would clobber a pass that just published.
+        let _owned_guard: Option<crate::index::progress::IndexProgressGuard>;
+        let progress = loop {
+            if let Some(p) = crate::index::progress::lookup(db_path) {
+                _owned_guard = None;
+                break p;
+            }
+            if let Some(g) = crate::index::progress::begin_if_absent(db_path) {
+                let handle = g.handle();
+                _owned_guard = Some(g);
+                break handle;
+            }
+        };
+        progress.set_phase(crate::index::progress::PHASE_EMBEDDING);
+        progress.set_files_total(changed_files.len());
+
         let batch_size = std::env::var(crate::constants::INCREMENTAL_REFRESH_BATCH_SIZE_ENV)
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1034,6 +1090,9 @@ impl IndexManager {
             // per-file, not only once the whole batch returns.
             let batch_cancel = cancel_token.clone();
             let embed_source = embed_service_choice(embedding_pool);
+            // Per-file progress from inside the blocking closure: a batch can
+            // run minutes, and the counter should move per file, not per batch.
+            let progress_for_batch = progress.clone();
             let (embedded_chunks, consumed, skipped_keys) = tokio::task::spawn_blocking(
                 move || -> Result<(Vec<crate::embed::EmbeddedChunk>, usize, Vec<String>)> {
                     let mut chunker = SemanticChunker::new(100, 2000, 10);
@@ -1059,6 +1118,7 @@ impl IndexManager {
                         // still advances the outer cursor, so the loop can
                         // never stall on an unreadable file.
                         consumed += 1;
+                        progress_for_batch.advance_files(1);
                         let content = match std::fs::read_to_string(&file.path) {
                             Ok(c) => c,
                             // One unreadable file must not fail the whole
@@ -1121,6 +1181,9 @@ impl IndexManager {
             let file_batch = &changed_files[cursor..cursor + consumed];
             cursor += consumed;
             batch_idx += 1;
+            // Embedded chunks are the "embeddings" counter: it advances once
+            // per completed batch embed, the unit the embedding work runs in.
+            progress.add_chunks(embedded_chunks.len());
 
             // A cancel arriving after embed completed but before we commit
             // the batch to the stores must skip the insert + the final
@@ -1235,6 +1298,7 @@ impl IndexManager {
 
         // Build the HNSW index once, after every batch has been inserted.
         if total_indexed > 0 {
+            progress.set_phase(crate::index::progress::PHASE_FINALIZING);
             // Don't rebuild the graph for a repo that was removed mid-index.
             Self::ensure_indexing_active(cancel_token)?;
             let vector_store = Arc::clone(&stores.vector_store);
@@ -1391,12 +1455,8 @@ impl IndexManager {
         // the permit is not re-acquired (which would deadlock under
         // `CODESEARCH_INDEX_JOBS=1`). The wait is cancellation-aware so a repo
         // removed while queued aborts before the destructive clear.
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
         // Re-check after the (possibly long) wait: a cancellation that landed
         // while queued must not start the clear, and the stores are still
         // intact at this point.
@@ -1456,9 +1516,8 @@ impl IndexManager {
         // metadata.json containing only `schema_version`. That defeats the
         // `else` branch above (which only stamps a default when the whole file is
         // absent), so without this guard the index is left with no
-        // `model_short_name` — every reader then shows `model: unknown` AND the
-        // live-chunk-count fallback (`live_chunk_count`) bails on that string,
-        // making a perfectly-good index look empty. Only runs when no explicit
+        // `model_short_name` — every reader then shows `model: unknown`.
+        // Only runs when no explicit
         // override was given (the override block above already populated these).
         if preserved_metadata.get("model_short_name").is_none() {
             let default_model = EmbeddingModel::default();
@@ -2677,12 +2736,8 @@ impl IndexManager {
         // One permit for the whole watcher batch: a batch can hold hundreds of
         // files, each re-embedded and followed by an HNSW rebuild, and every
         // repo's watcher would otherwise run one at the same time.
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
 
         // Enable quiet mode during FSW batch processing to suppress verbose embedding output
         set_quiet(true);
@@ -2824,12 +2879,8 @@ impl IndexManager {
         Self::ensure_indexing_active(cancel_token)?;
 
         // One permit for the whole branch-refresh pass (walk, delete, re-index).
-        let _job_permit = match stores.acquire_job_permit_or_cancel(cancel_token).await {
-            crate::limits::JobAcquire::Ready(permit) => permit,
-            crate::limits::JobAcquire::Cancelled => {
-                return Err(anyhow::anyhow!("indexing cancelled"));
-            }
-        };
+        let _job_permit =
+            Self::acquire_job_permit_publishing_queue(stores, db_path, cancel_token).await?;
 
         let result: Result<()> = async {
             // Phase 1: Discover current files on disk.
@@ -3758,6 +3809,7 @@ mod tests {
             readonly: false,
             changes_count: std::sync::atomic::AtomicU64::new(0),
             job_gate: None,
+            alias: None,
         }
     }
 
@@ -3905,6 +3957,81 @@ mod tests {
             crate::limits::JobAcquire::Cancelled
         ));
         drop(held);
+    }
+
+    /// The queued-phase publication: with the only heavy-job slot held, the
+    /// wait registers a `queued` entry that is gone once the grant lands; a
+    /// free slot publishes nothing; and a live pass's entry is never
+    /// relabeled by a same-repo pass queuing behind the gate.
+    #[tokio::test]
+    async fn acquire_job_permit_publishing_queue_labels_only_a_real_wait() {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("db");
+        let gate = crate::limits::JobGate::with_config(1, 0);
+        let gated = Arc::new(
+            create_test_stores(&db, 4)
+                .await
+                .with_job_gate(Arc::clone(&gate)),
+        );
+        let held = gate.acquire().await;
+
+        // Slot held: the wait publishes the queued phase.
+        let waiter = CancellationToken::new();
+        let (gated2, db2, waiter2) = (gated.clone(), db.clone(), waiter.clone());
+        let task = tokio::spawn(async move {
+            IndexManager::acquire_job_permit_publishing_queue(&gated2, &db2, &waiter2).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            crate::index::progress::snapshot(&db)
+                .expect("queued entry live")
+                .phase,
+            "queued"
+        );
+
+        // Grant: the queued entry is unregistered, the permit delivered.
+        drop(held);
+        let permit = task.await.unwrap().expect("granted");
+        assert!(permit.is_some());
+        assert!(crate::index::progress::snapshot(&db).is_none());
+        drop(permit);
+
+        // Free slot: nothing is published at all.
+        IndexManager::acquire_job_permit_publishing_queue(&gated, &db, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(crate::index::progress::snapshot(&db).is_none());
+
+        // A live pass's entry is never relabeled: with an embedding entry
+        // present, a queued wait publishes nothing and leaves it intact.
+        let live = crate::index::progress::begin(&db);
+        live.set_phase(crate::index::progress::PHASE_EMBEDDING);
+        let held2 = gate.acquire().await;
+        let (gated3, db3) = (gated.clone(), db.clone());
+        let task = tokio::spawn(async move {
+            IndexManager::acquire_job_permit_publishing_queue(
+                &gated3,
+                &db3,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            crate::index::progress::snapshot(&db)
+                .expect("live entry")
+                .phase,
+            "embedding",
+            "a live pass must not be relabeled as queued"
+        );
+        drop(held2);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            crate::index::progress::snapshot(&db)
+                .expect("still live")
+                .phase,
+            "embedding"
+        );
     }
 
     /// A gated refresh must (a) wait while the only slot is held and (b)
@@ -5189,6 +5316,95 @@ mod tests {
             Some(vec![]),
             "0-chunk file must be recorded as processed"
         );
+    }
+
+    /// The manager publishes live progress for a batch it owns (FSW shape:
+    /// no entry registered beforehand) and leaves a caller-owned entry
+    /// (refresh-pass shape) intact, advancing its counters. Both shapes run
+    /// on 0-chunk files, so no model is loaded — same CI-safety as the test
+    /// above.
+    #[tokio::test]
+    async fn index_files_in_batches_publishes_and_unregisters_progress() {
+        use crate::embed::EmbeddingServicePool;
+
+        let temp = tempdir().unwrap();
+        let codebase_path = temp.path().join("codebase");
+        let db_path = temp.path().join("db");
+        std::fs::create_dir_all(&codebase_path).unwrap();
+        std::fs::create_dir_all(&db_path).unwrap();
+        create_metadata_json(&db_path, 4);
+
+        let unreadable = codebase_path.join("blocked.rs");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let empty = codebase_path.join("empty.rs");
+        std::fs::write(&empty, "").unwrap();
+        let files = vec![
+            crate::file::FileInfo {
+                path: unreadable.clone(),
+                language: crate::file::Language::from_path(&unreadable),
+                size: 0,
+            },
+            crate::file::FileInfo {
+                path: empty.clone(),
+                language: crate::file::Language::from_path(&empty),
+                size: 0,
+            },
+        ];
+        let stores = create_test_stores(&db_path, 4).await;
+        let pool = Arc::new(EmbeddingServicePool::new(Some(temp.path().join("models"))));
+        let mut file_meta = FileMetaStore::load_or_create(&db_path, "test-model", 4).unwrap();
+
+        // FSW-batch shape: no entry beforehand — the call registers its own
+        // and unregisters it on completion.
+        assert!(
+            crate::index::progress::snapshot(&db_path).is_none(),
+            "precondition: no live entry"
+        );
+        IndexManager::index_files_in_batches(
+            &codebase_path,
+            &db_path,
+            &stores,
+            &files,
+            &mut file_meta,
+            crate::embed::EmbeddingModel::Local(crate::embed::ModelType::AllMiniLML6V2Q),
+            &CancellationToken::new(),
+            Some(&pool),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::index::progress::snapshot(&db_path).is_none(),
+            "owned entry must be unregistered once the batch ends"
+        );
+
+        // Refresh-pass shape: the caller registered and owns the entry; the
+        // batch advances it instead of replacing it, and it survives.
+        let guard = crate::index::progress::begin(&db_path);
+        IndexManager::index_files_in_batches(
+            &codebase_path,
+            &db_path,
+            &stores,
+            &files,
+            &mut file_meta,
+            crate::embed::EmbeddingModel::Local(crate::embed::ModelType::AllMiniLML6V2Q),
+            &CancellationToken::new(),
+            Some(&pool),
+            None,
+        )
+        .await
+        .unwrap();
+        let snap = crate::index::progress::snapshot(&db_path)
+            .expect("caller-owned entry must survive the batch");
+        assert_eq!(snap.files_total, 2, "files_total set from the batch size");
+        assert_eq!(
+            snap.files_done, 2,
+            "every file advances, including unreadable ones (counted before the read)"
+        );
+        assert_eq!(snap.chunks_done, 0, "no embeddable chunks in this fixture");
+        assert_eq!(snap.phase, "embedding");
+        drop(guard);
+        assert!(crate::index::progress::snapshot(&db_path).is_none());
     }
 
     /// A removals-only FSW batch clears the tracked entries AND their chunks

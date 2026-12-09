@@ -59,6 +59,31 @@ impl RepoStateLabel {
     }
 }
 
+/// Human token for a snapshot `RepoInfo.lock_status` — the TUI info overlay
+/// renders this for an unopened store, where a bare "0 chunks" would read as
+/// an empty index while the real story is an index run or a cold open in
+/// progress. `available`/`unknown` map to `None` (nothing to show).
+pub fn lock_status_label(lock_status: &str) -> Option<&'static str> {
+    match lock_status {
+        super::status::LOCK_STATUS_INDEXING => Some("indexing"),
+        super::status::LOCK_STATUS_HELD_IN_PROCESS => Some("opening"),
+        super::status::LOCK_STATUS_BUSY => Some("busy"),
+        super::status::LOCK_STATUS_LOCKED_EXTERNALLY => Some("locked"),
+        _ => None,
+    }
+}
+
+/// Snapshot view of the per-alias find_impact latency accumulators
+/// (todo #317 tripwire). `slow_calls` counts calls over
+/// [`crate::constants::FIND_IMPACT_SLOW_MS`].
+#[derive(Debug, Clone, Copy)]
+pub struct FindImpactLatencyInfo {
+    pub calls: u64,
+    pub slow_calls: u64,
+    pub last_ms: u64,
+    pub max_ms: u64,
+}
+
 /// Lightweight repo status derived from DashMap state only (no DB opens).
 pub struct RepoStatusInfo {
     pub status: RepoStateLabel,
@@ -68,6 +93,33 @@ pub struct RepoStatusInfo {
     pub csharp_index: CSharpIndexStatus,
     pub csharp_error: Option<String>,
     pub typescript_index: CSharpIndexStatus,
+    /// find_impact tripwire: `None` until the first recorded call for this
+    /// alias — the key is omitted (not null) in status answers.
+    pub find_impact: Option<FindImpactLatencyInfo>,
+    /// Cold opens of this repo since serve start — the "Opened repo in
+    /// write mode" storm signal from the #317 incident.
+    pub cold_opens: u64,
+    /// Last-known HNSW graph state sampled at cold open: `Some(true)` = the
+    /// graph was NeedBuild when the repo was last opened (the #317 trigger,
+    /// now observable without store locks in the status pass).
+    pub graph_needs_build: Option<bool>,
+}
+
+impl Default for RepoStatusInfo {
+    fn default() -> Self {
+        Self {
+            status: RepoStateLabel::Idle,
+            changes: 0,
+            last_tool_call: None,
+            tool_call_count: 0,
+            csharp_index: CSharpIndexStatus::None,
+            csharp_error: None,
+            typescript_index: CSharpIndexStatus::None,
+            find_impact: None,
+            cold_opens: 0,
+            graph_needs_build: None,
+        }
+    }
 }
 
 /// One computed status pass. Cheap to clone (handlers get an `Arc`).
@@ -131,5 +183,35 @@ pub fn refresh_interval() -> Duration {
     {
         Some(secs) if secs > 0 => Duration::from_secs(secs),
         _ => Duration::from_secs(2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_status_label_maps_lock_states_to_human_tokens() {
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_INDEXING),
+            Some("indexing")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_HELD_IN_PROCESS),
+            Some("opening")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_BUSY),
+            Some("busy")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_LOCKED_EXTERNALLY),
+            Some("locked")
+        );
+        assert_eq!(
+            lock_status_label(super::super::status::LOCK_STATUS_AVAILABLE),
+            None
+        );
+        assert_eq!(lock_status_label("unknown"), None);
     }
 }

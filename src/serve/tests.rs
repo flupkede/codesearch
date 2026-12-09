@@ -335,6 +335,126 @@ async fn remove_repo_releases_cache_only_shared_env_before_delete() {
     );
 }
 
+/// `--keep-config` semantics through the serve endpoint: the files are gone
+/// and the handles released exactly as in a full removal, but the repos.json
+/// entry survives. The CLI delegates this mode instead of falling back to its
+/// local path, which cannot release serve's LMDB mmap or FSW watch handle —
+/// the worktree stayed undeletable until the idle eviction.
+#[tokio::test]
+async fn remove_repo_with_keep_config_releases_and_deletes_but_preserves_the_entry() {
+    let (_tmp, repo_path, state) = state_with_repo("keepcfg");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    // Create the DB on disk and put a Write entry in the map — both must be
+    // gone after the removal.
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("keepcfg", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+    state.repos.insert(
+        "keepcfg".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    let outcome = state
+        .remove_repo_with_budget(
+            "keepcfg",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            true,
+        )
+        .await
+        .expect("remove_repo_with_budget");
+
+    assert!(
+        outcome.db_deleted,
+        "keep_config must still delete the DB files, got: {:?}",
+        outcome.db_delete_error
+    );
+    assert!(!db_path.exists(), "DB directory must be removed from disk");
+    assert!(
+        !state.repos.contains_key("keepcfg"),
+        "keep_config must still evict the repo from memory"
+    );
+    assert!(
+        state.config_snapshot().repos.contains_key("keepcfg"),
+        "keep_config must PRESERVE the repos.json entry"
+    );
+}
+
+/// The wire format end to end: a real HTTP `DELETE /repos/{alias}?
+/// keep_config=true` through a real router must reach the removal as
+/// keep_config=true. Without this the Query→struct link is untested — a
+/// renamed field would make axum's Query silently drop the unknown param
+/// (serde default, no deny_unknown_fields), serve would unregister anyway,
+/// and every test would stay green with the defect back.
+#[tokio::test]
+async fn remove_repo_endpoint_keep_config_query_preserves_the_entry() {
+    let (_tmp, repo_path, state) = state_with_repo("wire");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("wire", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+    state.repos.insert(
+        "wire".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new()
+        .route(
+            "/repos/{alias}",
+            axum::routing::delete(crate::serve::remove_repo_handler),
+        )
+        .with_state(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let resp = reqwest::Client::new()
+        .delete(format!(
+            "http://127.0.0.1:{port}/repos/wire?keep_config=true"
+        ))
+        .send()
+        .await
+        .expect("DELETE must reach the stand-in router");
+    assert!(resp.status().is_success(), "status: {}", resp.status());
+    let body: serde_json::Value = resp.json().await.expect("JSON body");
+    assert_eq!(body["keep_config"], serde_json::json!(true));
+    assert!(
+        state.config_snapshot().repos.contains_key("wire"),
+        "the keep_config query string must preserve the config entry"
+    );
+    assert!(
+        !state.repos.contains_key("wire"),
+        "the repo must still be evicted from memory"
+    );
+    assert!(!db_path.exists(), "the DB dir must still be deleted");
+}
+
 #[tokio::test]
 async fn remove_repo_reports_db_locked_when_delete_fails() {
     // FINDINGS #2: when the DB path CANNOT be removed, `RepoRemovalOutcome`
@@ -417,6 +537,7 @@ async fn delete_repo_http_mapping_reports_a_quarantined_db_honestly() {
 
     let (status, body) = crate::serve::remove_repo_handler(
         axum::extract::Path("qmap".to_string()),
+        axum::extract::Query(crate::serve::RemoveRepoParams::default()),
         axum::extract::State(state),
     )
     .await;
@@ -921,6 +1042,129 @@ async fn concurrent_cold_opens_share_one_stores_arc() {
     }
 }
 
+/// Pin for todo #317 (defect B): a cold open whose repo needs an HNSW build
+/// must publish its stores in the cache BEFORE waiting for the job permit and
+/// building — a concurrent query is then answered from the persisted graph
+/// instead of cold-opening the repo again (the observed 166x "Opened repo in
+/// write mode" storm). Deterministic: the test holds the single job-slot
+/// permit, so the build can never complete while the assertions run; pre-fix
+/// the cache entry only appears after the build, so the publish assertion
+/// fails while the opener is still parked on the permit.
+#[tokio::test]
+#[serial]
+async fn cold_open_publishes_stores_before_the_hnsw_build() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::limits::INDEX_JOBS_ENV, "1")]);
+    let (_tmp, repo_path, state) = state_with_repo("testalias");
+    let state = std::sync::Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    std::fs::create_dir(&db_path).unwrap();
+    let mut f = std::fs::File::create(db_path.join("metadata.json")).unwrap();
+    write!(f, "{{\"dimensions\":384}}").unwrap();
+    drop(f);
+
+    // Seed chunks without a built graph — the exact needs_build shape of the
+    // incident (chunks committed, arroy graph NeedBuild). Sequential
+    // open-drop-open, same recipe as rebuilds_unindexed_db_with_chunks.
+    {
+        use crate::chunker::{Chunk, ChunkKind};
+        use crate::embed::EmbeddedChunk;
+        let mut vs = crate::vectordb::VectorStore::new(&db_path, 384).unwrap();
+        vs.insert_chunks(vec![EmbeddedChunk::new(
+            Chunk::new(
+                "fn dummy() {}".to_string(),
+                0,
+                1,
+                ChunkKind::Function,
+                "foo.rs".to_string(),
+            ),
+            vec![0.5_f32; 384],
+        )])
+        .unwrap();
+        // Deliberately NO build_index.
+    }
+
+    // Saturate the single-slot gate: the opener must reach its insert-first
+    // publish and then park on the permit.
+    let permit = state.job_gate.acquire().await;
+
+    let s2 = std::sync::Arc::clone(&state);
+    let task = tokio::spawn(async move { s2.get_or_open_stores("testalias", true).await });
+
+    let mut published = false;
+    for _ in 0..500 {
+        if state.repos.get("testalias").is_some() {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        published,
+        "stores must be published in the cache while the HNSW build is still pending"
+    );
+    assert!(
+        !task.is_finished(),
+        "the opener must still be waiting for the job permit (build not done)"
+    );
+    assert!(
+        matches!(
+            state.repos.get("testalias").unwrap().value(),
+            RepoState::Warm { .. }
+        ),
+        "the pre-build publish registers the repo as Warm"
+    );
+
+    // A query arriving mid-build is served from the cache and must NOT
+    // transition Warm → Write (the ColdOpen marker gates the FSW start).
+    let served = state.try_cached_stores("testalias", true);
+    assert!(
+        matches!(served, Some(Ok(_))),
+        "a query during the build must be answered from the cache"
+    );
+    assert!(
+        matches!(
+            state.repos.get("testalias").unwrap().value(),
+            RepoState::Warm { .. }
+        ),
+        "a query during the build must not transition Warm to Write"
+    );
+
+    drop(permit);
+    let res = task.await.unwrap();
+    assert!(
+        res.is_ok(),
+        "the opener must complete once the permit frees up"
+    );
+    assert!(
+        matches!(
+            state.repos.get("testalias").unwrap().value(),
+            RepoState::Write { .. }
+        ),
+        "the touch=true opener must end in Write with FSW"
+    );
+    assert!(
+        !state.is_indexing("testalias"),
+        "the ColdOpen marker must be ended once the Write entry is published"
+    );
+    assert_eq!(
+        state
+            .cold_open_counts
+            .get("testalias")
+            .map(|e| e.value().load(Ordering::Relaxed))
+            .unwrap_or(0),
+        1,
+        "exactly one cold open must be counted — the storm signal stays flat"
+    );
+    assert_eq!(
+        state
+            .vector_graph_dirty
+            .get("testalias")
+            .map(|e| *e.value()),
+        Some(true),
+        "the needs_build sample from the open must be recorded"
+    );
+}
+
 #[tokio::test]
 async fn not_found_error_mentions_fix_commands() {
     let tmp = tempfile::tempdir().unwrap();
@@ -950,7 +1194,7 @@ async fn not_found_error_mentions_fix_commands() {
 }
 
 #[tokio::test]
-async fn conflicted_error_mentions_stop_and_retry() {
+async fn conflicted_error_names_the_real_blocker() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_path = tmp.path().join("myrepo");
     std::fs::create_dir(&repo_path).unwrap();
@@ -961,7 +1205,9 @@ async fn conflicted_error_mentions_stop_and_retry() {
     write!(f, "{{\"dimensions\":384}}").unwrap();
     drop(f);
 
-    // Open a write lock externally
+    // Hold the DB open from THIS process — the leak shape of the 2026-12-08
+    // opencode incident. The old assertion demanded "Stop that process"
+    // here, pinning the misattribution: there is no other process to stop.
     let _lock = SharedStores::new(&db_path, 384).unwrap();
 
     let mut config = ReposConfig::default();
@@ -974,11 +1220,35 @@ async fn conflicted_error_mentions_stop_and_retry() {
         Err(e) => e,
         Ok(_) => panic!("expected conflict error"),
     };
-    assert!(err.contains("Stop"), "error should mention 'Stop': {}", err);
     assert!(
-        err.contains("retry"),
-        "error should mention 'retry': {}",
+        err.contains("in-process"),
+        "an own-process holder must be named as such: {}",
         err
+    );
+    assert!(
+        err.contains("retries automatically"),
+        "error should promise an automatic retry: {}",
+        err
+    );
+    assert!(
+        !err.contains("another codesearch process"),
+        "must not blame another process when the holder is this one: {}",
+        err
+    );
+
+    // The external-holder branch keeps the "stop that process" advice: a
+    // failed open with NO in-process holder is genuinely another process.
+    let external_path = tmp.path().join("other").join(DB_DIR_NAME);
+    let external = state.cache_conflict("external", &external_path, "some cause");
+    assert!(
+        external.contains("Stop"),
+        "external-holder advice should mention 'Stop': {}",
+        external
+    );
+    assert!(
+        external.contains("retry"),
+        "external-holder advice should mention 'retry': {}",
+        external
     );
 }
 
@@ -2013,7 +2283,7 @@ fn config_reload_picks_up_new_alias() {
 }
 
 #[tokio::test]
-async fn config_reload_drops_removed_alias() {
+async fn config_removed_alias_queries_fail_and_the_reaper_drains_the_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let config_file = tmp.path().join("repos.json");
 
@@ -2034,7 +2304,7 @@ async fn config_reload_drops_removed_alias() {
         .unwrap();
     config.save_to(&config_file).unwrap();
 
-    let state = ServeState::new(config, Some(config_file.clone()));
+    let state = Arc::new(ServeState::new(config, Some(config_file.clone())));
     // Open alias x so it lands in DashMap
     let _ = state.get_or_open_stores("x", true).await.unwrap();
     assert!(state.repos.contains_key("x"));
@@ -2056,7 +2326,13 @@ async fn config_reload_drops_removed_alias() {
         "expected unknown alias, got: {}",
         err
     );
+    // The touching query drains the ghost inline — cancel, drop, join — so
+    // the entry is gone right here, not only at the reaper's next sweep.
     assert!(!state.repos.contains_key("x"));
+    assert!(
+        state.fsw_tasks.get("x").is_none(),
+        "the inline drain must join and drop the FSW handle"
+    );
 }
 
 #[test]
@@ -2290,6 +2566,119 @@ async fn healthz_is_unauthenticated_on_network_bind() {
         resp.status(),
         reqwest::StatusCode::UNAUTHORIZED,
         "/health must still require auth on a network bind"
+    );
+}
+
+/// The wire contract of live indexing progress: a running pass surfaces on
+/// GET /status and GET /repos/{alias}/info with the published counters, and
+/// the key DISAPPEARS (omitted, not null) once the pass ends. Also pins the
+/// publisher/reader key agreement: the manager registers under the same
+/// `project_path.join(DB_DIR_NAME)` derivation the serve readers use.
+#[tokio::test]
+async fn indexing_progress_surfaces_on_status_and_info_then_disappears() {
+    let (_tmp, _repo_path, bare) = state_with_repo("progressrepo");
+    let state = Arc::new(bare);
+
+    // /status answers "starting" until a snapshot exists; the real pass
+    // computes one on a background task, so store it here directly.
+    state.status_snapshot.store(state.compute_status_snapshot());
+
+    // Register under the exact derivation the serve readers use (the manager
+    // receives db_path FROM serve in production) — never a hand-built path.
+    let db_path = state
+        .config_snapshot()
+        .resolve("progressrepo")
+        .expect("registered alias resolves")
+        .join(crate::constants::DB_DIR_NAME);
+    let guard = crate::index::progress::begin(&db_path);
+    guard.set_files_total(4);
+    guard.advance_files(1);
+    guard.add_chunks(9);
+
+    let status = crate::serve::status_handler(axum::extract::State(state.clone())).await;
+    let entry = status
+        .0
+        .get("repos")
+        .and_then(|v| v.as_array())
+        .and_then(|repos| {
+            repos
+                .iter()
+                .find(|r| r.get("alias").and_then(|a| a.as_str()) == Some("progressrepo"))
+        })
+        .expect("registered alias must appear in /status");
+    let progress = entry
+        .get("indexing_progress")
+        .expect("/status must carry indexing_progress while a pass runs");
+    assert_eq!(
+        progress.get("phase").and_then(|v| v.as_str()),
+        Some("scanning")
+    );
+    assert_eq!(progress.get("files_done").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        progress.get("files_total").and_then(|v| v.as_u64()),
+        Some(4)
+    );
+    assert_eq!(
+        progress.get("files_percent").and_then(|v| v.as_u64()),
+        Some(25)
+    );
+    assert_eq!(
+        progress.get("chunks_done").and_then(|v| v.as_u64()),
+        Some(9)
+    );
+
+    let info = crate::serve::info_handler(
+        axum::extract::Path("progressrepo".to_string()),
+        axum::extract::State(state.clone()),
+    )
+    .await;
+    let info_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(info.into_body(), usize::MAX)
+            .await
+            .expect("info body"),
+    )
+    .expect("info JSON body");
+    let info_progress = info_json
+        .get("indexing_progress")
+        .expect("/info must carry indexing_progress while a pass runs");
+    assert_eq!(
+        info_progress.get("files_percent").and_then(|v| v.as_u64()),
+        Some(25),
+        "/info and /status must report the same counters"
+    );
+
+    // Pass ends (guard drop): the key must be OMITTED on both surfaces —
+    // presence-checking consumers must read idle, never "indexing: null".
+    drop(guard);
+    let status = crate::serve::status_handler(axum::extract::State(state.clone())).await;
+    let entry = status
+        .0
+        .get("repos")
+        .and_then(|v| v.as_array())
+        .and_then(|repos| {
+            repos
+                .iter()
+                .find(|r| r.get("alias").and_then(|a| a.as_str()) == Some("progressrepo"))
+        })
+        .expect("registered alias must still appear in /status");
+    assert!(
+        entry.get("indexing_progress").is_none(),
+        "indexing_progress must be omitted, not null, once the pass ends: {entry}"
+    );
+    let info = crate::serve::info_handler(
+        axum::extract::Path("progressrepo".to_string()),
+        axum::extract::State(state.clone()),
+    )
+    .await;
+    let info_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(info.into_body(), usize::MAX)
+            .await
+            .expect("info body"),
+    )
+    .expect("info JSON body");
+    assert!(
+        info_json.get("indexing_progress").is_none(),
+        "indexing_progress must be omitted, not null, once the pass ends"
     );
 }
 
@@ -3750,8 +4139,8 @@ async fn index_rm_deletes_db_while_serve_holds_real_lmdb_env() {
 /// on a repo whose rebuild lost a one-shot LMDB double-open race days
 /// earlier.
 #[serial_test::serial]
-#[test]
-fn evicting_idle_repo_clears_frozen_csharp_error_state() {
+#[tokio::test]
+async fn evicting_idle_repo_clears_frozen_csharp_error_state() {
     let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "1")]);
     let state = ServeState::new(ReposConfig::default(), None);
 
@@ -3769,7 +4158,7 @@ fn evicting_idle_repo_clears_frozen_csharp_error_state() {
         std::time::Instant::now() - std::time::Duration::from_secs(5),
     );
 
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
 
     assert!(
         !state.csharp_index_status.contains_key("frozen"),
@@ -3778,6 +4167,150 @@ fn evicting_idle_repo_clears_frozen_csharp_error_state() {
     assert!(
         !state.csharp_index_error.contains_key("frozen"),
         "eviction must clear the cached C# error message along with the status"
+    );
+}
+
+/// Child-process helper for the readonly-recovery sweep tests: builds a full
+/// store stack (vector + FTS) at `$CODESEARCH_TEST_SWEEP_DB`. heed refuses a
+/// read-only reopen of a path this process opened read-write, so the build
+/// must happen in a child (same pattern as tests/readonly_reopen.rs).
+#[test]
+#[ignore]
+fn build_sweep_db_child() {
+    let Ok(path) = std::env::var("CODESEARCH_TEST_SWEEP_DB") else {
+        eprintln!("skip: CODESEARCH_TEST_SWEEP_DB not set — driven by the parent test");
+        return;
+    };
+    SharedStores::new(std::path::Path::new(&path), 4).expect("child must build the store stack");
+}
+
+/// Build a small store stack in a child process, open it readonly in this one,
+/// and wire it into a hermetic ServeState under `alias` as a
+/// `RepoState::Readonly` entry — the shape the recovery sweep targets.
+fn readonly_sweep_state(alias: &str, force_readonly: bool) -> (tempfile::TempDir, Arc<ServeState>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join(alias);
+    std::fs::create_dir(&repo_dir).expect("repo dir");
+    let db_path = repo_dir.join(DB_DIR_NAME);
+
+    let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "serve::tests::build_sweep_db_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CODESEARCH_TEST_SWEEP_DB", &db_path)
+        .status()
+        .expect("spawn child to build the store stack");
+    assert!(
+        status.success(),
+        "child failed to build the store stack: {status}"
+    );
+    assert!(
+        db_path.exists(),
+        "child did not create {} — the --exact name must match the full test path",
+        db_path.display()
+    );
+
+    let stores = Arc::new(SharedStores::new_readonly(&db_path, 4).expect("readonly open"));
+
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(repo_dir, Some(alias.to_string()))
+        .expect("register repo");
+    if force_readonly {
+        config.repo_read_only.insert(alias.to_string(), true);
+    }
+    let config_file = tmp.path().join("repos.json");
+    config.save_to(&config_file).expect("save config");
+    let state = Arc::new(ServeState::new(config, Some(config_file)));
+    state
+        .repos
+        .insert(alias.to_string(), RepoState::Readonly { stores });
+    state
+        .last_access
+        .insert(alias.to_string(), std::time::Instant::now());
+    (tmp, state)
+}
+
+/// The startup lock-race fallback must not be a life sentence: while an
+/// external process holds the writer lock the sweep keeps the readonly
+/// stores, and once the lock is released the sweep drops them so the next
+/// query reopens in write mode.
+#[test]
+fn readonly_fallback_recovers_once_the_writer_lock_releases() {
+    let (tmp, state) = readonly_sweep_state("rorec", false);
+    let db_path = tmp.path().join("rorec").join(DB_DIR_NAME);
+
+    // Phase A — an external process holds the writer lock: the sweep must
+    // keep the readonly entry (the lock is genuinely unavailable).
+    let held = codesearch_core::index::acquire_writer_lock(&db_path)
+        .expect("the writer lock must be free right now");
+    let recovered = state.recover_readonly_fallbacks();
+    assert!(
+        recovered.is_empty() && state.repos.contains_key("rorec"),
+        "a held writer lock must keep the readonly fallback in place"
+    );
+
+    // Phase B — the holder exits: the sweep drops the readonly entry so the
+    // next query reopens in write mode.
+    drop(held);
+    let recovered = state.recover_readonly_fallbacks();
+    assert_eq!(recovered, vec!["rorec".to_string()]);
+    assert!(
+        !state.repos.contains_key("rorec"),
+        "a free writer lock must drop the readonly fallback for re-open"
+    );
+}
+
+/// A repo made readonly by config (`repo_read_only`) is a permanent operating
+/// mode, not a lost race — the recovery sweep must never touch it, even with
+/// the writer lock completely free.
+#[test]
+fn config_forced_readonly_is_never_recovered() {
+    let (_tmp, state) = readonly_sweep_state("forced", true);
+
+    let recovered = state.recover_readonly_fallbacks();
+    assert!(
+        recovered.is_empty() && state.repos.contains_key("forced"),
+        "config-forced readonly must survive the recovery sweep"
+    );
+}
+
+/// A Write entry that raced into the DashMap during the sweep's snapshot
+/// window (external remover + concurrent cold open) owns the writer lock and
+/// a running FSW task — the sweep must match the removed value and leave it
+/// untouched, exactly like the idle reaper does.
+#[test]
+fn sweep_never_drops_a_write_entry_that_raced_in() {
+    let (_tmp, state) = readonly_sweep_state("raced", false);
+    // Reuse the fixture's stores Arc: the registry refuses a second open of
+    // the same path in one process. The variant is what the sweep matches on.
+    let stores = match state.repos.get("raced") {
+        Some(entry) => match entry.value() {
+            RepoState::Readonly { stores } => stores.clone(),
+            other => panic!("fixture must insert Readonly, got {other:?}"),
+        },
+        None => panic!("fixture must insert the alias"),
+    };
+    state.repos.insert(
+        "raced".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    let recovered = state.recover_readonly_fallbacks();
+    assert!(
+        recovered.is_empty(),
+        "a raced-in Write entry must not be reported as recovered"
+    );
+    assert!(
+        state.repos.contains_key("raced"),
+        "a raced-in Write entry must survive the sweep"
     );
 }
 
@@ -3819,7 +4352,7 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
         .insert("longbuild".to_string(), long_ago());
     assert!(state.begin_indexing("longbuild", IndexingOwner::Reindex));
 
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         state.repos.contains_key("longbuild"),
         "a repo past the idle timeout must not be evicted while it is indexing"
@@ -3831,7 +4364,7 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
     );
 
     state.end_indexing("longbuild", IndexingOwner::Reindex);
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         state.repos.contains_key("longbuild"),
         "the first sweep after the build must find the repo fresh, not idle"
@@ -3841,10 +4374,454 @@ async fn idle_reaper_restarts_the_idle_clock_of_an_indexing_repo() {
     state
         .last_access
         .insert("longbuild".to_string(), long_ago());
-    state.evict_idle_repos();
+    state.evict_idle_repos().await;
     assert!(
         !state.repos.contains_key("longbuild"),
         "a repo idle past the timeout with no build running must still be evicted"
+    );
+}
+
+/// The lazy-open initial refresh publishes a progress entry but takes no
+/// indexing marker, so `is_indexing` alone misses it: the reaper evicted a
+/// repo whose first refresh was still embedding, and the eviction killed the
+/// refresh's FTS commit with os error 5 (2026-12-06 incident). A live
+/// progress entry for the repo's db must hold the eviction off the same way
+/// a marker does.
+#[tokio::test]
+#[serial]
+async fn idle_reaper_spares_a_repo_with_a_live_progress_entry() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "60")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("lazyrefresh".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("lazyrefresh", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+    state
+        .repos
+        .insert("lazyrefresh".to_string(), RepoState::Warm { stores });
+    let long_ago = || {
+        Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("monotonic clock at least 2 minutes old")
+    };
+    state
+        .last_access
+        .insert("lazyrefresh".to_string(), long_ago());
+
+    // The refresh's published entry (the pass owns the guard while running).
+    let guard = crate::index::progress::begin(&db_path);
+    state.evict_idle_repos().await;
+    assert!(
+        state.repos.contains_key("lazyrefresh"),
+        "a repo past the idle timeout must not be evicted while its initial refresh runs"
+    );
+    let age = state.last_access.get("lazyrefresh").unwrap().elapsed();
+    assert!(
+        age < Duration::from_secs(60),
+        "a sweep that sees the refresh must restart the idle clock, age was {age:?}"
+    );
+
+    // The pass finished (guard dropped): the restarted clock keeps it safe.
+    drop(guard);
+    state.evict_idle_repos().await;
+    assert!(
+        state.repos.contains_key("lazyrefresh"),
+        "the first sweep after the refresh must find the repo fresh, not idle"
+    );
+
+    // Control: once the idle period really passes, the reaper still evicts.
+    state
+        .last_access
+        .insert("lazyrefresh".to_string(), long_ago());
+    state.evict_idle_repos().await;
+    assert!(
+        !state.repos.contains_key("lazyrefresh"),
+        "a repo idle past the timeout with no refresh running must still be evicted"
+    );
+}
+
+/// Eviction must join the cancelled FSW task instead of detaching it.
+///
+/// A detached task keeps its `Arc<SharedStores>` clone — and therefore the
+/// LMDB env — open for a moment after eviction returns; a query arriving in
+/// that window cold-opened the repo, tripped the double-open guard and
+/// cached `Conflicted`, which then failed every retry while the holder lived
+/// (2026-12-08 opencode incident: repo rendered ✗ error until serve
+/// restarted). The join makes eviction return only after the env is
+/// actually released (bounded — a stuck task still detaches).
+#[tokio::test]
+#[serial]
+async fn eviction_joins_the_cancelled_fsw_task_before_releasing_the_repo() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "1")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("evictjoin".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("evictjoin", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // A Write repo whose "FSW" task lingers 300 ms AFTER the cancel before
+    // dropping its stores clone — exactly the detached-drain window.
+    let cancel = CancellationToken::new();
+    let task_stores = stores.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(task_stores);
+    });
+    state.repos.insert(
+        "evictjoin".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: cancel,
+        },
+    );
+    state.fsw_tasks.insert("evictjoin".to_string(), handle);
+    state.last_access.insert(
+        "evictjoin".to_string(),
+        std::time::Instant::now() - Duration::from_secs(5),
+    );
+
+    let evicted = state.evict_idle_repos().await;
+    assert_eq!(evicted, vec!["evictjoin".to_string()]);
+    assert!(
+        state.fsw_tasks.get("evictjoin").is_none(),
+        "eviction must join and drop the FSW handle, not leave it in the map"
+    );
+
+    // The join guarantees the env is released when eviction returns, so an
+    // immediate reopen must succeed — with the old detach it raced the
+    // 300 ms holder and failed with a double-open conflict.
+    state
+        .get_or_open_stores("evictjoin", true)
+        .await
+        .expect("repo must be immediately reopenable after eviction joined the FSW drain");
+}
+
+/// Captures `tracing` output emitted on this thread into a shared buffer, so
+/// a test can assert a warning actually fired. `set_default` is thread-local
+/// and the current-thread test runtime keeps the future on this thread, so
+/// parallel tests are unaffected.
+struct CapturingWriter {
+    captured: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.captured.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `warn_evicted_env_survivors` must be wired into eviction itself: a Warm
+/// repo (no FSW task to join) whose env outlives eviction through a clone
+/// held elsewhere must produce the one naming warning line during the
+/// eviction sweep — pinning both the `had_stores` gate on the Warm arm and
+/// the after-join ordering. The same holder stays visible to the helper the
+/// wiring used, and disappears once every holder drops.
+#[tokio::test]
+#[serial]
+async fn eviction_names_surviving_in_process_env_holders() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::REPO_IDLE_TIMEOUT_ENV, "1")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("evictsurv".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("evictsurv", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // Warm repo (no FSW task) whose env outlives eviction through a clone
+    // held elsewhere — the leak shape the survivor naming exists for.
+    let leaked_clone = stores.clone();
+    state
+        .repos
+        .insert("evictsurv".to_string(), RepoState::Warm { stores });
+    state.last_access.insert(
+        "evictsurv".to_string(),
+        std::time::Instant::now() - Duration::from_secs(5),
+    );
+
+    let captured: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    let make_writer = {
+        let captured = captured.clone();
+        move || CapturingWriter {
+            captured: captured.clone(),
+        }
+    };
+    let _log_guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+            .with_writer(make_writer)
+            .with_ansi(false)
+            .finish(),
+    );
+    let evicted = state.evict_idle_repos().await;
+    drop(_log_guard);
+    assert_eq!(evicted, vec!["evictsurv".to_string()]);
+
+    let logged = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("Evicted 'evictsurv' but its LMDB env is still held in-process"),
+        "eviction itself must name the surviving holder in one warning line, got: {logged}"
+    );
+
+    let survivors = state.warn_evicted_env_survivors("evictsurv");
+    assert!(
+        !survivors.is_empty(),
+        "a live Arc<SharedStores> clone past eviction must be named as an env holder"
+    );
+
+    drop(leaked_clone);
+    let survivors = state.warn_evicted_env_survivors("evictsurv");
+    assert!(
+        survivors.is_empty(),
+        "with every holder dropped there is nothing left to warn about"
+    );
+}
+
+/// A reopen whose blocker is THIS process's own leaked LMDB env must not be
+/// reported as "locked by another codesearch process" — there is no other
+/// process to stop. The message names the in-process holders, and the next
+/// query still retries (cached conflicts are cleared before re-opening).
+#[tokio::test]
+#[serial]
+async fn own_holder_conflict_message_names_in_process_holders() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("ownhold".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("ownhold", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // The map entry is gone but a clone stays alive: every reopen attempt
+    // trips the double-open guard while the holder lives.
+    state.repos.remove("ownhold");
+    let err = match state.get_or_open_stores("ownhold", true).await {
+        Ok(_) => panic!("reopen under a live own-process holder must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("in-process"),
+        "the message must attribute the holder to this process, got: {err}"
+    );
+    assert!(
+        !err.contains("another codesearch process"),
+        "must not blame an external process when the holder is serve itself, got: {err}"
+    );
+
+    // The holder drops → the cached conflict is stale → the next query
+    // clears it and the repo reopens.
+    drop(stores);
+    state
+        .get_or_open_stores("ownhold", true)
+        .await
+        .expect("repo must reopen once the in-process holder drops");
+}
+
+/// `warmup_repo` must retry a stale cached conflict instead of replaying it
+/// — a repo that is only ever warmed (never queried) would otherwise stay
+/// conflicted for the serve lifetime.
+#[tokio::test]
+#[serial]
+async fn warmup_retries_a_stale_cached_conflict() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("stalewarm".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    state
+        .try_open_stores("stalewarm", &db_path, true, false, None)
+        .expect("open must succeed");
+    // A conflict cached by an earlier failed open; the DB itself is healthy.
+    state
+        .repos
+        .insert("stalewarm".to_string(), RepoState::Conflicted);
+
+    state
+        .warmup_repo("stalewarm")
+        .await
+        .expect("warmup must clear the stale conflict and re-open, not replay the cached error");
+    assert!(
+        !state
+            .repos
+            .get("stalewarm")
+            .is_some_and(|entry| matches!(entry.value(), RepoState::Conflicted)),
+        "after a successful warmup the repo must not be Conflicted anymore"
+    );
+}
+
+/// The reaper must pick up repos.json edits with no query in between and
+/// release the removed repo's handles deterministically. An `index rm` that
+/// did not reach this serve (direct repos.json edit, `--keep-config`, serve
+/// briefly unreachable) leaves the repo open — LMDB mmap plus the FSW task's
+/// directory-watch handle on the worktree — and the agent deleting that
+/// worktree right after trips over both until the drain runs. Regression for
+/// the 2026-12-08 worktree-cleanup pattern: the wt dir stayed undeletable
+/// until the 30-minute idle eviction or a lucky query.
+#[tokio::test]
+async fn reaper_drains_a_repo_removed_from_the_config_file() {
+    let (tmp, repo_path, state) = state_with_repo("reaprm");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("reaprm", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // A Write repo whose "FSW" task lingers 300 ms after the cancel before
+    // dropping its stores clone — the drain window the join must bound.
+    let cancel = CancellationToken::new();
+    let task_stores = stores.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(task_stores);
+    });
+    state.repos.insert(
+        "reaprm".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: cancel,
+        },
+    );
+    state.fsw_tasks.insert("reaprm".to_string(), handle);
+
+    // The external edit: rewrite repos.json without the alias — exactly what
+    // a non-delegated `codesearch index rm` leaves behind.
+    ReposConfig::default()
+        .save_to(&tmp.path().join("repos.json"))
+        .unwrap();
+
+    state.reaper_sweep().await;
+
+    assert!(
+        !state.repos.contains_key("reaprm"),
+        "the reaper must drop a repo its config no longer registers"
+    );
+    assert!(
+        state.fsw_tasks.get("reaprm").is_none(),
+        "the drain must join and drop the FSW handle"
+    );
+    let holders = crate::lmdb_registry::open_holders_under(&db_path);
+    assert!(
+        holders.is_empty(),
+        "after the drain the LMDB env must be released (worktree deletable), holders: {holders:?}"
+    );
+}
+
+/// The sweep must reconcile open entries against the config, not trust the
+/// mtime-gated diff: a config edit landing inside a cold open re-creates a
+/// ghost AFTER the reload consumed the mtime (the open's insert into `repos`
+/// happens last), and the diff-based drain never sees it again — the ghost
+/// then held the LMDB mmap plus the worktree watch handle until the 30-minute
+/// idle eviction. The reconcile drains ANY open entry the config no longer
+/// registers, however it got there.
+#[tokio::test]
+async fn reaper_reconciles_open_entries_absent_from_the_config() {
+    let (tmp, repo_path, state) = state_with_repo("ghostrec");
+    let state = Arc::new(state);
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("ghostrec", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // Consume the reload's mtime WITHOUT draining — the cold-open race shape:
+    // the config edit landed while the open was in flight, the earlier
+    // sweep's reload reported the removal and found nothing to drain.
+    ReposConfig::default()
+        .save_to(&tmp.path().join("repos.json"))
+        .unwrap();
+    let _ = state.reload_if_changed().unwrap();
+
+    // The cold open completes after that drain: the ghost lands in the map.
+    state.repos.insert(
+        "ghostrec".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: None,
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    state.reaper_sweep().await;
+
+    assert!(
+        !state.repos.contains_key("ghostrec"),
+        "the sweep must reconcile open entries against the config, not trust \
+         the consumed mtime diff"
+    );
+}
+
+/// `reload_if_changed` reports the aliases the new config dropped and swaps
+/// the config in, but leaves the open-state entries for the reaper's drain:
+/// the query-path callers only need the config view, and the drain needs the
+/// entries still in the map so it can cancel and join them.
+#[tokio::test]
+async fn reload_reports_removed_aliases_and_swaps_the_config() {
+    let (tmp, _repo_path, state) = state_with_repo("gone");
+    let state = Arc::new(state);
+    // Warm the mtime cache exactly as production's first reader pass does.
+    let _ = state.aliases();
+
+    // The external edit: the file no longer registers the alias.
+    ReposConfig::default()
+        .save_to(&tmp.path().join("repos.json"))
+        .unwrap();
+
+    let removed = state.reload_if_changed().expect("reload must succeed");
+    assert_eq!(removed, vec!["gone".to_string()]);
+    assert!(
+        !state.config_snapshot().repos.contains_key("gone"),
+        "the swapped-in config must no longer register the alias"
     );
 }
 
@@ -4350,6 +5327,50 @@ async fn self_clean_keeps_the_db_dir_of_a_still_registered_repo() {
         !db_path.exists(),
         "an unregistered alias's orphaned DB dir must still be cleaned up"
     );
+}
+
+/// End-to-end guard over the cold-open FSW task: a token cancelled by idle
+/// eviction (repo stays registered) must NOT delete the DB dir, and the repo
+/// must reopen cleanly afterwards. The task guard used to decide on the token
+/// alone and wiped the live index, leaving serve answering "no index" until a
+/// full reindex.
+#[tokio::test]
+async fn eviction_cancelled_cold_open_keeps_registered_db_dir() {
+    let (_tmp, repo_path, state) = state_with_repo("evictkeep");
+    // Seed an openable DB (same recipe as concurrent_cold_opens_share_one_stores_arc,
+    // plus the file_meta marker `needs_initial_indexing` requires — without it
+    // the IndexManager takes the Err branch and no FSW task is spawned at all).
+    let db_path = repo_path.join(DB_DIR_NAME);
+    std::fs::create_dir(&db_path).unwrap();
+    let mut f = std::fs::File::create(db_path.join("metadata.json")).unwrap();
+    write!(f, "{{\"dimensions\":384}}").unwrap();
+    drop(f);
+    std::fs::File::create(db_path.join(crate::constants::FILE_META_DB_NAME)).unwrap();
+
+    let stores = state.get_or_open_stores("evictkeep", true).await.unwrap();
+
+    // Idle eviction: drop the RepoState and cancel the FSW token while the
+    // config entry stays. Direct cancel rather than `evict_idle_repos` so the
+    // task handle stays in `fsw_tasks` and the test can join it — eviction
+    // detaches (drops) the handle instead.
+    if let Some((_, RepoState::Write { cancel_token, .. })) = state.repos.remove("evictkeep") {
+        cancel_token.cancel();
+    }
+    drop(stores); // the task is now the last LMDB holder, like in production
+    let (_, handle) = state
+        .fsw_tasks
+        .remove("evictkeep")
+        .expect("cold open must have spawned the FSW task");
+    handle.await.unwrap();
+
+    assert!(
+        db_path.exists(),
+        "eviction-cancelled cold-open task deleted the DB dir of a still-registered repo"
+    );
+    state
+        .get_or_open_stores("evictkeep", true)
+        .await
+        .expect("a kept DB dir must let the repo reopen after eviction");
 }
 
 #[tokio::test]
@@ -5164,6 +6185,46 @@ fn repo_statuses_lightweight_carries_partial_with_detail() {
     );
 }
 
+/// Tripwire (todo #317): recorded find_impact latency, cold-open counts and
+/// the graph-dirty sample must surface in the lightweight status pass —
+/// these are the fields `/status` renders, so a starvation regression is
+/// visible without forensic log analysis.
+#[test]
+fn status_surfaces_find_impact_tripwire_fields() {
+    let (_tmp, _repo_path, bare) = state_with_repo("tripwire");
+    let state = std::sync::Arc::new(bare);
+    state.record_find_impact_latency("tripwire", 120);
+    state.record_find_impact_latency("tripwire", 5_000);
+    state.record_find_impact_latency("tripwire", 60);
+    state
+        .cold_open_counts
+        .entry("tripwire".to_string())
+        .or_default()
+        .fetch_add(166, Ordering::Relaxed);
+    state
+        .vector_graph_dirty
+        .insert("tripwire".to_string(), true);
+
+    let statuses = state.repo_statuses_lightweight();
+    let (_, info) = statuses
+        .iter()
+        .find(|(alias, _)| alias == "tripwire")
+        .expect("tripwire row");
+    let fi = info
+        .find_impact
+        .expect("latency must surface once calls were recorded");
+    assert_eq!(fi.calls, 3);
+    assert_eq!(fi.slow_calls, 1, "only the 5s call counts as slow");
+    assert_eq!(fi.last_ms, 60);
+    assert_eq!(fi.max_ms, 5_000);
+    assert_eq!(info.cold_opens, 166);
+    assert_eq!(
+        info.graph_needs_build,
+        Some(true),
+        "the needs_build sample from the cold open must surface"
+    );
+}
+
 /// Owner-scoped status: a TEXT reindex lights the general `Indexing` label
 /// and never the symbol columns; a SYMBOL marker lights the applicable
 /// language column only and leaves the general label on the repo's resting
@@ -5516,6 +6577,138 @@ async fn phase_2_never_marks_a_missing_repo_indexing() {
     );
 }
 
+/// The shared progress-line renderer both info overlays lean on: the
+/// composed line shape and its two shapes (with and without a known total)
+/// are pinned here so the TUI and CLI outputs cannot silently drift apart.
+#[test]
+fn indexing_progress_text_composes_the_shared_line() {
+    use crate::serve::tui_common::indexing_progress_text;
+
+    assert_eq!(
+        indexing_progress_text("embedding", 3, 120, Some(3), 42, 72),
+        "embedding · 3/120 files (3%) · 42 chunks · 1m 12s"
+    );
+    // No total yet (scanning phase): bare count, no percent segment.
+    assert_eq!(
+        indexing_progress_text("scanning", 0, 0, None, 0, 45),
+        "scanning · 0 files · 0 chunks · 45s"
+    );
+}
+
+/// The peer-reported progress type converts into the same snapshot shape
+/// the local registry produces — the bridge that lets both overlays render
+/// through one text builder.
+#[test]
+fn remote_progress_converts_into_the_shared_snapshot_shape() {
+    let remote = codesearch_core::federation::RemoteIndexingProgress {
+        phase: "embedding".to_string(),
+        files_done: 3,
+        files_total: 120,
+        files_percent: Some(3),
+        chunks_done: 42,
+        elapsed_secs: 72,
+    };
+    let snap: crate::index::progress::IndexProgressSnapshot = remote.into();
+    assert_eq!(snap.phase, "embedding");
+    assert_eq!(snap.files_done, 3);
+    assert_eq!(snap.files_total, 120);
+    assert_eq!(snap.chunks_done, 42);
+    assert_eq!(snap.elapsed_secs, 72);
+}
+
+/// A live progress refresh updates only the overlay whose alias matches: the
+/// local Info overlay's Indexing line (set AND cleared on `None`), the
+/// mounted-remote overlay's Ready stats — and never a different alias or a
+/// non-info overlay, so a late refresh cannot clobber what is on screen.
+#[test]
+fn apply_progress_update_targets_only_the_matching_overlay() {
+    use crate::serve::tui_common::{
+        apply_progress_update, OverlayState, RemoteIndexStats, RemoteStatsState,
+    };
+    let snap = || crate::index::progress::IndexProgressSnapshot {
+        phase: "embedding".to_string(),
+        files_done: 3,
+        files_total: 10,
+        chunks_done: 7,
+        elapsed_secs: 65,
+    };
+
+    let mut ov = Some(OverlayState::Info {
+        alias: "demo.app".to_string(),
+        path: String::new(),
+        chunks: 0,
+        files: 0,
+        max_chunk_id: 0,
+        db_size_human: String::new(),
+        model: String::new(),
+        dims: 0,
+        lock: "write".to_string(),
+        index_age: String::new(),
+        last_compact: "never".to_string(),
+        symbol_warnings: vec![],
+        symbol_index: Vec::new(),
+        indexing_progress: None,
+        copy_feedback: None,
+    });
+    assert!(apply_progress_update(&mut ov, "demo.app", Some(snap())));
+    match &ov {
+        Some(OverlayState::Info {
+            indexing_progress, ..
+        }) => {
+            assert_eq!(indexing_progress.as_ref().expect("set").files_done, 3)
+        }
+        _ => panic!("expected Info overlay"),
+    }
+    // Pass ended: the line clears.
+    assert!(apply_progress_update(&mut ov, "demo.app", None));
+    match &ov {
+        Some(OverlayState::Info {
+            indexing_progress, ..
+        }) => {
+            assert!(indexing_progress.is_none())
+        }
+        _ => panic!("expected Info overlay"),
+    }
+
+    let mut remote = Some(OverlayState::RemoteInfo {
+        alias: "mount".to_string(),
+        peer_url: String::new(),
+        status: String::new(),
+        lock: String::new(),
+        changes: 0,
+        tool_call_count: 0,
+        last_tool_call: None,
+        stats: RemoteStatsState::Ready(RemoteIndexStats {
+            path: String::new(),
+            chunks: 1,
+            files: 1,
+            db_size_human: String::new(),
+            model: String::new(),
+            indexing_progress: None,
+        }),
+    });
+    assert!(apply_progress_update(&mut remote, "mount", Some(snap())));
+    match &remote {
+        Some(OverlayState::RemoteInfo {
+            stats: RemoteStatsState::Ready(s),
+            ..
+        }) => assert_eq!(s.indexing_progress.as_ref().expect("set").chunks_done, 7),
+        _ => panic!("expected RemoteInfo overlay"),
+    }
+    // A different alias (the previous overlay's refresh arriving late) is
+    // ignored.
+    assert!(!apply_progress_update(
+        &mut remote,
+        "demo.app",
+        Some(snap())
+    ));
+
+    let mut doc = Some(OverlayState::DoctorRunning {
+        alias: "demo.app".to_string(),
+    });
+    assert!(!apply_progress_update(&mut doc, "demo.app", Some(snap())));
+}
+
 /// The serve-tui `i` overlay reads the DURABLE warnings from the on-disk
 /// meta (survives a restart, unlike the in-memory status) and prefixes them
 /// with the language. A repo whose meta carries no warnings yields none.
@@ -5559,6 +6752,77 @@ fn build_info_overlay_reads_symbol_warnings_from_meta() {
                 "warnings must be language-prefixed from meta, got: {symbol_warnings:?}"
             );
         }
+        other => panic!("expected Info overlay, got {other:?}"),
+    }
+}
+
+/// The serve-tui `i` overlay explains a bare 0/0 for an unopened store: the
+/// snapshot's lock probe renders as a human token (indexing/opening/busy/
+/// locked), and an available lock leaves the "—" placeholder.
+#[test]
+fn build_info_overlay_renders_snapshot_lock_state_for_unopened_store() {
+    use crate::mcp::status_snapshot::{
+        CSharpIndexStatus, RepoStateLabel, RepoStatusInfo, StatusSnapshot,
+    };
+    use crate::mcp::types::RepoInfo;
+    use crate::serve::tui::build_info_overlay;
+
+    let (_tmp, _repo_path, bare) = state_with_repo("overlayrepo");
+    let state = std::sync::Arc::new(bare);
+
+    let repo_info = |lock_status: &str| RepoInfo {
+        alias: "overlayrepo".to_string(),
+        project_path: "/repos/overlayrepo".to_string(),
+        database_path: "/repos/overlayrepo/.codesearch.db".to_string(),
+        total_chunks: 0,
+        total_files: 0,
+        model: "minilm-l6-q".to_string(),
+        lock_status: lock_status.to_string(),
+        groups: vec![],
+        error: None,
+    };
+    let snapshot = |lock_status: &str| StatusSnapshot {
+        repos: vec![(
+            "overlayrepo".to_string(),
+            RepoStatusInfo {
+                status: RepoStateLabel::Idle,
+                changes: 0,
+                last_tool_call: None,
+                tool_call_count: 0,
+                csharp_index: CSharpIndexStatus::None,
+                csharp_error: None,
+                typescript_index: CSharpIndexStatus::None,
+                ..Default::default()
+            },
+        )],
+        projects: vec![repo_info(lock_status)],
+        projects_warnings: vec![],
+        active_sessions: 0,
+        cpu_percent: "0".to_string(),
+        csharp_helper: false,
+        ts_helper: false,
+        generated_at: std::time::Instant::now(),
+    };
+
+    // Indexing in progress: the lock column says why the counts are 0/0.
+    state.status_snapshot.store(snapshot("indexing"));
+    let overlay = build_info_overlay("overlayrepo", &state).expect("overlay");
+    match overlay {
+        crate::serve::tui_common::OverlayState::Info { lock, .. } => assert_eq!(
+            lock, "indexing",
+            "unopened store with an indexing lock must say so, got: {lock}"
+        ),
+        other => panic!("expected Info overlay, got {other:?}"),
+    }
+
+    // Available lock: the "—" placeholder stays.
+    state.status_snapshot.store(snapshot("available"));
+    let overlay = build_info_overlay("overlayrepo", &state).expect("overlay");
+    match overlay {
+        crate::serve::tui_common::OverlayState::Info { lock, .. } => assert_eq!(
+            lock, "—",
+            "an available lock must keep the placeholder, got: {lock}"
+        ),
         other => panic!("expected Info overlay, got {other:?}"),
     }
 }
@@ -5723,6 +6987,7 @@ fn overlay_copy_key_only_fires_on_info_overlays() {
         last_compact: "never".to_string(),
         symbol_warnings: vec!["w1".to_string()],
         symbol_index: Vec::new(),
+        indexing_progress: None,
         copy_feedback: None,
     };
     let copy_key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
@@ -5776,6 +7041,7 @@ fn apply_copy_warnings_reports_when_nothing_is_recorded() {
         last_compact: "never".to_string(),
         symbol_warnings: vec![],
         symbol_index: Vec::new(),
+        indexing_progress: None,
         copy_feedback: None,
     };
     crate::serve::tui_common::apply_copy_warnings(&mut info);
@@ -5810,6 +7076,7 @@ fn apply_copy_warnings_feedback_covers_success_and_failure() {
             last_compact: "never".to_string(),
             symbol_warnings: vec!["summary".to_string()],
             symbol_index: Vec::new(),
+            indexing_progress: None,
             copy_feedback: None,
         }
     }
@@ -6518,7 +7785,7 @@ async fn remove_repo_defers_db_delete_while_index_task_is_still_running() {
     );
 
     let outcome = state
-        .remove_repo_with_budget("slowrepo", Duration::from_millis(100))
+        .remove_repo_with_budget("slowrepo", Duration::from_millis(100), false)
         .await
         .expect("remove_repo should succeed");
 
@@ -7489,17 +8756,37 @@ async fn group_literal_search_relaxed_fallback_covers_partial_term_hits() {
         }
         {
             let mut fts = stores.fts_store.write().await;
-            fts.add_chunk(
-                0,
-                "create package documents quickly",
-                "docs/create.md",
-                None,
-                "Comment",
-            )
-            .expect("fts doc");
-            fts.add_chunk(1, "package", "docs/other.md", None, "Comment")
-                .expect("fts doc");
-            fts.commit().expect("fts commit");
+            // Transient Windows segment race (os error 5, Defender/Search on
+            // a fresh .idx): the commit fails and discards the writer BY
+            // DESIGN — retrying the commit alone would commit nothing, the
+            // docs must be re-added. Fixture-sized redrive of the production
+            // retry_on_transient_fts shape (cf. the uvz-shaped test above).
+            let mut pass = || {
+                fts.add_chunk(
+                    0,
+                    "create package documents quickly",
+                    "docs/create.md",
+                    None,
+                    "Comment",
+                )
+                .and_then(|_| fts.add_chunk(1, "package", "docs/other.md", None, "Comment"))
+                .and_then(|_| fts.commit())
+            };
+            let mut result = pass();
+            for backoff_ms in [100u64, 500, 2000] {
+                match &result {
+                    Err(e)
+                        if crate::fts::FtsStore::is_transient_fts_commit_error(&format!(
+                            "{e:#}"
+                        )) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                        result = pass();
+                    }
+                    _ => break,
+                }
+            }
+            result.expect("fts commit");
         }
         drop(stores);
     }
@@ -7892,6 +9179,174 @@ async fn mcp_status_and_projects_answer_starting_pre_first_pass() {
 }
 
 #[tokio::test]
+async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
+    let (_tmp, _repo_path, bare) = state_with_repo("opencode");
+    let state = Arc::new(bare);
+    state.status_snapshot.store(state.compute_status_snapshot());
+    let service = crate::mcp::CodesearchService::new_for_serve(state.clone()).unwrap();
+
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("opencode".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("\"indexed\":false") && text.contains("not_indexed"),
+        "registered repo with a NoIndex snapshot must answer not_indexed from the snapshot, got: {text}"
+    );
+    // The whole point of the snapshot path: a status call never opens the store.
+    assert!(
+        state.get_opened_stores("opencode").is_none(),
+        "status(project) must not trigger a store open"
+    );
+    // Routing used to record the call; the snapshot answer must too, or the
+    // dashboard row (last tool call, call count) goes stale while an agent
+    // actively polls. Recording is an in-memory write, so the no-open
+    // contract above still holds.
+    let last = state
+        .last_tool_call
+        .get("opencode")
+        .map(|e| e.value().0.clone())
+        .expect("snapshot status must record the tool call for the dashboard");
+    assert_eq!(last, "status");
+    let count = state
+        .tool_call_counts
+        .get("opencode")
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0);
+    assert_eq!(
+        count, 1,
+        "one snapshot status call must bump the call count"
+    );
+}
+
+#[tokio::test]
+async fn reaper_sweep_runs_the_unload_and_persist_wiring_on_an_empty_pool() {
+    let (_tmp, _repo_path, bare) = state_with_repo("reapersweep");
+    let state = Arc::new(bare);
+    // Wiring smoke for the reaper's sweep: it reaches the pool's unload
+    // path (nothing loaded here — nothing to remove) and the last-use
+    // persistence, with the ONNX teardown off the async worker. A loaded
+    // model needs the real model cache, which the suite does not download.
+    state.reaper_sweep().await;
+    assert!(
+        state
+            .embedding_pool()
+            .get_if_cached(crate::embed::ModelType::default())
+            .is_none(),
+        "an empty pool must stay empty after a sweep"
+    );
+}
+
+#[tokio::test]
+async fn mcp_status_unknown_project_falls_through_to_routing() {
+    // Hermetic config (one registered repo) so the dispatch's
+    // config_snapshot() never reads the machine's real repos.json; "ghost"
+    // is deliberately NOT that repo, exercising the fall-through.
+    let (_tmp, _repo_path, bare) = state_with_repo("realrepo");
+    let state = Arc::new(bare);
+    state.status_snapshot.store(state.compute_status_snapshot());
+    let service = crate::mcp::CodesearchService::new_for_serve(state).unwrap();
+
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("ghost".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        !text.contains("not_indexed") && !text.contains("status snapshot"),
+        "unknown alias must fall through to resolve_routing, not answer from the snapshot, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_status_single_project_answers_starting_without_a_measured_snapshot() {
+    let (_tmp, _repo_path, bare) = state_with_repo("laterepo");
+    let state = Arc::new(bare);
+    let service = crate::mcp::CodesearchService::new_for_serve(state.clone()).unwrap();
+
+    // Half 1 — no snapshot at all: the startup window must answer "starting"
+    // immediately, never fall through to a blocking store open.
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("laterepo".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("\"starting\""),
+        "registered repo with no snapshot must answer starting, got: {text}"
+    );
+    assert!(
+        state.get_opened_stores("laterepo").is_none(),
+        "the starting answer must not open the store"
+    );
+
+    // Half 2 — a snapshot that predates the alias's registration: same
+    // not-yet-measured answer, still no store open.
+    state
+        .status_snapshot
+        .store(crate::mcp::status_snapshot::StatusSnapshot {
+            repos: vec![],
+            projects: vec![],
+            projects_warnings: vec![],
+            active_sessions: 0,
+            cpu_percent: "0".to_string(),
+            csharp_helper: false,
+            ts_helper: false,
+            generated_at: std::time::Instant::now(),
+        });
+    let res = service
+        .status(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::StatusRequest {
+                kind: Some("index".to_string()),
+                project: Some("laterepo".to_string()),
+                group: None,
+            },
+        ))
+        .await
+        .expect("status must not error");
+    let text = match res.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("has not measured"),
+        "snapshot without the alias must answer not-yet-measured, got: {text}"
+    );
+    assert!(
+        state.get_opened_stores("laterepo").is_none(),
+        "the not-yet-measured answer must not open the store"
+    );
+}
+
+#[tokio::test]
 async fn finish_force_reindex_starts_fsw_and_keeps_guard_contract() {
     // Seam pin for the shared FORCE tail (HTTP force branch + TUI `n` both
     // end here). The harness has no SCIP helpers, so the forced symbol
@@ -8210,6 +9665,7 @@ async fn status_annotates_worktree_of_from_family_identity() {
         csharp_index: CSharpIndexStatus::None,
         csharp_error: None,
         typescript_index: CSharpIndexStatus::None,
+        ..Default::default()
     };
     state
         .status_snapshot
@@ -8368,6 +9824,41 @@ fn access_times_sidecar_round_trip_and_corruption_tolerance() {
     // Corrupt sidecar: empty map (registry-order fallback), not a panic.
     std::fs::write(&path, "not json").unwrap();
     assert!(ServeState::load_access_times_from(&path).is_empty());
+}
+
+/// The boot-time seed must survive the reaper's first persist: without it,
+/// `last_access_wall` starts empty at boot and the reaper writes `{}` over
+/// the sidecar — the next boot then marks every repo stale and phase-1
+/// warms nothing.
+#[test]
+fn seeded_access_times_survive_the_reapers_persist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("access_times.json");
+    let now = ServeState::unix_now_ms();
+    crate::vectordb::atomic_write_json(&path, &serde_json::json!({"seededrepo": now - 1000u64}))
+        .unwrap();
+
+    let (_tmp2, _repo, state) = state_with_repo("seededrepo");
+    state.seed_access_times_from(&path);
+    // The reaper's persist (the same call its interval loop makes) must
+    // write the seeded entry back, not an empty object.
+    state.persist_access_times_to(&path);
+    let loaded = ServeState::load_access_times_from(&path);
+    assert_eq!(
+        loaded.get("seededrepo"),
+        Some(&(now - 1000)),
+        "the reaper's first persist must not wipe the persisted last-use map"
+    );
+
+    // A real query between construction and the seed keeps the fresher stamp.
+    state.touch_access("seededrepo");
+    state.seed_access_times_from(&path);
+    state.persist_access_times_to(&path);
+    let loaded = ServeState::load_access_times_from(&path);
+    assert!(
+        loaded["seededrepo"] >= now,
+        "a real query's fresher stamp must win over the sidecar value"
+    );
 }
 
 #[test]

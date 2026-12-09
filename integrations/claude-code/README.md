@@ -112,8 +112,7 @@ that make the preference *structural* instead of advisory:
   other source code. Docs, markup and config files (`.md`, `.json`, ...)
   are never gated — a usages lookup answers nothing there. Making the
   caller-aware-editing protocol structural.
-  Coverage uses the same registration model as grep-guard (the shared
-  `codesearch-common` helpers, ported into the binary): the file's git root
+  Coverage uses the same registration model as grep-guard: the file's git root
   must be listed in
   `~/.codesearch/repos.json` (relocatable via `CODESEARCH_HOME`; or
   `CODESEARCH_SERVER` is set); unregistered
@@ -183,11 +182,7 @@ no spawned `git`). It:
 3. is idempotent — re-running it skips hooks already registered and never
    duplicates or clobbers unrelated settings
 
-The shell installers (`install.ps1` / `install.sh`) remain for the
-script-based path: they copy and register the `.ps1`/`.sh` twins from
-`integrations/claude-code/hooks/` (kept as the contract reference and
-behaviour spec). Restart Claude Code (or start a new session) after
-installing.
+Restart Claude Code (or start a new session) after installing.
 
 ## Manual install
 
@@ -237,12 +232,7 @@ want to merge manually, add to `~/.claude/settings.json` (or
 ```
 
 `<path-to-codesearch>` is the installed binary (forward slashes, quoted).
-The native hooks need no copied files. The script twins
-(`hooks/*.ps1` / `hooks/*.sh` in `integrations/claude-code/`) remain a
-valid alternative — register them with `pwsh -NoProfile -NonInteractive
--File "<path>/<guard>.ps1"` or `bash "<path>/<guard>.sh"`; the script
-guards source `codesearch-common.ps1` / `codesearch-common.sh` from their
-own directory, so that file must be copied alongside them.
+The native hooks need no copied files.
 
 ## Uninstall
 
@@ -292,11 +282,10 @@ be removed too.
   silently allowed everything.)
   If your setup connects to a remote `codesearch serve` instance with no
   local `repos.json` registration, set `CODESEARCH_SERVER` to opt back
-  into enforcement for that repo. Both the bash and the PowerShell twin
-  now resolve coverage through the shared `codesearch-common` helpers,
-  so the two shells behave identically (the PowerShell twin used to lag
-  behind on the `.codesearch.db`/Windows-only-path signals — closed with
-  the edit-guard work, #199).
+  into enforcement for that repo. Coverage resolves through serve-hub
+  registration alone (the pre-native PowerShell twin used to lag behind on
+  the `.codesearch.db`/Windows-only-path signals — closed with the
+  edit-guard work, #199).
 - `edit-guard` is per-file, not per-repo: a marker for one file never
   unblocks an edit to another file — except the repo-level marker
   `edit-guard-post` writes when a consultation returned no attributable
@@ -328,5 +317,5 @@ be removed too.
   `http://127.0.0.1:39725`). Any HTTP response counts as up and keeps Grep
   blocked; only a connection-level failure (refused / timeout) counts as down
   and lets Grep through. The probe has a 2-second timeout, so a wedged server
-  eventually fails open rather than stalling every Grep. The PowerShell hook
-  needs no extra tools; the bash hook additionally requires `curl`.
+  eventually fails open rather than stalling every Grep. The native hook
+  needs no extra tools.

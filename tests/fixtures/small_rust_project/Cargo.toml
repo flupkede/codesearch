@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+
+# The fixture lives inside the codesearch workspace's directory tree; an
+# empty workspace table makes it its own workspace root so `cargo metadata`
+# (driven by `rust-analyzer scip`) does not try to join the parent.
+[workspace]

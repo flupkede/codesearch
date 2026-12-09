@@ -1,19 +1,14 @@
 //! `codesearch hooks claude install` — installs the Claude Code PreToolUse
 //! guard hooks (codesearch-first enforcement) into a `settings.json`.
 //!
-//! This is the Rust port of `integrations/claude-code/install.{sh,ps1}`. The
-//! hook scripts are embedded at compile time (single source of truth remains
-//! `integrations/claude-code/hooks/`) so the shipped binary is self-contained —
-//! no dependency on the source tree at install time.
-//!
-//! Behaviour mirrors the shell installers:
-//!   1. Write the script guards (grep/preamble/web) and the shared helper
-//!      libraries into `<claude_dir>/hooks/codesearch/` — the edit-guard
-//!      hooks run natively as `codesearch hook <stem>` and ship no scripts.
-//!   2. Merge one PreToolUse registration per guard and one PostToolUse
+//! All guards run natively as `codesearch hook <stem>` subcommands
+//! (src/cli/hook_guard.rs): the shipped binary is self-contained, no script
+//! files are shipped or written.
+//!   1. Merge one PreToolUse registration per guard and one PostToolUse
 //!      registration per companion into `settings.json`, keyed by the exact
-//!      command string so re-running never duplicates. Legacy script-file
-//!      registrations of the edit guards are removed on the way (migration).
+//!      command string so re-running never duplicates.
+//!   2. Migrate pre-native script registrations away on re-install — old
+//!      and new never run side by side.
 //!   3. Back up an existing `settings.json` before rewriting it.
 //!
 //! `<claude_dir>` is `~/.claude` (user scope) or `./.claude` (`--project`).
@@ -22,9 +17,6 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
-// All guards run natively as `codesearch hook <stem>` subcommands
-// (src/cli/hook_guard.rs) — no script files are shipped or written anymore.
 
 /// A guard hook to install: the Claude Code tool matcher it fires on and the
 /// `codesearch hook <stem>` subcommand it dispatches to.
@@ -541,116 +533,5 @@ mod tests {
         assert_eq!(settings, before, "re-install must be a no-op");
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 1);
-    }
-
-    /// Regression gate for the shell detector twins (codesearch-common.sh's
-    /// command_grep_family and codesearch-common.ps1's Test-GrepFamilyCommand)
-    /// over the same case list as the TS twin's testBashCommandGrep. The
-    /// backtick bypass (review round on fix/bash-grep-guard) drifted exactly
-    /// these two files with nothing failing — this test runs the copies from
-    /// integrations/ (the contract source of truth) under bash and pwsh,
-    /// skipping a twin whose interpreter is not installed.
-    #[test]
-    fn grep_family_detector_twins_match_contract() {
-        const COMMON_SH: &str =
-            include_str!("../../integrations/claude-code/hooks/codesearch-common.sh");
-        const COMMON_PS1: &str =
-            include_str!("../../integrations/claude-code/hooks/codesearch-common.ps1");
-        let cases: &[(&str, bool)] = &[
-            ("grep -rn foo .", true),
-            ("rg pattern src/", true),
-            ("egrep -i a b.txt", true),
-            ("cat f | grep -i bar", true),
-            ("git grep -n TODO", true),
-            ("/usr/bin/grep -i x", true),
-            ("C:/tools/grep.exe -i x", true),
-            ("grep|head -5 --include=*.cs x", true),
-            ("timeout 5 grep -r x .", true),
-            ("echo `grep -rn foo src/`", true),
-            ("echo \"grep is slow, use codesearch\"", false),
-            ("cargo build --release", false),
-            ("progress --all", false),
-            ("rgx = /ab/", false),
-            ("", false),
-        ];
-
-        let dir = std::env::temp_dir().join(format!(
-            "codesearch-detector-twins-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("codesearch-common.sh"), COMMON_SH).unwrap();
-        std::fs::write(dir.join("codesearch-common.ps1"), COMMON_PS1).unwrap();
-
-        for (cmd, want_deny) in cases {
-            // sh twin: sourcing the common file defines command_grep_family.
-            // Windows skips it: `bash` on PATH there resolves to the WSL stub
-            // (System32), which cannot run the hook scripts; the sh twin is
-            // gated on Linux/macOS runs, the ps1 twin on Windows.
-            if !cfg!(windows) {
-                if let Some(out) = run_detector_probe(
-                    "bash",
-                    &[
-                        "-c",
-                        ". \"$CODESEARCH_TEST_DIR\"/codesearch-common.sh; if command_grep_family \"$CODESEARCH_TEST_CMD\"; then echo YES; else echo no; fi",
-                    ],
-                    &dir,
-                    cmd,
-                ) {
-                    assert_eq!(
-                        out,
-                        if *want_deny { "YES" } else { "no" },
-                        "bash twin mismatch for {cmd:?}"
-                    );
-                }
-            }
-            // ps1 twin.
-            if let Some(out) = run_detector_probe(
-                "pwsh",
-                &[
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    ". (Join-Path $env:CODESEARCH_TEST_DIR 'codesearch-common.ps1'); if (Test-GrepFamilyCommand $env:CODESEARCH_TEST_CMD) { 'YES' } else { 'no' }",
-                ],
-                &dir,
-                cmd,
-            ) {
-                assert_eq!(
-                    out,
-                    if *want_deny { "YES" } else { "no" },
-                    "pwsh twin mismatch for {cmd:?}"
-                );
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Run one detector probe with `CODESEARCH_TEST_CMD=<cmd>`; returns trimmed
-    /// stdout, or None when the interpreter is not installed (skip, not fail).
-    fn run_detector_probe(program: &str, args: &[&str], dir: &Path, cmd: &str) -> Option<String> {
-        let output = match std::process::Command::new(program)
-            .args(args)
-            .env("CODESEARCH_TEST_CMD", cmd)
-            .env("CODESEARCH_TEST_DIR", dir)
-            .output()
-        {
-            Ok(out) => out,
-            // Interpreter not installed: skip this twin rather than fail.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(err) => panic!("{program} probe failed for {cmd:?}: {err}"),
-        };
-        assert!(
-            output.status.success(),
-            "{program} probe exited {:?} for {cmd:?}: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 }

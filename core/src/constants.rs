@@ -998,10 +998,77 @@ pub const SCIP_TYPESCRIPT_HEAD_SHA_KEY: &str = "head_sha:typescript";
 /// is read as complete — there is nothing to claim otherwise.
 pub const SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY: &str = "index_warnings:typescript";
 
+/// TypeScript install-gate meta key (shared `scip_meta` table, language-
+/// prefixed like every other TS key). `installing` while a proactive
+/// dependency install runs, `failed` after one failed attempt, `ready`
+/// after a successful one; the rebuild gate reconciles a leftover
+/// `installing` from a crashed run at the next rebuild entry.
+pub const SCIP_TYPESCRIPT_INSTALL_STATE_KEY: &str = "install_state:typescript";
+
 /// Debounce window (ms) for the TypeScript file-watcher symbol rebuild.
 /// Mirrors `SCIP_CSHARP_DEBOUNCE_MS` — a single quiet-period flush avoids
 /// spawning `scip-typescript` once per saved file during a burst of edits.
 pub const SCIP_TYPESCRIPT_DEBOUNCE_MS: u64 = 60_000; // 60 seconds
+
+/// Language identifier for the Rust symbol indexer (`rust-analyzer scip`).
+pub const LANG_RUST: &str = "rust";
+
+/// Language identifier for the Python symbol indexer (`scip-python`).
+pub const LANG_PYTHON: &str = "python";
+
+/// Leading SCIP scheme token of every canonical Rust symbol key, as
+/// `rust-analyzer scip` emits it (`rust-analyzer cargo ...`).
+pub const SCIP_SCHEME_RUST: &str = "rust-analyzer";
+
+/// Leading SCIP scheme token of every canonical Python symbol key, as
+/// `scip-python` emits it (`scip-python python ...`).
+pub const SCIP_SCHEME_PYTHON: &str = "scip-python";
+
+/// Environment variable override for the `rust-analyzer` helper path.
+/// When unset, the indexer looks for `rust-analyzer` on `$PATH`.
+pub const SCIP_RUST_HELPER_ENV: &str = "CODESEARCH_SCIP_RUST_ANALYZER";
+
+/// Environment variable override for the `scip-python` helper path.
+/// When unset, the indexer looks for `scip-python` on `$PATH`.
+pub const SCIP_PYTHON_HELPER_ENV: &str = "CODESEARCH_SCIP_PYTHON";
+
+/// LMDB metadata key for the Rust indexer's last rebuild timestamp
+/// (shared `scip_meta` table, language-prefixed like every TS key).
+pub const SCIP_RUST_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:rust";
+
+/// LMDB metadata key for the Python indexer's last rebuild timestamp.
+pub const SCIP_PYTHON_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:python";
+
+/// Rust-specific key for the index HEAD sha (shared `scip_meta` table).
+pub const SCIP_RUST_HEAD_SHA_KEY: &str = "head_sha:rust";
+
+/// Python-specific key for the index HEAD sha (shared `scip_meta` table).
+pub const SCIP_PYTHON_HEAD_SHA_KEY: &str = "head_sha:python";
+
+/// Rust-specific key for the index-warnings entry: a JSON array of warnings
+/// from the LAST `rust-analyzer scip` run; an empty array is written on every
+/// clean rebuild. Absence is read as complete.
+pub const SCIP_RUST_INDEX_WARNINGS_KEY: &str = "index_warnings:rust";
+
+/// Python-specific key for the index-warnings entry (same contract as Rust's).
+pub const SCIP_PYTHON_INDEX_WARNINGS_KEY: &str = "index_warnings:python";
+
+/// LMDB metadata key for the Rust indexer's indexed-symbol count.
+pub const SCIP_RUST_SYMBOL_COUNT_KEY: &str = "symbol_count:rust";
+
+/// LMDB metadata key for the Python indexer's indexed-symbol count.
+pub const SCIP_PYTHON_SYMBOL_COUNT_KEY: &str = "symbol_count:python";
+
+/// Named LMDB database holding one key per indexed file, `<scheme> <path>`
+/// (the same scheme token that prefixes the language's symbol keys). Written
+/// at every rebuild from the parsed index's definition-file set; readers use
+/// prefix scans for per-language scoped deletes and per-file coverage answers.
+pub const SCIP_FILES_DB_NAME: &str = "scip_files";
+
+/// Separator between a language's scheme token and the simple name inside a
+/// `scip_simple_names` key (`<scheme>|<name>`), so two languages that share a
+/// simple name never overwrite each other's candidate lists.
+pub const SCIP_SIMPLE_NAME_SEP: &str = "|";
 
 /// Environment variable bounding concurrent heavy scip-csharp work: the
 /// serve phase-2 rebuild semaphore and the process-wide helper gate
@@ -1020,6 +1087,12 @@ pub const CSHARP_SCIP_CONCURRENCY_MAX: usize = 4;
 
 /// A helper-gate wait longer than this is logged at info level.
 pub const CSHARP_HELPER_GATE_SLOW_WAIT_MS: u64 = 1_000;
+
+/// A find_impact call slower than this counts as `slow` in the per-alias
+/// latency tripwire the serve surfaces in `/status` (todo #317): gate
+/// starvation and cold-open storms read as a rising slow-call count instead
+/// of only as a hung audit.
+pub const FIND_IMPACT_SLOW_MS: u64 = 2_000;
 
 /// Parse a raw `CSHARP_SCIP_CONCURRENCY` value: unset or unparseable falls
 /// back to the default; the result is clamped to

@@ -61,7 +61,6 @@ use crate::index::{
     CSharpRebuildNotifier, IndexManager, IndexingHeartbeat, IndexingStatusCallback, SharedStores,
     SymbolRebuildSignal,
 };
-use crate::limits::JobAcquire;
 use crate::mcp::types::HealthResponse;
 use crate::symbols::{csharp, RebuildScope, SymbolIndexerRegistry};
 
@@ -240,6 +239,10 @@ pub(crate) enum IndexingOwner {
     Reindex,
     /// Watcher-triggered SCIP symbol rebuild (`trigger_symbol_rebuild`).
     Symbol,
+    /// Cold-open HNSW build inside `get_or_open_stores` (todo #317): guards
+    /// the Warm pre-insert so no concurrent query transitions Warm → Write
+    /// (second FSW) while the opening caller's build is still running.
+    ColdOpen,
 }
 
 /// Per-alias indexing markers: owner → when it last started or renewed.
@@ -251,6 +254,37 @@ type ActiveReindexes = DashMap<String, std::collections::HashMap<IndexingOwner, 
 struct WatcherWindows {
     open: usize,
     oldest: Option<Instant>,
+}
+
+/// Per-alias find_impact latency accumulators (todo #317 tripwire).
+/// Relaxed atomics: display-only counters, no ordering requirements.
+pub(crate) struct FindImpactLatency {
+    calls: AtomicU64,
+    slow_calls: AtomicU64,
+    last_ms: AtomicU64,
+    max_ms: AtomicU64,
+}
+
+impl Default for FindImpactLatency {
+    fn default() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            slow_calls: AtomicU64::new(0),
+            last_ms: AtomicU64::new(0),
+            max_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl FindImpactLatency {
+    fn record(&self, ms: u64) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if ms >= crate::constants::FIND_IMPACT_SLOW_MS {
+            self.slow_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_ms.store(ms, Ordering::Relaxed);
+        self.max_ms.fetch_max(ms, Ordering::Relaxed);
+    }
 }
 
 /// A tracked background indexing task.
@@ -350,7 +384,12 @@ pub(crate) struct ServeState {
     /// enqueue racing the worker's exit re-spawns cleanly (no lost wake-up).
     format_recovery_worker_started: std::sync::atomic::AtomicBool,
     /// Loaded repos config (alias → path).
-    config: std::sync::RwLock<ReposConfig>,
+    ///
+    /// `Arc` so the cold-open FSW task — which outlives the `&self` borrow
+    /// that spawned it — can consult registration at cleanup time and decide
+    /// whether a cancelled build's DB dir is truly orphaned. Same
+    /// cheap-clone-for-detached-tasks pattern as `csharp_index_status`.
+    config: Arc<std::sync::RwLock<ReposConfig>>,
     /// Last observed mtime of the repos config file.
     config_mtime: std::sync::RwLock<Option<std::time::SystemTime>>,
     /// Optional override for the repos config path (used in tests to avoid env vars).
@@ -394,11 +433,24 @@ pub(crate) struct ServeState {
     last_tool_call: DashMap<String, (String, std::time::Instant)>,
     /// Per-federated-peer last activity time — the last time a real tool call was
     /// dispatched to that peer (`federated_search` / `federated_project_search` /
-    /// `federated_get_chunk`). Drives the embedded TUI's event-driven refresh:
+    /// federated_get_chunk`). Drives the embedded TUI's event-driven refresh:
     /// when a peer's value advances, the TUI pokes an immediate `/status` poll
     /// of just that peer instead of waiting for the slow baseline poll. This is
     /// federation-only and never touches local-repo activity tracking.
     remote_peer_activity: DashMap<String, std::time::Instant>,
+    /// find_impact tripwire (todo #317): per-alias wall-clock latency of the
+    /// REST mirror, so gate starvation and cold-open storms show in /status
+    /// instead of only as a hung audit. Recorded in
+    /// [`rest_find_impact_handler`] via [`Self::record_find_impact_latency`].
+    find_impact_latency: DashMap<String, FindImpactLatency>,
+    /// Per-alias cold-open count since serve start — the "Opened repo in
+    /// write mode" storm signal (166x in the #317 incident).
+    cold_open_counts: DashMap<String, AtomicU64>,
+    /// Last-known HNSW graph state per alias, sampled at every cold open (the
+    /// `needs_build` probe): `true` = the graph was dirty at open time. Makes
+    /// the #317 NeedBuild trigger observable without store locks in the
+    /// status pass.
+    vector_graph_dirty: DashMap<String, bool>,
     /// Currently active MCP sessions.
     active_sessions: AtomicU64,
     /// Total MCP sessions since serve started.
@@ -546,7 +598,7 @@ impl ServeState {
             format_recovery_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             format_recovery_done: DashMap::new(),
             format_recovery_worker_started: std::sync::atomic::AtomicBool::new(false),
-            config: std::sync::RwLock::new(config),
+            config: Arc::new(std::sync::RwLock::new(config)),
             config_mtime: std::sync::RwLock::new(None),
             config_path_override,
             active_reindexes: Arc::new(DashMap::new()),
@@ -556,6 +608,9 @@ impl ServeState {
             repo_changes: DashMap::new(),
             last_tool_call: DashMap::new(),
             remote_peer_activity: DashMap::new(),
+            find_impact_latency: DashMap::new(),
+            cold_open_counts: DashMap::new(),
+            vector_graph_dirty: DashMap::new(),
             active_sessions: AtomicU64::new(0),
             total_sessions: AtomicU64::new(0),
             sysinfo_system: std::sync::Mutex::new(sys),
@@ -690,6 +745,78 @@ impl ServeState {
     /// reloaded per request/session.
     pub(crate) fn embedding_pool(&self) -> Arc<crate::embed::EmbeddingServicePool> {
         Arc::clone(&self.embedding_pool)
+    }
+
+    /// One idle-reaper sweep: evict idle repos, reap finished index tasks,
+    /// recover readonly fallbacks, spawn compacts, unload embedding models
+    /// idle past their window and persist last-use times. Split from the
+    /// reaper loop so the wiring is directly testable.
+    pub(crate) async fn reaper_sweep(self: &Arc<Self>) {
+        // Pick up external repos.json edits (an `index rm` that did not reach
+        // this serve, a hand edit) even when no query comes: without this the
+        // removed repo stays open — LMDB mmap plus the FSW task's watch handle
+        // on the worktree — until its 30-minute idle eviction, and the
+        // worktree cannot be deleted in between. The drain runs before the
+        // idle eviction so a removed repo is released on the first sweep
+        // after the edit, not on the idle clock.
+        let removed = self.reload_if_changed().unwrap_or_else(|e| {
+            warn!("reaper config reload failed: {e}");
+            Vec::new()
+        });
+        self.drain_removed_repos(&removed).await;
+        // Reconcile beyond the mtime-gated diff: a config edit landing inside
+        // a cold open re-creates a ghost AFTER the reload consumed the mtime
+        // (the open's insert into `repos` happens last), and the diff-based
+        // drain above never sees it again. Draining every open entry the
+        // config no longer registers makes the sweep independent of reload
+        // timing. A poisoned config lock skips ONLY the reconcile — an empty
+        // registered set here would drain every open repo.
+        let ghosts: Vec<String> = match self.config.read() {
+            Ok(c) => {
+                let registered: std::collections::HashSet<String> =
+                    c.repos.keys().cloned().collect();
+                self.repos
+                    .iter()
+                    .map(|e| e.key().clone())
+                    .filter(|a| !registered.contains(a))
+                    .collect()
+            }
+            Err(_) => {
+                warn!("reaper reconcile skipped: config lock poisoned");
+                Vec::new()
+            }
+        };
+        self.drain_removed_repos(&ghosts).await;
+        let evicted = self.evict_idle_repos().await;
+        self.sweep_index_tasks();
+        self.recover_readonly_fallbacks();
+        self.spawn_auto_compacts(&evicted).await;
+        // Free ONNX sessions no query has touched lately; the next query for
+        // an unloaded model reloads on demand. The unload runs on the blocking
+        // pool: dropping an ONNX session can take seconds, and inline on this
+        // async worker it stalled every task scheduled behind the reaper for
+        // the teardown duration.
+        let pool = self.embedding_pool();
+        let unloaded = match tokio::task::spawn_blocking(move || {
+            pool.unload_idle(crate::limits::embed_unload_idle())
+        })
+        .await
+        {
+            Ok(unloaded) => unloaded,
+            Err(e) => {
+                warn!("embedding unload task failed: {e}");
+                Vec::new()
+            }
+        };
+        for model in unloaded {
+            info!(
+                "🧠 Unloaded idle embedding model {model:?} \
+                 (CODESEARCH_EMBED_UNLOAD_IDLE_SECS)"
+            );
+        }
+        // Persist last-use times (unix-ms sidecar) so the next boot's phase-1
+        // warmup orders most-recently-used first.
+        self.persist_access_times();
     }
 
     /// Attach the serve-wide default embedding model (`codesearch serve --model`).
@@ -929,6 +1056,20 @@ impl ServeState {
     /// new state when it does.
     fn indexing_changed(&self) {
         self.indexing_notify.notify_waiters();
+    }
+
+    /// Live indexing progress for `alias`, from the in-process registry the
+    /// indexing loops publish to. Registry reads are atomic loads keyed by a
+    /// DashMap lookup — no store lock, no LMDB — so this is safe to call from
+    /// any request path. Takes the caller's config snapshot so a handler
+    /// answering for many repos resolves once, not per repo.
+    pub(crate) fn indexing_progress_from(
+        &self,
+        config: &ReposConfig,
+        alias: &str,
+    ) -> Option<crate::index::progress::IndexProgressSnapshot> {
+        let project_path = config.resolve(alias)?;
+        crate::index::progress::snapshot(&project_path.join(DB_DIR_NAME))
     }
 
     /// Renew `owner`'s indexing marker for `alias` — the per-batch heartbeat a
@@ -2391,13 +2532,64 @@ impl ServeState {
         )
     }
 
+    /// Cache `RepoState::Conflicted` for a repo whose open just failed, and
+    /// build the error message naming the real blocker.
+    ///
+    /// When this serve process itself still holds the LMDB env (an
+    /// evicted-but-referenced stores clone, a leaked task), the generic
+    /// "locked by another codesearch process" advice is wrong twice over:
+    /// there is no other process to stop, and the holder is one of ours.
+    /// The next query retries either way — `get_or_open_stores` and
+    /// `warmup_repo` clear cached conflicts before re-opening.
+    fn cache_conflict(&self, alias: &str, db_path: &std::path::Path, cause: &str) -> String {
+        let holders = crate::lmdb_registry::open_holders_under(db_path);
+        self.repos.insert(alias.to_string(), RepoState::Conflicted);
+        if holders.is_empty() {
+            warn!("Failed to open repo '{}': {}", alias, cause);
+            return Self::conflicted_msg(alias);
+        }
+        warn!(
+            "Failed to open repo '{}' — its LMDB env is still held in-process ({}): {}",
+            alias,
+            holders.join(", "),
+            cause
+        );
+        format!(
+            "Repo '{}' is still held open in-process ({}) — a leaked or still-draining \
+             task from this serve keeps its LMDB env alive. The next query retries \
+             automatically; if this persists, restart serve.",
+            alias,
+            holders.join(", ")
+        )
+    }
+
+    /// Drop a cached `RepoState::Conflicted` so the caller falls through to a
+    /// fresh open attempt. Returns true when a conflict was cleared. A cached
+    /// conflict is a stale failure, never a terminal state — the full
+    /// analysis lives on `get_or_open_stores`.
+    fn clear_cached_conflict(&self, alias: &str) -> bool {
+        self.repos
+            .remove_if(alias, |_, v| matches!(v, RepoState::Conflicted))
+            .is_some()
+    }
+
     /// Reload repos config from disk if the file has changed.
-    fn reload_if_changed(&self) -> anyhow::Result<()> {
+    ///
+    /// Returns the aliases the new config dropped. This fn deliberately does
+    /// NOT touch the open state for them: the query-path callers only need
+    /// the config view, and dropping an open repo here would detach its FSW
+    /// task — an unbounded drain holding the LMDB env and the repo's
+    /// directory-watch handle, exactly what the agent deleting that worktree
+    /// right after an `index rm` trips over. The reaper owns the drop: it
+    /// calls [`Self::drain_removed_repos`], which cancels, removes and
+    /// JOINS, so the handles are released within the cooperative budget even
+    /// when no query ever comes.
+    fn reload_if_changed(&self) -> anyhow::Result<Vec<String>> {
         let config_path = match self.config_path_override.as_ref() {
             Some(p) => p.clone(),
             None => match ReposConfig::path() {
                 Ok(p) => p,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Vec::new()),
             },
         };
 
@@ -2406,7 +2598,7 @@ impl ServeState {
         // CodeQL: path derives from env var (CODESEARCH_REPOS_CONFIG) — validate before use.
         let config_path = match safe_canonicalize(&config_path) {
             Ok(p) => p,
-            Err(_) => return Ok(()), // file doesn't exist yet — nothing to reload
+            Err(_) => return Ok(Vec::new()), // file doesn't exist yet — nothing to reload
         };
 
         let mtime = std::fs::metadata(&config_path)
@@ -2418,7 +2610,7 @@ impl ServeState {
             .read()
             .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
         if mtime == current_mtime {
-            return Ok(()); // no change
+            return Ok(Vec::new()); // no change
         }
 
         // Load new config; on parse error, keep old config but update mtime to avoid retry storm
@@ -2433,7 +2625,7 @@ impl ServeState {
                     .config_mtime
                     .write()
                     .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))? = mtime;
-                return Ok(());
+                return Ok(Vec::new());
             }
         };
 
@@ -2449,20 +2641,6 @@ impl ServeState {
                 .cloned()
                 .collect()
         };
-
-        // For each removed alias: fire cancel_token for Write repos, then drop from DashMap.
-        // Drop order matters — fire first, remove second, so the spawned FSW task sees
-        // cancellation before its RepoState drops.
-        for alias in &removed {
-            if let Some((_, RepoState::Write { cancel_token, .. })) = self.repos.remove(alias) {
-                cancel_token.cancel();
-            }
-            // Warm, Readonly, Conflicted just drop.
-            // Also detach the FSW task handle so it doesn't leak across a config
-            // shrink. Reload never deletes DB dirs, so a still-draining task
-            // holding LMDB open briefly is harmless (no delete to race with).
-            self.fsw_tasks.remove(alias);
-        }
 
         // Swap in the new config and mtime.
         // Note: these are two separate writes, so a concurrent reader could observe
@@ -2483,7 +2661,37 @@ impl ServeState {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Drop the repos a config reload removed, and join their FSW tasks.
+    ///
+    /// The reaper is the only caller: it is the one component that must make
+    /// the handles GONE, not merely cancelled. An `index rm` that did not
+    /// reach this serve (a direct repos.json edit, `--keep-config`, serve
+    /// briefly unreachable at rm time) leaves the repo open here — LMDB mmap
+    /// plus the FSW task's directory-watch handle on the worktree — and the
+    /// agent deleting that worktree right after trips over both until this
+    /// drain runs (≤ one reaper interval, no query needed). The join is
+    /// bounded, so a stuck task detaches with a warning instead of wedging
+    /// the reaper.
+    async fn drain_removed_repos(&self, removed: &[String]) {
+        for alias in removed {
+            // Remove first, cancel second — safe here: the token is shared
+            // with the task, and restart_fsw refuses an alias absent from
+            // config, so no restarted task can outlive the drain. (The old
+            // reload-path comment demanded the opposite order because it
+            // dropped the RepoState while the task read it; remove() returns
+            // the owned entry, so nothing reads a dropped state.)
+            // Warm/Readonly/Conflicted entries have no FSW task and just
+            // drop with the remove.
+            if let Some((_, RepoState::Write { cancel_token, .. })) = self.repos.remove(alias) {
+                cancel_token.cancel();
+            }
+            self.last_access.remove(alias);
+            self.await_fsw_shutdown(alias).await;
+            tracing::info!("🕐 Drained repo '{}' (removed from repos config)", alias);
+        }
     }
 
     /// Remove a repo: stop FSW, evict from memory, unregister from config, delete DB.
@@ -2494,6 +2702,7 @@ impl ServeState {
         self.remove_repo_with_budget(
             alias,
             std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
         )
         .await
     }
@@ -2501,10 +2710,18 @@ impl ServeState {
     /// [`Self::remove_repo`] with an injectable cooperative budget for the
     /// index-task wait (tests use a short one; production passes
     /// `BG_TASK_COOPERATIVE_TIMEOUT_SECS`).
+    ///
+    /// `keep_config` skips only the unregister step: the files are deleted and
+    /// the handles released exactly as in a full removal, but the repos.json
+    /// entry survives — the CLI's `--keep-config` semantics. Before this flag
+    /// the CLI skipped delegation for `--keep-config` entirely and fell back
+    /// to its local path, which cannot release serve's LMDB mmap or FSW watch
+    /// handle: the worktree stayed undeletable until the idle eviction.
     pub(crate) async fn remove_repo_with_budget(
         &self,
         alias: &str,
         index_task_budget: Duration,
+        keep_config: bool,
     ) -> Result<RepoRemovalOutcome> {
         // 1. Resolve project path from config
         let project_path = {
@@ -2549,8 +2766,10 @@ impl ServeState {
             .await_index_task_with_budget(alias, index_task_budget)
             .await;
 
-        // 3. Unregister from repos.json
-        {
+        // 3. Unregister from repos.json — skipped for keep_config: the caller
+        // wants the files gone and the handles released, but the registration
+        // kept (CLI `--keep-config` semantics).
+        if !keep_config {
             let mut config = self
                 .config
                 .write()
@@ -3211,11 +3430,20 @@ impl ServeState {
     /// the index of a live repo — the very symptom these paths exist to avoid
     /// — so the registration check, not the token, decides.
     fn self_clean_if_unregistered(&self, alias: &str, db_path: &std::path::Path) {
+        Self::self_clean_if_unregistered_with(&self.config, alias, db_path);
+    }
+
+    /// [`Self::self_clean_if_unregistered`] for callers holding only a clone
+    /// of the config lock (the cold-open FSW task), not `&self`.
+    fn self_clean_if_unregistered_with(
+        config: &std::sync::RwLock<ReposConfig>,
+        alias: &str,
+        db_path: &std::path::Path,
+    ) {
         // Poisoned lock defaults to "registered": here the fallback decides
         // whether to DELETE, so it must fail towards keeping the directory —
         // unlike `is_alias_live`, whose `false` merely means "stop".
-        let registered = self
-            .config
+        let registered = config
             .read()
             .map(|c| c.resolve(alias).is_some())
             .unwrap_or(true);
@@ -3370,6 +3598,17 @@ impl ServeState {
         alias: &str,
     ) -> std::result::Result<(), String> {
         let _ = self.reload_if_changed();
+
+        // Same stale-failure rule as `get_or_open_stores`: a cached
+        // `Conflicted` is dropped so warmup re-attempts the open instead of
+        // replaying the cached error — a repo that is only ever warmed would
+        // otherwise stay conflicted for the serve lifetime.
+        if self.clear_cached_conflict(alias) {
+            tracing::info!(
+                "Retrying open for '{}' (clearing cached conflict rather than replaying it)",
+                alias
+            );
+        }
 
         // Fast path: already opened in any state
         if let Some(entry) = self.repos.get(alias) {
@@ -3625,15 +3864,28 @@ impl ServeState {
         // the force-reindex path), and the unconditional removal would delete
         // that live entry instead — dropping its `cancel_token` without
         // cancelling it, unlike every other removal site in this file.
-        if self
-            .repos
-            .remove_if(alias, |_, v| matches!(v, RepoState::Conflicted))
-            .is_some()
-        {
+        if self.clear_cached_conflict(alias) {
             tracing::info!(
                 "Retrying open for '{}' (clearing cached conflict rather than replaying it)",
                 alias
             );
+        }
+
+        // A repo removed from the config must not keep serving from the cache.
+        // The reaper owns the routine drain (bounded release, no query needed),
+        // but a query that names the removed alias releases it right here —
+        // cancel, drop, join — and then fails as unknown, exactly as if it had
+        // never been open. Without this the fast path below would serve the
+        // ghost until the reaper's next sweep.
+        if self.repos.contains_key(alias)
+            && self
+                .config
+                .read()
+                .map(|c| !c.repos.contains_key(alias))
+                .unwrap_or(false)
+        {
+            self.drain_removed_repos(&[alias.to_string()]).await;
+            return Err(format!("Unknown alias '{}'", alias));
         }
 
         // Fast path: already opened
@@ -3667,7 +3919,15 @@ impl ServeState {
         let db_path = path.join(DB_DIR_NAME);
 
         // Open stores: existence check + write/readonly/conflicted logic.
-        let stores = match self.try_open_stores(alias, &db_path, false, force_readonly, None)? {
+        let opened = self.try_open_stores(alias, &db_path, false, force_readonly, None)?;
+        // Tripwire (#317): reaching here means the repo was not cached, so
+        // this is a real cold open — count it (the incident's 166x "Opened
+        // repo in write mode" storm).
+        self.cold_open_counts
+            .entry(alias.to_string())
+            .or_default()
+            .fetch_add(1, Ordering::Relaxed);
+        let stores = match opened {
             OpenedStores::Readonly(s) => {
                 // Already registered as Readonly; touch and return.
                 self.touch_access(alias);
@@ -3710,6 +3970,40 @@ impl ServeState {
                 }
             }
         };
+
+        // Tripwire (#317): sample the graph state at open time — `true` means
+        // the next build is required, the incident's trigger. Stored, not
+        // probed, so the status pass needs no store locks.
+        self.vector_graph_dirty
+            .insert(alias.to_string(), needs_build);
+
+        // Insert-first (todo #317, defect B): publish the freshly opened
+        // stores BEFORE the permit wait and the possibly minutes-long HNSW
+        // build, so concurrent and retrying callers hit the cache and are
+        // answered from the persisted graph instead of each cold-opening the
+        // repo again (the observed 166x "Opened repo in write mode" storm).
+        // The ColdOpen marker keeps `try_cached_stores` from transitioning
+        // Warm → Write — and so from spawning a second FSW — until our own
+        // FSW setup below has replaced the entry. Mirrors `warmup_repo`,
+        // which registers Warm before its refresh for the same reason.
+        let mut cold_open_marker = false;
+        if needs_build && self.begin_indexing(alias, IndexingOwner::ColdOpen) {
+            cold_open_marker = true;
+            self.repos.insert(
+                alias.to_string(),
+                RepoState::Warm {
+                    stores: Arc::clone(&stores),
+                },
+            );
+            // Reaper clock only — the real touch happens on the return paths
+            // below; see touch_access_cold.
+            self.touch_access_cold(alias);
+            // The cache is populated, so a waiter on the alias open lock
+            // re-checks and hits: holding the guard across the build would
+            // only park it until the bounded-wait error.
+            drop(_open_guard);
+        }
+
         let _job_permit = if needs_build {
             Some(stores.acquire_job_permit().await)
         } else {
@@ -3758,6 +4052,12 @@ impl ServeState {
                 },
             );
             self.touch_access(alias);
+            // End only after the insert: until the entry reflects the final
+            // state, a live marker is what stops a concurrent touch=true
+            // query from transitioning Warm → Write under us.
+            if cold_open_marker {
+                self.end_indexing(alias, IndexingOwner::ColdOpen);
+            }
             return Ok(stores_arc);
         }
 
@@ -3777,6 +4077,7 @@ impl ServeState {
                     let stores_for_task = stores_arc.clone();
                     let im_for_task = im_arc.clone();
                     let token_for_task = token.clone();
+                    let config_for_task = self.config.clone();
                     let notifier = self.make_csharp_notifier(alias);
                     let indexing_cb = self.make_indexing_status_callback(alias);
 
@@ -3812,12 +4113,16 @@ impl ServeState {
                             // in `await_fsw_shutdown` actually holds.
                             drop(im_for_task);
                             drop(stores_for_task);
-                            // NOTE: this cold-open FSW task cannot reach the
-                            // config (`get_or_open_stores` takes `&self`), so
-                            // it keeps the token-only rule. Its token is the
-                            // FSW one, which the stale-marker cleanup never
-                            // cancels.
-                            ServeState::remove_orphaned_db_dir(&alias_clone, &db_path_clone);
+                            // The token alone does not imply removal: idle
+                            // eviction cancels this same token while the repo
+                            // stays registered, so the registration check —
+                            // not the token — decides whether the dir is
+                            // truly orphaned.
+                            Self::self_clean_if_unregistered_with(
+                                &config_for_task,
+                                &alias_clone,
+                                &db_path_clone,
+                            );
                             return;
                         }
 
@@ -3856,6 +4161,11 @@ impl ServeState {
         );
         // touch=true is guaranteed here (fan-out returns early above as Warm).
         self.touch_access(alias);
+        // The entry is Write now: `try_cached_stores` answers from it directly
+        // and no longer needs the marker's Warm-transition guard.
+        if cold_open_marker {
+            self.end_indexing(alias, IndexingOwner::ColdOpen);
+        }
         Ok(stores_arc)
     }
 
@@ -4003,11 +4313,7 @@ impl ServeState {
                     );
                     Ok(OpenedStores::Readonly(stores_arc))
                 }
-                Err(e) => {
-                    warn!("Failed to open repo {}: {}", alias, e);
-                    self.repos.insert(alias.to_string(), RepoState::Conflicted);
-                    Err(Self::conflicted_msg(alias))
-                }
+                Err(e) => Err(self.cache_conflict(alias, db_path, &format!("{e:#}"))),
             };
         }
 
@@ -4015,7 +4321,8 @@ impl ServeState {
             Ok(s) => {
                 info!("Opened repo in write mode: {}", alias);
                 Ok(OpenedStores::Write(Arc::new(
-                    s.with_job_gate(Arc::clone(&self.job_gate)),
+                    s.with_job_gate(Arc::clone(&self.job_gate))
+                        .with_alias(alias),
                 )))
             }
             Err(write_err) => {
@@ -4025,10 +4332,20 @@ impl ServeState {
                         alias, write_err
                     ));
                 }
+                // The fallback used to swallow this error — a startup window
+                // losing the lock race to a CLI index run or a standalone MCP
+                // process looked identical to a corrupt DB in the logs.
+                warn!(
+                    "Write open failed for {} ({}); falling back to readonly — recovers to write mode once the lock is released",
+                    alias, write_err
+                );
                 match SharedStores::new_readonly(db_path, dims) {
                     Ok(s) => {
                         info!("Opened repo in readonly mode: {}", alias);
-                        let stores_arc = Arc::new(s.with_job_gate(Arc::clone(&self.job_gate)));
+                        let stores_arc = Arc::new(
+                            s.with_job_gate(Arc::clone(&self.job_gate))
+                                .with_alias(alias),
+                        );
                         self.repos.insert(
                             alias.to_string(),
                             RepoState::Readonly {
@@ -4037,11 +4354,7 @@ impl ServeState {
                         );
                         Ok(OpenedStores::Readonly(stores_arc))
                     }
-                    Err(e) => {
-                        warn!("Failed to open repo {}: {}", alias, e);
-                        self.repos.insert(alias.to_string(), RepoState::Conflicted);
-                        Err(Self::conflicted_msg(alias))
-                    }
+                    Err(e) => Err(self.cache_conflict(alias, db_path, &format!("{e:#}"))),
                 }
             }
         }
@@ -4454,6 +4767,30 @@ impl ServeState {
         }
     }
 
+    /// Seed `last_access_wall` from the persisted sidecar, once at startup.
+    ///
+    /// The reaper persists `last_access_wall` verbatim every interval, and
+    /// that map starts empty at boot: without this seed its first tick
+    /// writes an empty object over access_times.json, erasing the warmup
+    /// age gate's input — the next boot then marks every repo stale and
+    /// phase-1 warms nothing. A real query may already have stamped a
+    /// fresher value between construction and this seed, so the max wins.
+    fn seed_access_times_from(&self, path: &std::path::Path) {
+        for (alias, ts) in Self::load_access_times_from(path) {
+            let current = self.last_access_wall.get(&alias).map(|v| *v).unwrap_or(0);
+            if ts > current {
+                self.last_access_wall.insert(alias, ts);
+            }
+        }
+    }
+
+    /// [`Self::seed_access_times_from`] against the default sidecar.
+    fn seed_access_times_from_disk(&self) {
+        if let Some(path) = Self::access_times_path() {
+            self.seed_access_times_from(&path);
+        }
+    }
+
     /// Record a tool call for a specific repo (for dashboard display).
     pub(crate) fn record_tool_call(&self, alias: &str, tool_name: &str) {
         self.last_tool_call.insert(
@@ -4467,6 +4804,16 @@ impl ServeState {
                 c.fetch_add(1, Ordering::Relaxed);
             })
             .or_insert_with(|| AtomicU64::new(1));
+    }
+
+    /// Record one find_impact call's caller-visible wall-clock duration for
+    /// the per-alias tripwire (todo #317). `alias` is the requested project
+    /// alias ("unscoped" when the caller did not name one).
+    pub(crate) fn record_find_impact_latency(&self, alias: &str, ms: u64) {
+        self.find_impact_latency
+            .entry(alias.to_string())
+            .or_default()
+            .record(ms);
     }
 
     /// Most recent real tool-call time across all repos, if any.
@@ -4846,6 +5193,21 @@ impl ServeState {
                     csharp_index,
                     csharp_error,
                     typescript_index,
+                    find_impact: self.find_impact_latency.get(alias).map(|e| {
+                        let f = e.value();
+                        status_snapshot::FindImpactLatencyInfo {
+                            calls: f.calls.load(Ordering::Relaxed),
+                            slow_calls: f.slow_calls.load(Ordering::Relaxed),
+                            last_ms: f.last_ms.load(Ordering::Relaxed),
+                            max_ms: f.max_ms.load(Ordering::Relaxed),
+                        }
+                    }),
+                    cold_opens: self
+                        .cold_open_counts
+                        .get(alias)
+                        .map(|e| e.value().load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    graph_needs_build: self.vector_graph_dirty.get(alias).map(|e| *e.value()),
                 },
             ));
         }
@@ -5000,53 +5362,67 @@ impl ServeState {
             .unwrap_or_else(|| std::time::Duration::from_secs(REPO_IDLE_TIMEOUT_SECS))
     }
 
-    /// Warn when an evicted repo's LMDB env is still held in-process.
+    /// Name every in-process holder that still keeps an evicted repo's LMDB
+    /// env open after the FSW join.
     ///
-    /// Eviction logs "DB closed", but that only drops *our* map entry: any
-    /// other live holder — most often a leaked indexing task — keeps the env
-    /// and the `.writer.lock` open, and every later write then fails with
-    /// "Database is locked by another process" on a repo the log said was
-    /// closed. Naming the holders turns a two-day silent failure into one
-    /// warning line.
+    /// A surviving holder means a leaked or still-running task kept its
+    /// `Arc<SharedStores>` clone alive past eviction: the repo cannot reopen
+    /// until it drops (every attempt trips the double-open guard), so the
+    /// next query's retry spins on a failure the log already called "DB
+    /// closed". Naming the holders turns that silent wedge into one
+    /// actionable warning line (2026-12-08 opencode incident: the repo
+    /// rendered ✗ error for hours, curable only by a serve restart).
     ///
-    /// Gated on a still-running index task: the idle reaper evicts repos only
-    /// when they are not indexing, so a live task at eviction time means its
-    /// marker is missing or was dropped by another flow (e.g. a stale
-    /// non-Reindex marker) — the leak/teardown signature. Without that gate
-    /// the warning would fire on every eviction, because a just-cancelled FSW
-    /// drains asynchronously and still holds the env for a moment.
-    fn warn_if_still_held(&self, alias: &str) {
-        let leaked_task = self
-            .index_tasks
-            .get(alias)
-            .is_some_and(|entry| !entry.value().handle.is_finished());
-        if !leaked_task {
-            return;
-        }
+    /// MUST run after [`Self::await_fsw_shutdown`] — before the join a
+    /// just-cancelled FSW task still legitimately holds the env for a
+    /// moment, and warning then would fire on every eviction.
+    ///
+    /// Returns the holder descriptions so tests can assert on them.
+    fn warn_evicted_env_survivors(&self, alias: &str) -> Vec<String> {
         let Some(project_path) = self.config.read().ok().and_then(|c| c.resolve(alias)) else {
-            return;
+            return Vec::new();
         };
         let holders = crate::lmdb_registry::open_holders_under(&project_path.join(DB_DIR_NAME));
         if !holders.is_empty() {
             tracing::warn!(
-                "⚠️ Evicted '{}' but its LMDB env is still open in-process ({}) — writes will \
-                 fail with \"locked by another process\" until the holder drops",
+                "⚠️ Evicted '{}' but its LMDB env is still held in-process ({}) — \
+                 the repo cannot reopen until the holder drops; the next query retries",
                 alias,
                 holders.join(", ")
             );
         }
+        holders
+    }
+
+    /// Whether an indexing pass is running for `alias` right now, per the
+    /// in-process progress registry.
+    ///
+    /// The lazy-open initial refresh publishes a progress entry but takes no
+    /// indexing marker, so `is_indexing` alone misses it — the reaper then
+    /// evicted a repo whose first refresh was still embedding, killing the
+    /// refresh's FTS commit with os error 5 (2026-12-06 incident).
+    fn has_live_progress(&self, alias: &str) -> bool {
+        let path = match self.config.read() {
+            Ok(config) => config.resolve(alias),
+            Err(_) => return false,
+        };
+        path.is_some_and(|p| crate::index::progress::lookup(&p.join(DB_DIR_NAME)).is_some())
     }
 
     /// Evict all repos that have been idle longer than the timeout.
     ///
     /// Closes DB handles, stops FSW, and releases memory. The repo will be
-    /// automatically re-opened (and re-warmed) on the next query.
+    /// automatically re-opened (and re-warmed) on the next query. The
+    /// cancelled FSW task is joined (bounded) before this returns, so its
+    /// `Arc<SharedStores>` clones — and the LMDB env — are gone once it
+    /// does. A query racing the join window self-heals on its next retry;
+    /// the permanent wedge needed an unbounded holder.
     /// Active reindexes are never evicted, and their idle clock restarts on
     /// every sweep they are seen indexing.
     ///
     /// Returns the evicted aliases so the reaper can chain auto-compact
     /// maintenance ([`Self::spawn_auto_compacts`]) onto the eviction.
-    pub(crate) fn evict_idle_repos(&self) -> Vec<String> {
+    pub(crate) async fn evict_idle_repos(&self) -> Vec<String> {
         let timeout = self.idle_timeout();
         let now = std::time::Instant::now();
 
@@ -5059,10 +5435,12 @@ impl ServeState {
             .collect();
         let mut to_evict: Vec<String> = Vec::new();
         for (alias, last) in &snapshot {
-            if self.is_indexing(alias) {
+            if self.is_indexing(alias) || self.has_live_progress(alias) {
                 // Never evict a repo mid-build, and restart its idle clock: a
                 // build longer than the timeout would otherwise leave the repo
                 // "idle" the instant it finishes and evict it on the next sweep.
+                // The progress-entry half covers the lazy-open initial refresh,
+                // which publishes progress but takes no indexing marker.
                 self.touch_access(alias);
             } else if now.duration_since(*last) >= timeout {
                 to_evict.push(alias.clone());
@@ -5090,23 +5468,20 @@ impl ServeState {
         }
 
         for alias in &to_evict {
-            // Detach the FSW handle (no-op for Warm/Readonly/Conflicted — they
-            // have no FSW task). Eviction frees memory; the DB dir is NOT
-            // deleted (the repo can be re-opened on the next query), so we
-            // don't need to await — the cancelled task drains on its own.
-            self.fsw_tasks.remove(alias);
             // Cached C# symbol-index state must not outlive the repo (see
             // clear_csharp_index_state): without this, an Error entry frozen
             // from a lost double-open race renders red forever.
             self.clear_csharp_index_state(alias);
+            let mut had_stores = false;
             match self.repos.remove(alias) {
                 Some((_, RepoState::Write { cancel_token, .. })) => {
                     cancel_token.cancel();
+                    had_stores = true;
                     self.last_access.remove(alias);
                     info!("🕐 Evicted idle repo '{}' (FSW stopped, DB closed)", alias);
-                    self.warn_if_still_held(alias);
                 }
                 Some((_, RepoState::Warm { .. } | RepoState::Readonly { .. })) => {
+                    had_stores = true;
                     self.last_access.remove(alias);
                     info!("🕐 Evicted idle repo '{}' (DB closed)", alias);
                 }
@@ -5116,6 +5491,17 @@ impl ServeState {
                 None => {
                     self.last_access.remove(alias);
                 }
+            }
+            // Join the cancelled FSW task (no-op when there is none) instead
+            // of detaching it: a query racing the detached drain cold-opened
+            // the repo while the task still held the LMDB env, tripped the
+            // double-open guard and cached Conflicted — every later retry
+            // failed while the holder lived (2026-12-08 opencode incident,
+            // repo rendered ✗ error until serve restarted). The join is
+            // bounded, so a stuck task still detaches.
+            self.await_fsw_shutdown(alias).await;
+            if had_stores {
+                self.warn_evicted_env_survivors(alias);
             }
         }
 
@@ -5127,6 +5513,75 @@ impl ServeState {
             );
         }
         to_evict
+    }
+
+    /// Recover repos that were opened readonly by the lock-contention fallback
+    /// (`try_open_stores` write-open failure) rather than by config: once the
+    /// external writer lock is released, drop the cached readonly stores so
+    /// the next query reopens in write mode. Without this, a repo that lost
+    /// the startup open race stays readonly for the whole serve lifetime
+    /// whenever it is queried often enough to never go idle — the idle reaper
+    /// is the only other path that drops the cached readonly entry.
+    ///
+    /// Config-forced readonly repos are never touched. The probe is the
+    /// `.writer.lock` flock check (`is_database_locked`) — no LMDB open; if a
+    /// non-codesearch holder keeps the LMDB files locked anyway, the next
+    /// open simply falls back to readonly again.
+    ///
+    /// Returns the recovered aliases.
+    pub(crate) fn recover_readonly_fallbacks(&self) -> Vec<String> {
+        // Snapshot first: removing entries during iteration deadlocks a
+        // DashMap shard (same rule as evict_idle_repos).
+        let readonly_aliases: Vec<String> = self
+            .repos
+            .iter()
+            .filter_map(|entry| {
+                matches!(entry.value(), RepoState::Readonly { .. }).then(|| entry.key().clone())
+            })
+            .collect();
+        if readonly_aliases.is_empty() {
+            return Vec::new();
+        }
+
+        let candidates: Vec<(String, std::path::PathBuf)> = {
+            let config = match self.config.read() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("Config lock poisoned: {}", e);
+                    return Vec::new();
+                }
+            };
+            readonly_aliases
+                .into_iter()
+                .filter(|alias| config.repo_read_only.get(alias) != Some(&true))
+                .filter_map(|alias| config.resolve(&alias).map(|p| (alias, p.join(DB_DIR_NAME))))
+                .collect()
+        };
+
+        let mut recovered = Vec::new();
+        for (alias, db_path) in candidates {
+            if codesearch_core::index::is_database_locked(&db_path) {
+                continue;
+            }
+            // Match the removed value like the idle reaper: an external
+            // remover (reload_if_changed, remove_repo, compact) may have
+            // dropped the alias inside the snapshot window and a concurrent
+            // cold open may have inserted a live Write entry — that entry
+            // owns the writer lock and a running FSW task and must be left
+            // untouched (dropping it would leak the FSW task and strand its
+            // writer lock, making the repo permanently readonly).
+            if let Some((_, RepoState::Readonly { .. })) = self.repos.remove(&alias) {
+                self.fsw_tasks.remove(&alias); // no-op for Readonly, mirrors the reaper
+                self.clear_csharp_index_state(&alias);
+                self.last_access.remove(&alias);
+                info!(
+                    "🔓 Repo '{}' was opened readonly only because its write lock was held at the time; the lock is free now — dropping the readonly stores so the next query reopens in write mode",
+                    alias
+                );
+                recovered.push(alias);
+            }
+        }
+        recovered
     }
 }
 
@@ -5363,6 +5818,27 @@ fn indexing_answer(
     })
 }
 
+/// The `indexing_progress` JSON object for a live pass, `None` when no pass
+/// runs. The key is OMITTED rather than nulled so "absent = idle" holds for
+/// presence-checking consumers; both wire surfaces share this builder so
+/// their wire format cannot drift.
+fn indexing_progress_json(
+    state: &ServeState,
+    config: &ReposConfig,
+    alias: &str,
+) -> Option<serde_json::Value> {
+    state.indexing_progress_from(config, alias).map(|p| {
+        json!({
+            "phase": p.phase,
+            "files_done": p.files_done,
+            "files_total": p.files_total,
+            "files_percent": p.files_percent(),
+            "chunks_done": p.chunks_done,
+            "elapsed_secs": p.elapsed_secs,
+        })
+    })
+}
+
 /// Status handler: GET /status
 ///
 /// Answers from the precomputed [`status_snapshot::StatusSnapshot`] — the
@@ -5399,6 +5875,9 @@ async fn status_handler(
         Ok(c) => c.worktree_family_map(),
         Err(_) => std::collections::HashMap::new(),
     };
+    // One config snapshot for the whole answer: live indexing progress is
+    // resolved per repo from it (a DashMap probe per entry, no store locks).
+    let config = state.config_snapshot();
     let repo_json: Vec<serde_json::Value> = snap
         .repos
         .iter()
@@ -5441,11 +5920,31 @@ async fn status_handler(
                 "csharp_index": csharp_str,
                 "csharp_error": info.csharp_error,
                 "typescript_index": ts_str,
+                "cold_opens": info.cold_opens,
             });
+            // Tripwire fields (todo #317): omitted (not null) until there is
+            // something to show — find_impact latency after the first call,
+            // graph state after the first cold open.
+            if let Some(fi) = &info.find_impact {
+                entry["find_impact"] = json!({
+                    "calls": fi.calls,
+                    "slow_calls": fi.slow_calls,
+                    "last_ms": fi.last_ms,
+                    "max_ms": fi.max_ms,
+                });
+            }
+            if let Some(dirty) = info.graph_needs_build {
+                entry["graph_needs_build"] = json!(dirty);
+            }
             // Flat annotation, inserted conditionally: `json!` would render a
             // missing main as an explicit `null`.
             if let Some(main) = worktree_of.get(alias.as_str()) {
                 entry["worktree_of"] = json!(main);
+            }
+            // Live indexing counters, only while a pass is actually running —
+            // the key is omitted (not null) when idle.
+            if let Some(progress) = indexing_progress_json(&state, &config, alias) {
+                entry["indexing_progress"] = progress;
             }
             entry
         })
@@ -5547,6 +6046,75 @@ async fn remotes_handler() -> AxumJson<serde_json::Value> {
 ///
 /// Returns live index stats for a single repo, mirroring the TUI info overlay
 /// (`tui::build_info_overlay`). Used by the remote TUI's `i` key.
+/// Request body for `POST /repos/{alias}/scip-coverage`.
+#[derive(serde::Deserialize)]
+struct ScipCoverageRequest {
+    files: Vec<String>,
+}
+
+/// `POST /repos/{alias}/scip-coverage` — which registered SCIP languages
+/// have each requested file in their coverage table. Read-only (LMDB reads
+/// only), so like /info and /doctor it is NOT in require_admin_auth's
+/// management set. A consumer grading impact uses this to tell "the index
+/// never saw this file" apart from "the index saw it and found no callers" —
+/// an uncovered file must grade unknown, never a proven zero.
+async fn scip_coverage_handler(
+    axum::extract::Path(alias): axum::extract::Path<String>,
+    axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
+    axum::extract::Json(body): axum::extract::Json<ScipCoverageRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+
+    let config = state.config_snapshot();
+    let Some(project_path) = config.resolve(&alias) else {
+        return (
+            StatusCode::NOT_FOUND,
+            AxumJson(json!({
+                "error": format!("unknown repo alias: {}", alias),
+                "status": "error",
+            })),
+        )
+            .into_response();
+    };
+    let db_path = project_path.join(DB_DIR_NAME);
+    let files = body.files;
+    let files_for_rows = files.clone();
+    match tokio::task::spawn_blocking(move || {
+        codesearch_core::symbols::scip_coverage(&db_path, &files)
+    })
+    .await
+    {
+        Ok(Ok(coverage)) => {
+            let rows: Vec<serde_json::Value> = files_for_rows
+                .iter()
+                .zip(&coverage)
+                .map(|(file, covered_by)| json!({ "file": file, "covered_by": covered_by }))
+                .collect();
+            (
+                StatusCode::OK,
+                AxumJson(json!({ "status": "ok", "coverage": rows })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            AxumJson(json!({
+                "error": format!("coverage read failed: {e:#}"),
+                "status": "error",
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            AxumJson(json!({
+                "error": format!("coverage task failed: {e}"),
+                "status": "error",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn info_handler(
     axum::extract::Path(alias): axum::extract::Path<String>,
     axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
@@ -5640,7 +6208,7 @@ async fn info_handler(
     // symbol index from an absent/stale/degraded one before trusting it.
     let symbol_index = state.collect_symbol_index_status(&project_path, &db_path);
 
-    AxumJson(json!({
+    let mut response = json!({
         "path": db_path.display().to_string(),
         "chunks": chunks,
         "files": files,
@@ -5669,8 +6237,13 @@ async fn info_handler(
         // read-only serve replica can never build the graph itself.
         // `null` = repo not currently open, so the graph state is unknown.
         "indexed": indexed,
-    }))
-    .into_response()
+    });
+    // Live indexing counters from the in-process registry — the key is
+    // omitted (not null) while no pass runs, matching /status.
+    if let Some(progress) = indexing_progress_json(&state, &config, &alias) {
+        response["indexing_progress"] = progress;
+    }
+    AxumJson(response).into_response()
 }
 
 /// Doctor handler: POST /repos/{alias}/doctor
@@ -6099,7 +6672,7 @@ async fn reload_handler(
     }
 
     match state.reload_if_changed() {
-        Ok(()) => (
+        Ok(_) => (
             StatusCode::OK,
             axum::response::Json(json!({"status": "reloaded"})),
         ),
@@ -7181,9 +7754,17 @@ async fn add_repo_handler(
         // cancellation-aware: a repo removed while queued behind another build
         // must not keep its stores (and a queue position) parked.
         if !adopt_existing {
-            let _job_permit = match stores.acquire_job_permit_or_cancel(&token_for_task).await {
-                JobAcquire::Ready(permit) => permit,
-                JobAcquire::Cancelled => {
+            // Publish the queue wait (same helper as every manager path) so
+            // the TUI/`index status` show "waiting", not an active indexer.
+            let _job_permit = match IndexManager::acquire_job_permit_publishing_queue(
+                &stores,
+                &db_path,
+                &token_for_task,
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(_) => {
                     state_bg.end_indexing(&alias_bg, IndexingOwner::Reindex);
                     return;
                 }
@@ -7302,8 +7883,17 @@ pub(crate) struct RepoRemovalOutcome {
 /// and deletes the database directory. Returns 200 on success (status is
 /// `"removed"` when the DB was deleted, `"removed_db_locked"` when the LMDB
 /// dir is still locked on disk — see BUG2).
+///
+/// `?keep_config=true` skips the unregister step (files deleted, handles
+/// released, registration kept) — the CLI's `--keep-config` delegation.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct RemoveRepoParams {
+    keep_config: Option<bool>,
+}
+
 async fn remove_repo_handler(
     axum::extract::Path(alias): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<RemoveRepoParams>,
     axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
 ) -> (
     axum::http::StatusCode,
@@ -7311,7 +7901,15 @@ async fn remove_repo_handler(
 ) {
     use axum::http::StatusCode;
 
-    match state.remove_repo(&alias).await {
+    let keep_config = params.keep_config.unwrap_or(false);
+    match state
+        .remove_repo_with_budget(
+            &alias,
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            keep_config,
+        )
+        .await
+    {
         Ok(outcome) => {
             // BUG2: report the real DB-delete outcome instead of always
             // claiming "DB deleted". When the LMDB dir is still locked on disk
@@ -7319,21 +7917,31 @@ async fn remove_repo_handler(
             // still functionally removed (config unregistered, evicted from
             // memory) but we say so honestly with a distinct status + reason.
             // Audit: middleware logs caller+status, this records the outcome.
-            tracing::info!(target: "audit", "AUDIT remove alias='{}' db_deleted={}", alias, outcome.db_deleted);
+            tracing::info!(target: "audit", "AUDIT remove alias='{}' db_deleted={} keep_config={}", alias, outcome.db_deleted, keep_config);
+            // Mode-aware wording: keep_config deliberately keeps the
+            // registration, so "unregistered" would be false in the body.
+            let reg_state = if keep_config {
+                "config entry preserved"
+            } else {
+                "unregistered"
+            };
             let (status, message) = if outcome.db_deleted {
                 (
                     "removed",
-                    "Repo removed: FSW stopped, evicted from memory, unregistered, DB deleted"
-                        .to_string(),
+                    format!(
+                        "Repo removed: FSW stopped, evicted from memory, {}, DB deleted",
+                        reg_state
+                    ),
                 )
             } else if let Some(quarantine) = &outcome.db_quarantined {
                 (
                     "removed_db_quarantined",
                     format!(
-                        "Repo removed: FSW stopped, evicted from memory, unregistered; \
+                        "Repo removed: FSW stopped, evicted from memory, {}; \
                          DB dir survived the delete budget and was quarantined to {} \
                          (a fresh registration builds from scratch; delete it manually \
                          when convenient)",
+                        reg_state,
                         quarantine.display()
                     ),
                 )
@@ -7341,8 +7949,9 @@ async fn remove_repo_handler(
                 (
                     "removed_db_locked",
                     format!(
-                        "Repo removed: FSW stopped, evicted from memory, unregistered; \
+                        "Repo removed: FSW stopped, evicted from memory, {}; \
                          DB delete failed (still on disk at {}): {}",
+                        reg_state,
                         outcome.db_path.display(),
                         outcome
                             .db_delete_error
@@ -7360,6 +7969,7 @@ async fn remove_repo_handler(
                     "db_deleted": outcome.db_deleted,
                     "db_delete_error": outcome.db_delete_error,
                     "db_quarantined": outcome.db_quarantined,
+                    "keep_config": keep_config,
                     "message": message,
                 })),
             )
@@ -8225,6 +8835,25 @@ pub async fn run_serve(
     // — it never polls a federated peer on a timer at all.
     let serve_state = Arc::new(ServeState::new(config, None).with_default_model(default_model));
 
+    // Interactive-job classifier (todo #317, defect E): a repo that served a
+    // real tool call within the window classifies its heavy jobs as
+    // interactive, admitting them on the gate's reserved slot instead of
+    // behind a warmup storm. Weak on purpose — the gate is owned by the
+    // state, so a strong reference would be a cycle.
+    {
+        let weak = std::sync::Arc::downgrade(&serve_state);
+        serve_state
+            .job_gate
+            .set_interactive_oracle(std::sync::Arc::new(move |alias| {
+                weak.upgrade().is_some_and(|state| {
+                    state
+                        .last_tool_call
+                        .get(alias)
+                        .is_some_and(|e| e.value().1.elapsed() < crate::limits::INTERACTIVE_WINDOW)
+                })
+            }));
+    }
+
     // Backfill git identities for repos registered before identity capture
     // existed — awaited so the first status/TUI render already sees complete
     // worktree families (a few git spawns at most, only for missing entries).
@@ -8379,6 +9008,14 @@ pub async fn run_serve(
             axum::routing::post(compact_repo_handler),
         )
         .route("/repos/{alias}/info", axum::routing::get(info_handler))
+        // /scip-coverage is a POST but read-only (coverage-table lookups only),
+        // so like /info and /doctor it is NOT in require_admin_auth's
+        // management set — reachable without the admin key on localhost, and
+        // still protected by require_auth_for_network on network binds.
+        .route(
+            "/repos/{alias}/scip-coverage",
+            axum::routing::post(scip_coverage_handler),
+        )
         // /doctor is a POST but is intentionally read-only (diagnostics only, no
         // --fix path), so like /info and /status it is NOT in require_admin_auth's
         // management set — reachable without the admin key on localhost, and still
@@ -8454,6 +9091,10 @@ pub async fn run_serve(
     {
         let phase_state = serve_state.clone();
         let phase_cancel = cancel_token.clone();
+        // Seed the persisted last-use map BEFORE the reaper's first tick can
+        // persist the still-empty in-memory one over it (see
+        // seed_access_times_from_disk).
+        serve_state.seed_access_times_from_disk();
         tokio::spawn(async move {
             // reconcile_all_paths spawns git subprocesses and traverses the
             // filesystem while holding the config RwLock write-guard.  Running
@@ -8484,12 +9125,7 @@ pub async fn run_serve(
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(interval) => {
-                        let evicted = reaper_state.evict_idle_repos();
-                        reaper_state.sweep_index_tasks();
-                        reaper_state.spawn_auto_compacts(&evicted).await;
-                        // Persist last-use times (unix-ms sidecar) so the next
-                        // boot's phase-1 warmup orders most-recently-used first.
-                        reaper_state.persist_access_times();
+                        reaper_state.reaper_sweep().await;
                         // Dashboard refresh handled by TUI auto-refresh (TTY) or not needed (non-TTY)
                     }
                     _ = reaper_cancel.cancelled() => {

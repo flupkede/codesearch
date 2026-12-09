@@ -211,6 +211,9 @@ Precedence, lowest to highest:
     "initialDelayMs": 60000,
     "maxBackoffMs": 900000,
     "reconnect": true,
+    // Minimum spacing between reloads triggered by a failed server status
+    // while the hub itself is healthy (recovery reloads are not throttled).
+    "reloadMinIntervalMs": 300000,
     // Opt-in: start a local serve hub when it is not running.
     "autoStart": false,
     "startCommand": "codesearch serve --quiet"
@@ -328,6 +331,13 @@ target. Quoted mentions (`echo "grep"`) are not invocations.
 The native `grep`/`glob` guards follow the same rule: a call carrying its own
 `path` is resolved from that path, so a Grep aimed into another indexed repo is
 denied by that repo's alias, and a path outside every index is allowed.
+
+**md/log exemption**: grep on `.md` and `.log` files is allowed outright in
+every mode — docs and logs are not code, so the index adds nothing there. The
+exemption applies when every file-reading target ends in `.md`/`.log`
+(case-insensitive): a shell grep's operands, a native Grep `path` pointing at
+a file, or a directory/cwd search narrowed by an `include`/`glob` filter of
+`*.md`/`*.log`. A mixed command (docs **and** code) stays guarded.
 
 Registration note: a registered PARENT directory that contains nested git
 repos (the "umbrella" shape) also triggers a scope line telling the model to
@@ -458,6 +468,13 @@ Both fail open when the hub is down or the directory is unregistered.
 [codesearch] hub unreachable at http://127.0.0.1:39725/mcp: fetch failed
 [codesearch] asked OpenCode to reload MCP servers
 ```
+
+The reload also fires when the hub is back but the MCP client is not: the
+host never retries after a transport error, so on recovery — and whenever
+`ctx.mcp.list()` reports the server `failed` while `/healthz` is green —
+the plugin reloads (rate-limited by `reloadMinIntervalMs`). Both reload
+paths are gated by `health.reconnect`; with it off the plugin never
+reloads and never warns.
 
 With `health.autoStart: true` the plugin starts the hub and logs when it comes
 back; the scope block tells the model grep is acceptable until then.

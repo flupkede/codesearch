@@ -174,9 +174,12 @@ codesearch index /path/to/my-project
 
 # Full rebuild
 codesearch index /path/to/my-project --force
+
+# Live indexing progress for a registered repo (from the running serve)
+codesearch index status my-project
 ```
 
-`codesearch index add` is intended to be run from inside the repo you want to register — pass the path explicitly if launched from elsewhere. First-time indexing takes 2–5 minutes; subsequent runs are incremental (10–30s) and branch switches re-index automatically. Use `codesearch index list/rm/prune` to manage registrations (see [Serve Mode](#serve-mode-multi-repo)).
+`codesearch index add` is intended to be run from inside the repo you want to register — pass the path explicitly if launched from elsewhere. First-time indexing takes 2–5 minutes; subsequent runs are incremental (10–30s) and branch switches re-index automatically. Use `codesearch index list/rm/prune` to manage registrations (see [Serve Mode](#serve-mode-multi-repo)). `codesearch index status <alias>` shows live progress (phase, files X/Y with %, embedded chunks) from the running serve, or on-disk totals plus the lock state when it is down.
 
 ### Embedding model
 
@@ -254,6 +257,30 @@ whose `metadata.json` records no model (a legacy index built before the
 recording contract) is queried with the built-in 384-dim default rather than the
 serve default, and the search response carries a warning naming the assumed model
 and the re-index command.
+
+### GPU embedding (experimental)
+
+Local ONNX embedding inference runs on the DirectML execution provider
+(Windows, any DX12 adapter) by default, with CPU fallback when the provider
+is unavailable; set `CODESEARCH_DEVICE=cpu` to opt out (`gpu` warns instead
+of falling back silently when the build has no GPU provider). Deployed
+builds need `DirectML.dll` next to the binary — the deploy script copies
+executables only.
+
+On GPU the mini-batch is bounded twice: statically at 128, and dynamically by
+the batch's longest text (`batch ≤ 64 × (512/est_tokens)²`, ~4 chars per
+token). DirectML collapses when a batch's fp32 attention footprint
+(batch × seq²) exceeds free VRAM: D3D12 falls back to system-memory heaps and
+executes over PCIe. Measured on a hybrid laptop: 128 × seq 512 took 31.9 s
+per batch on GPU vs 6.5 s on CPU, while 32 × seq 512 ran 3.4 s vs 13.4 s —
+below the VRAM limit the GPU is ~4x faster per chunk with near-zero CPU.
+With the guard, back-to-back index runs of 10,562 chunks measured a
+consistent 11-18% less CPU time (218-235 vs 263-267 CPU-s — the offload
+goal); wall time stayed within run-to-run noise on a machine in active use.
+The default DirectML device 0 (integrated GPU on hybrid laptops) measured
+better than forcing the discrete adapter, which pays PCIe for every spill
+plus wake-up and session compile. An explicit `CODESEARCH_BATCH_SIZE` still
+wins over the static cap; the longest-text guard always applies.
 
 ## MCP Configuration
 
@@ -359,7 +386,7 @@ codesearch hooks claude install            # preferred — self-contained, all p
 codesearch hooks claude install --project  # project scope (./.claude)
 ```
 
-The native command embeds the hook scripts in the binary (no source tree needed) and merges the registrations into `settings.json`. The equivalent from-source installers still live in [`integrations/claude-code/`](integrations/claude-code/) (`install.ps1` / `install.sh`) if you'd rather run them directly.
+The native command merges the registrations into `settings.json` — the guards are the binary's own subcommands, no source tree or copied files needed.
 
 **OpenCode** gets the same structural treatment through the OpenCode v2 plugin in [`integrations/opencode/`](integrations/opencode/README.md): it resolves the session directory to an indexed project, injects scope-aware guidance once per session, rescues empty greps with index hits, optionally prunes or blocks `grep`/`glob`, keeps the serve hub healthy (with optional auto-start), and adds `/codesearch*` commands, a `codesearch_scope` tool, a skill and compaction assistance. Install by copying `codesearch.ts` into `~/.config/opencode/plugins/` — see the [integration README](integrations/opencode/README.md).
 
@@ -456,6 +483,10 @@ A call that stays undecided returns a `retry_with` array: one entry per candidat
 
 > **Note:** SCIP precision requires the `-with-csharp` release variant (or a separately installed `scip-csharp` helper) for C#, and `npx` (with `scip-typescript`, fetched on first use) on the host's PATH for TypeScript. Without a backend for a language, `find_impact` returns a clear message — use `find kind="usages"` as the lexical fallback. See [C# Semantic Search](#c-semantic-search).
 
+**TypeScript dependency auto-install.** `scip-typescript` drives `tsc`, so a repo without installed dependencies can never build a symbol index. When a TS rebuild starts and `node_modules` is missing or older than the lockfile, the adapter runs the lockfile-matched install itself: `bun install --frozen-lockfile` (`bun.lock`/`bun.lockb`), `pnpm install --frozen-lockfile` (`pnpm-lock.yaml`), `npm ci` (`package-lock.json`). One attempt per rebuild — no retry loop; a failure leaves the previous index in place and surfaces as an index warning (`install-pending` while the install runs), never a hard error. Repos without a recognized lockfile are never auto-installed. Postinstall scripts run (no `--ignore-scripts`): esbuild-class packages need them to place their native binary, and without it `tsc` cannot run — treat the committed lockfile as the supply-chain boundary.
+
+**Selective TypeScript indexing.** A repo-root `tsconfig.scip.json` (machine-local; keep it out of version control in your own repos) overrides the root `tsconfig.json` for the SCIP run. `tsc` follows imports, so a narrow `include` still pulls the transitive closure of what you point it at.
+
 On a running `codesearch serve` the same lookup is available over plain REST — `POST /find-impact` with the identical request body, no MCP session required (same auth class as the other read-only REST endpoints).
 
 ### `status` — Index Info
@@ -484,7 +515,7 @@ This starts a background HTTP server with:
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` | Navigate repo list |
-| `i` | Show info overlay (chunks, files, model, DB size) |
+| `i` | Show info overlay (chunks, files, model, DB size; live indexing progress while a pass runs) |
 | `d` | Run doctor diagnostics on selected repo |
 | `n` | Force reindex selected repo |
 | `c` | Compact selected repo's LMDB index (frees dead pages; see `codesearch index compact`) |
@@ -721,7 +752,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_MODEL_LOAD_TIMEOUT_SECS` | Bound on a cold-cache embedding-model load (default: 600). On expiry the loader fails fast with a hint to pre-populate the cache via `codesearch setup`; search itself only uses models already loaded or provably on disk |
 | `CODESEARCH_CACHE_MAX_MEMORY` | Embedding cache MB (default: 500) |
 | `CODESEARCH_MAX_LMDB_MAP_SIZE_MB` | Hard cap (MB) for LMDB auto-resize on `MDB_MAP_FULL`, applied to both the vector store and the persistent embedding cache (default: 16384 = 16GB; clamped to at least 1024). Raise this for very large corpora (millions of chunks) that legitimately exceed the default cap — see #189. |
-| `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size |
+| `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size (minimum 16; smaller or invalid values fall back to the adaptive default) |
 | `CODESEARCH_EMBED_PROVIDER` | `fastembed` (default) or `openai`; one active strategy per process/install (`--embed-provider`) |
 | `CODESEARCH_EMBED_BASE_URL` | Explicit OpenAI-compatible API base URL, e.g. `http://localhost:4000/v1`; no default (`--embed-base-url`) |
 | `CODESEARCH_EMBED_API_KEY` | Optional bearer key for embedding requests; environment only, never persisted |
@@ -735,6 +766,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_INCREMENTAL_BATCH_SIZE` | Files read/chunked per incremental-refresh batch (default: 200) |
 | `CODESEARCH_INDEX_JOBS` | Max concurrent heavy repo jobs — refresh / reindex / HNSW build — in one serve process (default: 1; queries are never gated). See [Indexing limits](#indexing-limits) |
 | `CODESEARCH_EMBED_THREADS` | ONNX intra-op threads per embedding session (unset = ONNX default, all cores) |
+| `CODESEARCH_DEVICE` | `auto` (default: GPU with CPU fallback), `cpu`, or `gpu` — see [GPU embedding](#gpu-embedding-experimental) |
 | `CODESEARCH_EMBED_PAUSE_MS` | Pause (ms) between background embedding mini-batches, a duty cycle for shared machines (default: 0) |
 | `CODESEARCH_MIN_FREE_MB` | Free-memory floor (MB) a heavy job waits for (max 30 s, then proceeds with a warning) before starting (default: 0 = disabled) |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | Hard cap on chunks held in memory per refresh batch; splits the batch early (default: 0 = disabled) |
@@ -757,12 +789,16 @@ them without editing anything:
 
 | Knob | Default | Effect |
 |------|---------|--------|
-| `CODESEARCH_INDEX_JOBS` | `1` | Max repos doing a refresh / reindex / HNSW build at once. Queries never take this slot. |
+| `CODESEARCH_INDEX_JOBS` | `2` | Max repos doing a background refresh / reindex / HNSW build at once. A repo queried in the last 5 minutes gets one reserved extra slot on top, so it never queues behind a warmup storm. Queries never take these slots. |
 | `CODESEARCH_EMBED_THREADS` | unset (all cores) | ONNX intra-op threads per embedding session. |
 | `CODESEARCH_INCREMENTAL_BATCH_SIZE` | `200` | Files read/chunked per refresh batch. |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | `0` (off) | Split a batch early once it reaches this many chunks (a few huge files can produce more memory than many small ones). |
 | `CODESEARCH_EMBED_PAUSE_MS` | `0` | Sleep this long between background embedding mini-batches (duty cycle). |
 | `CODESEARCH_MIN_FREE_MB` | `0` (off) | A job waits (bounded to 30 s, then proceeds with a warning) until this much memory is free. |
+| `CODESEARCH_ONNX_ARENA` | off | ONNX arena allocator for inference; `1`/`on` re-enables it (it never returns memory to the OS — ~2 GB while indexing). |
+| `CODESEARCH_EMBED_UNLOAD_IDLE_SECS` | `1800` (0 = never) | Idle time before `serve` unloads an embedding model; the next query reloads it. |
+| `CODESEARCH_FTS_WRITER_MB` | `50` (min 15) | FTS writer heap per thread; lowering it trades writer RAM for more, smaller segments. |
+| `CODESEARCH_FTS_MAX_SEGMENTS` | `8` (0 = off) | Segment count past which a commit compacts the FTS index down to one segment. |
 
 `codesearch serve` also accepts `--index-jobs`, `--embed-threads`,
 `--embed-pause-ms` and `--min-free-mb`, which set the corresponding variable

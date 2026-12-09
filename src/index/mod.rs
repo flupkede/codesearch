@@ -32,6 +32,9 @@ pub use build_log::BuildLog;
 mod key_migration;
 pub(crate) use key_migration::repair_legacy_index;
 
+/// Live indexing-progress registry (serve-state only; see module docs).
+pub mod progress;
+
 /// Ensure the HNSW vector index is built if it was never built in a previous
 /// (possibly cancelled) run.
 ///
@@ -1573,29 +1576,54 @@ pub async fn clear(path: Option<PathBuf>, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// Chunk/file counts recorded in an index's `metadata.json`.
+///
+/// `update_metadata_stats` writes these on every index run and incremental
+/// refresh precisely so callers can report counts without opening LMDB — a
+/// full `stats()` scan deserializes every chunk record and takes minutes on
+/// multi-GB stores.
+fn read_recorded_stats(db_path: &Path) -> Option<(usize, usize)> {
+    let contents = std::fs::read_to_string(db_path.join("metadata.json")).ok()?;
+    let json = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
+    let total_chunks = json.get("total_chunks")?.as_u64()? as usize;
+    let total_files = json.get("total_files")?.as_u64()? as usize;
+    // Recorded 0 chunks is the clobbered-stats state core's
+    // read_metadata_stats_recorded documents (core/src/mcp/responses.rs) —
+    // return None so the caller re-derives the live count instead of printing
+    // "0 chunks in 0 files" until the next index run.
+    if total_chunks == 0 {
+        return None;
+    }
+    Some((total_chunks, total_files))
+}
+
+/// One repo's stats line: recorded counts when metadata.json carries them
+/// (no LMDB open at all), otherwise a read-only store open — listing never
+/// takes LMDB write transactions against a live serve; the full scan in
+/// `stats()` remains the price of counting unique files on legacy stores.
+fn repo_stats_line(db_path: &Path) -> String {
+    if let Some((total_chunks, total_files)) = read_recorded_stats(db_path) {
+        return format!("      {} chunks in {} files", total_chunks, total_files);
+    }
+    match VectorStore::open_readonly(db_path, recorded_dimensions(db_path)) {
+        Ok(store) => match store.stats() {
+            Ok(stats) => {
+                format!(
+                    "      {} chunks in {} files",
+                    stats.total_chunks, stats.total_files
+                )
+            }
+            Err(_) => format!("      {}", "Could not load stats".dimmed()),
+        },
+        Err(_) => format!("      {}", "Could not open database".dimmed()),
+    }
+}
+
 /// Helper to print repository stats
 #[allow(dead_code)] // Used by list() function
 fn print_repo_stats(repo_path: &Path, db_path: &Path) -> Result<()> {
     println!("   📂 {}", repo_path.display());
-
-    // Try to load stats
-    match VectorStore::new(db_path, recorded_dimensions(db_path)) {
-        Ok(store) => match store.stats() {
-            Ok(stats) => {
-                println!(
-                    "      {} chunks in {} files",
-                    stats.total_chunks, stats.total_files
-                );
-            }
-            Err(_) => {
-                println!("      {}", "Could not load stats".dimmed());
-            }
-        },
-        Err(_) => {
-            println!("      {}", "Could not open database".dimmed());
-        }
-    }
-
+    println!("{}", repo_stats_line(db_path));
     Ok(())
 }
 
@@ -1962,48 +1990,54 @@ pub async fn remove_from_index(
     println!("{}", "=".repeat(60));
     println!("📂 Project: {}", canonical_path.display());
 
-    // Try delegating to a running serve instance first (unless --keep-config,
-    // which the serve endpoint doesn't support — serve always unregisters).
-    if !keep_config {
-        match try_delegate_rm_to_serve(&effective_path).await {
-            Ok(removed) => {
-                println!("\n{}", "✅ Delegated to running serve instance.".green());
-                println!("   Removed alias '{}'.", removed.alias);
+    // Delegate to a running serve instance first: it is the only path that
+    // releases the handles deterministically (FSW stop + bounded join evicts
+    // the LMDB mmap and the worktree watch handle before the DB delete), so
+    // --keep-config delegates too — serve skips just the unregister step.
+    // Only a serve that is not reachable falls through to the local path.
+    match try_delegate_rm_to_serve(&effective_path, keep_config).await {
+        Ok(removed) => {
+            println!("\n{}", "✅ Delegated to running serve instance.".green());
+            println!("   Removed alias '{}'.", removed.alias);
+            if keep_config {
+                println!("   FSW stopped, repo evicted from memory; repos.json entry preserved (--keep-config).");
+            } else {
                 println!("   FSW stopped, repo evicted from memory, unregistered from repos.json.");
-                if removed.db_deleted {
-                    println!("   Database files deleted.");
+            }
+            if removed.db_deleted {
+                println!("   Database files deleted.");
+            } else {
+                // Serve answered 200 but its DB dir survived the delete
+                // (`removed_db_locked`): report what actually happened —
+                // never claim a delete that did not occur. This stays Ok
+                // rather than Err because the removal itself succeeded (and
+                // without --keep-config serve has already unregistered the
+                // alias, so the leftover files are retryable — the next run
+                // skips delegation and finishes via the local file-delete
+                // path below).
+                let db_dir = removed.project_path.join(crate::constants::DB_DIR_NAME);
+                eprintln!(
+                    "⚠️ Database files could not be deleted and are still on disk at {}: {}",
+                    db_dir.display(),
+                    removed
+                        .db_delete_error
+                        .as_deref()
+                        .unwrap_or("unknown error")
+                );
+                if keep_config {
+                    eprintln!("The entry is preserved (--keep-config); re-run the same command to retry the file delete.");
                 } else {
-                    // Serve answered 200 but its DB dir survived the delete
-                    // (`removed_db_locked`): report what actually happened —
-                    // never claim a delete that did not occur. This stays Ok
-                    // rather than Err because serve has ALREADY unregistered
-                    // the alias: the Layer-1 local-path error text
-                    // ("repos.json was NOT modified") would be false here, and
-                    // the leftover files are retryable — with the alias gone
-                    // from repos.json the next run skips delegation and
-                    // finishes via the local file-delete path below.
-                    let db_dir = removed.project_path.join(crate::constants::DB_DIR_NAME);
-                    eprintln!(
-                        "⚠️ Database files could not be deleted and are still on disk at {}: {}",
-                        db_dir.display(),
-                        removed
-                            .db_delete_error
-                            .as_deref()
-                            .unwrap_or("unknown error")
-                    );
-                    eprintln!(
-                        "The alias is already unregistered; re-run the same command to retry the file delete."
-                    );
+                    eprintln!("The alias is already unregistered; re-run the same command to retry the file delete.");
                 }
-                if forget {
-                    record_tombstone(&removed.alias);
-                }
-                return Ok(());
             }
-            Err(reason) => {
-                // Serve not running or delegation failed — fall through to local operation.
-                tracing::debug!("remove_from_index: delegation skipped ({})", reason);
+            if forget {
+                record_tombstone(&removed.alias);
             }
+            return Ok(());
+        }
+        Err(reason) => {
+            // Serve not running or delegation failed — fall through to local operation.
+            tracing::debug!("remove_from_index: delegation skipped ({})", reason);
         }
     }
 
@@ -2186,6 +2220,233 @@ pub async fn list_index_status() -> Result<()> {
         println!("  Register with: codesearch index add");
     }
 
+    Ok(())
+}
+
+/// `codesearch index status <alias>`: live indexing progress from the running
+/// serve's in-process registry; without a reachable serve, the on-disk
+/// totals plus the writer-lock state. Progress exists only while a pass
+/// runs, so an absent key is the normal idle answer, not an error.
+/// What `index status` should render after consulting the serve.
+#[derive(Debug)]
+enum IndexStatusAnswer {
+    /// Serve answered and knows the alias: render this /status entry.
+    Live(serde_json::Value),
+    /// Serve unreachable or failed benignly: render on-disk state. The
+    /// option is a stderr note explaining why (None for a plain
+    /// connection failure — nothing to explain).
+    Local(Option<String>),
+}
+
+/// Ask the running serve what `index status` should show for `alias`.
+/// Decouples the dispatch decisions (serve-first, auth-abort, fallback)
+/// from the printing so tests can pin them without stdout capture.
+async fn fetch_index_status_answer(alias: &str) -> Result<IndexStatusAnswer> {
+    let base_url = crate::cli::serve_base_url();
+
+    // build_serve_client attaches the CODESEARCH_SERVE_API_KEY header when
+    // set — a network-bound serve rejects bare clients (issue #132).
+    let client =
+        build_serve_client(std::time::Duration::from_secs(5)).map_err(|e| anyhow::anyhow!(e))?;
+    let resp = client
+        .get(format!("{base_url}{}", crate::constants::STATUS_PATH))
+        .send()
+        .await;
+
+    match resp {
+        Ok(resp) if resp.status().is_success() => {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| anyhow::anyhow!("serve /status returned invalid JSON: {e}"))?;
+            let entry = body
+                .get("repos")
+                .and_then(|v| v.as_array())
+                .and_then(|repos| {
+                    repos
+                        .iter()
+                        .find(|r| r.get("alias").and_then(|a| a.as_str()) == Some(alias))
+                });
+            match entry {
+                Some(entry) => Ok(IndexStatusAnswer::Live(entry.clone())),
+                None => anyhow::bail!(
+                    "Unknown alias '{alias}' on serve at {base_url} — use `codesearch index list` to see registered repos"
+                ),
+            }
+        }
+        Ok(resp) => {
+            // A reachable serve that rejects us is NOT a fallback case: the
+            // local view would silently hide a running pass.
+            if let Some(hint) = auth_failure_hint(resp.status()) {
+                return Err(anyhow::anyhow!(hint));
+            }
+            Ok(IndexStatusAnswer::Local(Some(format!(
+                "serve returned {}",
+                resp.status()
+            ))))
+        }
+        // Serve down (refused/timeout): the on-disk view is the honest answer.
+        Err(_) => Ok(IndexStatusAnswer::Local(None)),
+    }
+}
+
+pub async fn index_status(alias: &str) -> Result<()> {
+    match fetch_index_status_answer(alias).await? {
+        IndexStatusAnswer::Live(entry) => print_index_status_entry(alias, &entry),
+        IndexStatusAnswer::Local(note) => {
+            if let Some(note) = &note {
+                eprintln!("{}", format!("⚠️  {note} — showing on-disk state").yellow());
+            }
+            print_local_index_status(alias, note.as_deref()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The live-indexing counters a /status entry carries, parsed from the
+/// untyped JSON. `None` when the entry has no `indexing_progress` key —
+/// the normal idle answer.
+struct StatusProgress {
+    phase: String,
+    files_done: u64,
+    files_total: u64,
+    files_percent: Option<u64>,
+    chunks_done: u64,
+    elapsed_secs: u64,
+}
+
+fn status_progress_fields(entry: &serde_json::Value) -> Option<StatusProgress> {
+    let p = entry.get("indexing_progress")?;
+    Some(StatusProgress {
+        phase: p
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("indexing")
+            .to_string(),
+        files_done: p.get("files_done").and_then(|v| v.as_u64()).unwrap_or(0),
+        files_total: p.get("files_total").and_then(|v| v.as_u64()).unwrap_or(0),
+        files_percent: p.get("files_percent").and_then(|v| v.as_u64()),
+        chunks_done: p.get("chunks_done").and_then(|v| v.as_u64()).unwrap_or(0),
+        elapsed_secs: p.get("elapsed_secs").and_then(|v| v.as_u64()).unwrap_or(0),
+    })
+}
+
+/// Render one /status repo entry: live counters while a pass runs, the
+/// repo's state label otherwise.
+fn print_index_status_entry(alias: &str, entry: &serde_json::Value) {
+    let status = entry
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    println!(
+        "{}",
+        format!("📊 Index status — {alias}").bright_cyan().bold()
+    );
+    match status_progress_fields(entry) {
+        Some(p) => {
+            let queued_phase =
+                crate::index::progress::phase_name(crate::index::progress::PHASE_QUEUED);
+            if p.phase == queued_phase {
+                // The pass is registered but parked on the heavy-job gate —
+                // the queue state, not an active indexer.
+                println!("  Status:     {}", "waiting".bright_yellow());
+                println!("  Queue:      waiting for a free indexing slot (CODESEARCH_INDEX_JOBS)");
+                println!(
+                    "  Queued for: {}",
+                    crate::output::format_elapsed_secs(p.elapsed_secs)
+                );
+                return;
+            }
+            let files_txt = if p.files_total > 0 {
+                format!("{}/{} files", p.files_done, p.files_total)
+            } else {
+                format!("{} files", p.files_done)
+            };
+            let pct_txt = p
+                .files_percent
+                .map(|pct| format!(" ({pct}%)"))
+                .unwrap_or_default();
+            println!("  Status:     {}", "indexing".bright_yellow());
+            println!("  Phase:      {}", p.phase);
+            println!("  Files:      {files_txt}{pct_txt}");
+            println!("  Embeddings: {} chunks embedded", p.chunks_done);
+            println!(
+                "  Elapsed:    {}",
+                crate::output::format_elapsed_secs(p.elapsed_secs)
+            );
+        }
+        None => {
+            println!("  Status:     {status}");
+            println!("  No indexing pass running.");
+            println!("  Start one with `codesearch index reindex {alias}` and rerun to watch live progress.");
+        }
+    }
+}
+
+/// Serve-less fallback for `index status`: what metadata.json knows plus the
+/// writer-lock state. Deliberately opens no LMDB handle — the lock probe is
+/// a file-lock try, so this cannot contend with a live writer. `serve_note`
+/// explains why the serve path was not taken ("serve returned 503"); None
+/// means the serve is simply not running.
+async fn print_local_index_status(alias: &str, serve_note: Option<&str>) -> Result<()> {
+    let config = crate::db_discovery::repos::ReposConfig::load().unwrap_or_default();
+    let Some(project_path) = config.resolve(alias) else {
+        anyhow::bail!(
+            "Unknown alias '{alias}' — use `codesearch index list` to see registered repos"
+        );
+    };
+    let db_path = project_path.join(crate::constants::DB_DIR_NAME);
+
+    let reason = serve_note.unwrap_or("serve not running");
+    println!(
+        "{}",
+        format!("📊 Index status — {alias} ({reason})")
+            .bright_cyan()
+            .bold()
+    );
+    if !db_path.exists() {
+        println!("  No index database at {}", db_path.display());
+        println!("  Index it with: codesearch index add");
+        return Ok(());
+    }
+
+    let mut chunks = 0u64;
+    let mut files = 0u64;
+    let mut model = String::from("unknown");
+    if let Ok(content) = std::fs::read_to_string(db_path.join("metadata.json")) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+            model = json
+                .get("model_short_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            chunks = json
+                .get("total_chunks")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            files = json
+                .get("total_files")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+        }
+    }
+    let locked = codesearch_core::index::is_database_locked(&db_path);
+    println!("  Chunks:     {chunks}");
+    println!("  Files:      {files}");
+    println!("  Model:      {model}");
+    println!(
+        "  Lock:       {}",
+        if locked {
+            "held (an indexing pass or writer is active)"
+        } else {
+            "free"
+        }
+    );
+    if serve_note.is_some() {
+        println!("  Live progress will reappear once the serve answers normally.");
+    } else {
+        println!("  Live progress is only visible while `codesearch serve` runs.");
+    }
     Ok(())
 }
 #[allow(dead_code)]
@@ -2771,6 +3032,7 @@ pub(crate) struct ServeRemoval {
 /// Returns `Err(reason)` with a human-readable reason if delegation failed.
 pub(crate) async fn try_delegate_rm_to_serve(
     path: &Option<PathBuf>,
+    keep_config: bool,
 ) -> std::result::Result<ServeRemoval, String> {
     use crate::constants::{resolve_serve_host, DEFAULT_SERVE_PORT, SERVE_PORT_ENV};
 
@@ -2855,7 +3117,12 @@ pub(crate) async fn try_delegate_rm_to_serve(
             + crate::constants::RM_DELEGATE_DELETE_MARGIN_SECS,
     ))?;
     let delete_resp = delete_client
-        .delete(format!("{}/repos/{}", base_url, alias))
+        .delete(format!(
+            "{}/repos/{}{}",
+            base_url,
+            alias,
+            if keep_config { "?keep_config=true" } else { "" }
+        ))
         .send()
         .await
         .map_err(|e| format!("delete failed: {}", e))?;
@@ -3627,7 +3894,7 @@ mod remove_order_tests {
         let _env = seed_repos_config(tmp.path(), &proj, port);
         let _canary = global_config_canary();
 
-        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()))
+        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()), false)
             .await
             .expect("delegation must succeed against a 200-answering serve");
 
@@ -3706,7 +3973,7 @@ mod remove_order_tests {
         let _env = seed_repos_config(tmp.path(), &proj, port);
         let _canary = global_config_canary();
 
-        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()))
+        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()), false)
             .await
             .expect("the DELETE must outlive a slow serve removal, not time out at 3 s");
 
@@ -3716,6 +3983,98 @@ mod remove_order_tests {
             "the slow-but-successful outcome must be carried"
         );
         assert_global_config_unchanged(_canary);
+    }
+
+    /// `--keep-config` must delegate too: the DELETE carries
+    /// `?keep_config=true` and serve skips only the unregister step. Before
+    /// this the CLI skipped delegation for `--keep-config` entirely and fell
+    /// back to its local path, which cannot release serve's LMDB mmap or FSW
+    /// watch handle — the worktree stayed undeletable until the idle
+    /// eviction (2026-12-08 worktree-cleanup pattern).
+    #[tokio::test]
+    #[serial]
+    async fn delegated_rm_keep_config_sends_the_query_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = make_proj(tmp.path(), "kcfg");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_h = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "codesearch_server": true }))
+                }),
+            )
+            .route(
+                "/repos/{alias}",
+                axum::routing::delete(move |uri: axum::http::Uri| async move {
+                    *seen_h.lock().unwrap() = uri.query().unwrap_or("").to_string();
+                    axum::Json(serde_json::json!({
+                        "status": "removed",
+                        "alias": "kcfg",
+                        "db_deleted": true,
+                        "db_delete_error": serde_json::Value::Null,
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        // Bounded readiness wait (same pattern as the serve e2e test — take
+        // `.port()`, never the SocketAddr, or URLs silently degrade).
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let _env = seed_repos_config(tmp.path(), &proj, port);
+        let _canary = global_config_canary();
+
+        let removed = super::try_delegate_rm_to_serve(&Some(proj.clone()), true)
+            .await
+            .expect("delegation must succeed with keep_config");
+        assert!(
+            removed.db_deleted,
+            "keep_config delegation must still delete the DB files"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_str(),
+            "keep_config=true",
+            "the DELETE must carry the keep_config flag for serve to skip the unregister"
+        );
+
+        // Control: a plain rm sends no query string.
+        *seen.lock().unwrap() = String::new();
+        let _ = super::try_delegate_rm_to_serve(&Some(proj.clone()), false)
+            .await
+            .expect("delegation must succeed without keep_config");
+        assert_eq!(
+            seen.lock().unwrap().as_str(),
+            "",
+            "a plain rm must not send a keep_config query string"
+        );
+
+        // Gate proof: `remove_from_index` itself must ATTEMPT delegation for
+        // --keep-config (the DELETE below only happens when the gate lets
+        // keep_config through; the old gate skipped it and fell back to the
+        // local path, leaving serve's handles in place).
+        *seen.lock().unwrap() = String::new();
+        super::remove_from_index(Some(proj.clone()), true, false)
+            .await
+            .expect("remove_from_index with keep_config must delegate");
+        assert_eq!(
+            seen.lock().unwrap().as_str(),
+            "keep_config=true",
+            "remove_from_index must delegate --keep-config to serve with the flag"
+        );
     }
 
     // --- --global store root: CODESEARCH_HOME-aware, collision-proof slugs ----
@@ -3887,6 +4246,70 @@ mod index_model_resolution_tests {
     }
 
     #[test]
+    fn read_recorded_stats_parses_metadata_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".codesearch.db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            db.join("metadata.json"),
+            r#"{"total_chunks":41121,"total_files":3175,"dimensions":384}"#,
+        )
+        .unwrap();
+        assert_eq!(read_recorded_stats(&db), Some((41121, 3175)));
+    }
+
+    #[test]
+    fn read_recorded_stats_none_without_counts() {
+        // No metadata at all, and metadata missing the keys: both None so
+        // callers fall back to opening the store.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".codesearch.db");
+        assert_eq!(read_recorded_stats(&db), None);
+
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(db.join("metadata.json"), r#"{"dimensions":384}"#).unwrap();
+        assert_eq!(read_recorded_stats(&db), None);
+
+        // Clobbered stats (keys present, chunks 0): None, mirroring core's
+        // read_metadata_stats_recorded, so the live count is re-derived.
+        std::fs::write(
+            db.join("metadata.json"),
+            r#"{"total_chunks":0,"total_files":0}"#,
+        )
+        .unwrap();
+        assert_eq!(read_recorded_stats(&db), None);
+    }
+
+    #[test]
+    fn repo_stats_line_prefers_recorded_stats_without_lmdb() {
+        // metadata.json with counts and NO LMDB files in the dir: the line
+        // must come from the recorded stats. If the early return were dropped,
+        // open_readonly would fail (no data.mdb) and the unavailable message
+        // would print instead — so this pins the short-circuit itself.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".codesearch.db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            db.join("metadata.json"),
+            r#"{"total_chunks":41121,"total_files":3175}"#,
+        )
+        .unwrap();
+        let line = repo_stats_line(&db);
+        assert!(
+            line.contains("41121 chunks in 3175 files"),
+            "line: {}",
+            line
+        );
+    }
+
+    #[test]
+    fn repo_stats_line_reports_unavailable_without_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = repo_stats_line(&dir.path().join(".codesearch.db"));
+        assert!(line.contains("Could not open database"), "line: {}", line);
+    }
+
+    #[test]
     fn resolve_index_model_prefers_recorded_model_on_existing_index() {
         // The defect: a bare `codesearch index` on a gemma index picked the
         // default (384-dim MiniLM). The recorded model must win.
@@ -3973,5 +4396,158 @@ mod index_model_resolution_tests {
             resolve_index_model(&db, false, None).unwrap(),
             EmbeddingModel::default()
         );
+    }
+}
+
+/// Tests for the `index status` dispatch decisions (serve-first, auth
+/// abort, benign-failure fallback, unreachable fallback) and the
+/// untyped-JSON progress parse — the orchestration layer between the
+/// tested wire contract (serve tests) and the printers.
+#[cfg(test)]
+mod index_status_tests {
+    use super::{fetch_index_status_answer, status_progress_fields, IndexStatusAnswer};
+    use crate::testing::EnvRestore;
+    use serial_test::serial;
+    use std::time::Duration;
+
+    // Every test here is `#[serial]`: they repoint the process-global serve
+    // address (port + host env vars) the fetch reads.
+
+    fn serve_env_guard(port: u16) -> EnvRestore {
+        EnvRestore::set(&[
+            (crate::constants::SERVE_PORT_ENV, port.to_string().as_str()),
+            (crate::constants::SERVE_HOST_ENV, "127.0.0.1"),
+        ])
+    }
+
+    /// Bind an ephemeral serve answering GET /status with `status`/`body`.
+    async fn spawn_status_server(status: u16, body: serde_json::Value) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/status",
+                axum::routing::get(move || async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(body),
+                    )
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        port
+    }
+
+    /// Bind an ephemeral listener whose connections are accepted and closed
+    /// immediately (TCP RST) — the hermetic "serve is down" shape: the reset
+    /// surfaces as a non-timeout connect error, classified as unreachable.
+    async fn spawn_reset_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        port
+    }
+
+    fn live_body() -> serde_json::Value {
+        serde_json::json!({
+            "repos": [{
+                "alias": "demo",
+                "status": "idle",
+                "indexing_progress": {
+                    "phase": "embedding",
+                    "files_done": 3,
+                    "files_total": 4,
+                    "files_percent": 75,
+                    "chunks_done": 42,
+                    "elapsed_secs": 65
+                }
+            }]
+        })
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn live_entry_from_a_healthy_serve_is_parsed() {
+        let port = spawn_status_server(200, live_body()).await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Live(entry) => {
+                let p = status_progress_fields(&entry).expect("progress present");
+                assert_eq!(p.phase, "embedding");
+                assert_eq!(p.files_done, 3);
+                assert_eq!(p.files_total, 4);
+                assert_eq!(p.files_percent, Some(75));
+                assert_eq!(p.chunks_done, 42);
+                assert_eq!(p.elapsed_secs, 65);
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
+    }
+
+    /// An entry without `indexing_progress` is the idle answer, not an error:
+    /// the parse must yield None so the renderer takes the idle branch.
+    #[tokio::test]
+    #[serial]
+    async fn idle_entry_parses_to_none() {
+        let body = serde_json::json!({"repos": [{"alias": "demo", "status": "idle"}]});
+        let port = spawn_status_server(200, body).await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Live(entry) => {
+                assert!(status_progress_fields(&entry).is_none());
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unknown_alias_on_a_healthy_serve_errors() {
+        let port = spawn_status_server(200, serde_json::json!({"repos": []})).await;
+        let _guard = serve_env_guard(port);
+        let err = fetch_index_status_answer("nope").await.unwrap_err();
+        assert!(err.to_string().contains("Unknown alias"), "{err}");
+    }
+
+    /// A reachable serve that rejects us is NOT a fallback case: the local
+    /// view would silently hide a running pass.
+    #[tokio::test]
+    #[serial]
+    async fn auth_rejection_aborts_instead_of_falling_back() {
+        let port = spawn_status_server(401, serde_json::json!({"error": "unauthorized"})).await;
+        let _guard = serve_env_guard(port);
+        let err = fetch_index_status_answer("demo").await.unwrap_err();
+        assert!(err.to_string().contains("401"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn benign_serve_failure_falls_back_with_a_note() {
+        let port = spawn_status_server(503, serde_json::json!({"error": "busy"})).await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Local(Some(note)) => assert!(note.contains("503"), "{note}"),
+            other => panic!("expected Local with note, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unreachable_serve_falls_back_without_a_note() {
+        let port = spawn_reset_server().await;
+        let _guard = serve_env_guard(port);
+        match fetch_index_status_answer("demo").await.unwrap() {
+            IndexStatusAnswer::Local(None) => {}
+            other => panic!("expected Local(None), got {other:?}"),
+        }
     }
 }

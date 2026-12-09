@@ -299,6 +299,29 @@ pub struct RemoteRepoInfo {
     pub db_size_human: String,
     #[serde(default)]
     pub model: String,
+    /// Live indexing counters from the peer's in-process registry; `None`
+    /// when the peer runs no indexing pass (or an older serve that does not
+    /// send the key at all).
+    #[serde(default)]
+    pub indexing_progress: Option<RemoteIndexingProgress>,
+}
+
+/// Live indexing counters as the peer's `/repos/{alias}/info` reports them.
+/// Every field defaults so an older/newer peer still parses.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RemoteIndexingProgress {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub files_done: usize,
+    #[serde(default)]
+    pub files_total: usize,
+    #[serde(default)]
+    pub files_percent: Option<u8>,
+    #[serde(default)]
+    pub chunks_done: usize,
+    #[serde(default)]
+    pub elapsed_secs: u64,
 }
 
 /// `POST /repos` success payload (HTTP 202).

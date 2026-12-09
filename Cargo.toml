@@ -1,6 +1,6 @@
 [package]
 name = "codesearch"
-version = "1.9.0"
+version = "1.9.8"
 edition = "2021"
 authors = ["codesearch contributors"]
 license = "Apache-2.0"
@@ -32,8 +32,8 @@ anyhow = { workspace = true }
 
 # File handling
 ignore = { workspace = true }
-notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
-notify-debouncer-full = "0.7"
+notify = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
+notify-debouncer-full = "0.8"
 
 # Search & Ranking — tantivy moved to codesearch-core with fts/
 regex = { workspace = true }
@@ -116,6 +116,12 @@ rmcp = { path = "vendor/rmcp" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# DirectML EP on by default for Windows builds: embedding offloads to the GPU
+# in the locally deployed binary without extra build flags or configuration
+# (CODESEARCH_DEVICE=cpu opts out). Falls back to CPU when unavailable.
+codesearch-core = { path = "core", features = ["directml"] }
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = { workspace = true }
@@ -148,11 +154,14 @@ default = []
 # GPU acceleration lives on codesearch-core (ort is a core dep); forwarded here
 cuda = ["codesearch-core/cuda"]        # Enable CUDA GPU acceleration (requires cuDNN)
 tensorrt = ["codesearch-core/tensorrt"] # Enable TensorRT acceleration (NVIDIA only)
+directml = ["codesearch-core/directml"] # Enable DirectML GPU acceleration (Windows, any DX12 GPU)
 # load-dynamic lives on codesearch-core too; forwarded so the documented
 # `--no-default-features --features load-dynamic` build command keeps working.
 load-dynamic = ["codesearch-core/load-dynamic"]
 csharp_helper_integration = []  # Enable integration tests that require the scip-csharp helper binary
 typescript_helper_integration = []  # Enable integration tests that require scip-typescript (npx or CODESEARCH_SCIP_TYPESCRIPT)
+rust_helper_integration = []  # Enable integration tests that require rust-analyzer (PATH or CODESEARCH_SCIP_RUST_ANALYZER)
+python_helper_integration = []  # Enable integration tests that require scip-python (PATH or CODESEARCH_SCIP_PYTHON)
 
 [workspace]
 resolver = "2"

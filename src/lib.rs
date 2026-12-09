@@ -14,6 +14,17 @@ pub use codesearch_core::{
     cache, chunker, constants, db_discovery, embed, error, federation, file, fts, limits,
     lmdb_registry, logger, mcp, output, rerank, symbols, testing, utils, vectordb,
 };
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn hermetic_test_env() {
+    // Core's cfg(test) ctor does not fire in this harness (dependency test
+    // code vanishes), so the server lib tests ran with the real %TEMP% —
+    // Defender locks fresh scratch files there. Same hermetic defaults as
+    // tests/common/mod.rs; base resolves to <repo>/../test-scratch.
+    codesearch_core::testing::redirect_test_scratch();
+}
+
 // #[macro_export] macros live at the defining crate's root; re-exported so
 // CLI-internal `crate::info_print!` / `crate::warn_print!` keep resolving.
 pub use codesearch_core::{info_print, warn_print};

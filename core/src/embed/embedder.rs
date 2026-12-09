@@ -1,6 +1,10 @@
 use anyhow::{anyhow, Result};
 use fastembed::{EmbeddingModel as FastEmbedModel, TextEmbedding, TextInitOptions};
 use ort::ep::CPU;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(all(target_os = "windows", feature = "directml"))]
+use ort::ep::DirectML;
 
 use crate::file::Language;
 
@@ -298,6 +302,29 @@ impl ModelType {
     }
 }
 
+/// Set when a GPU execution provider was selected at init. Read by
+/// [`FastEmbedder::effective_batch_size`] so the serve pool's group sizing
+/// matches the embedder's actual mini-batch without threading device state
+/// through every call site.
+static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Mini-batch cap when embedding on GPU: activations scale with
+/// batch × seq², and a 6 GB laptop GPU with ~2.4 GB free OOMs at 256 × 512.
+const GPU_BATCH_CAP: usize = 128;
+
+/// Chars per token for the longest-text estimate in [`FastEmbedder::gpu_batch_cap_for`]
+/// (~4 is the usual BPE ratio; over-estimating tokens only shrinks the batch
+/// further, never past the budget).
+const GPU_CHARS_PER_TOKEN: f64 = 4.0;
+
+/// Attention window the tokenizer pads a mini-batch to (MiniLM-class: 512).
+const GPU_MAX_SEQ_TOKENS: f64 = 512.0;
+
+/// Activation budget as the batch size that fits at the full attention window,
+/// proven safe on a 6 GB GPU with ~2.4 GB free: `64 × 512²` activation
+/// elements ≈ 800 MB fp32 for MiniLM-class models.
+const GPU_ACTIVATION_BUDGET: f64 = 64.0;
+
 /// Fast embedding model using fastembed library
 pub struct FastEmbedder {
     model: TextEmbedding,
@@ -352,13 +379,59 @@ impl FastEmbedder {
             );
         }
 
-        // Use CPU execution provider WITH arena allocator for speed.
-        // Arena allocator provides fast memory reuse during inference.
-        let cpu_ep = CPU::default().with_arena_allocator(true).build();
+        let device = crate::limits::embed_device()?;
+
+        // GPU first, CPU last: ONNX Runtime walks the list in order and falls
+        // back to the next provider when one cannot claim the session.
+        let mut eps: Vec<ort::ep::ExecutionProviderDispatch> = Vec::new();
+        // `gpu_active` is only ever flipped under the DirectML feature;
+        // without it no GPU provider exists and the binding stays immutable
+        // (a plain `mut` trips unused_mut on non-DirectML builds).
+        #[cfg(all(target_os = "windows", feature = "directml"))]
+        let mut gpu_active = false;
+        #[cfg(not(all(target_os = "windows", feature = "directml")))]
+        let gpu_active = false;
+        if device != crate::limits::EmbedDevice::Cpu {
+            #[cfg(all(target_os = "windows", feature = "directml"))]
+            {
+                // Default device 0 measured faster than a HighPerformance
+                // (discrete) adapter on a hybrid laptop: the iGPU's native
+                // system-memory path suits MiniLM's small batches, while the
+                // dGPU pays PCIe for every spill plus wake-up and compile.
+                // Pushed only when the DirectML runtime can actually load:
+                // the session decides placement later, and a session whose
+                // DirectML.dll cannot load silently runs on the CPU provider
+                // while GPU_ACTIVE stays true — GPU-sized mini-batches and a
+                // GPU log on hardware that never offloaded.
+                if super::directml_available() {
+                    eps.push(DirectML::default().build());
+                    gpu_active = true;
+                } else {
+                    tracing::info!(
+                        "DirectML runtime not loadable (DirectML.dll beside the binary or in \
+                         the system directory); embedding on the CPU execution provider"
+                    );
+                }
+            }
+            if !gpu_active && device == crate::limits::EmbedDevice::Gpu {
+                tracing::warn!(
+                    "CODESEARCH_DEVICE=gpu requested but no GPU execution provider is \
+                     available on this platform or in this build; embedding on CPU"
+                );
+            }
+        }
+
+        // The CPU arena allocator speeds up inference but never returns its
+        // memory to the OS (~2 GB during indexing); off by default, opt back
+        // in with CODESEARCH_ONNX_ARENA=1. See `crate::limits`.
+        let cpu_ep = CPU::default()
+            .with_arena_allocator(crate::limits::onnx_arena())
+            .build();
+        eps.push(cpu_ep);
 
         let options = TextInitOptions::new(model_type.to_fastembed_model())
             .with_show_download_progress(show_download_progress)
-            .with_execution_providers(vec![cpu_ep]);
+            .with_execution_providers(eps);
 
         // Cap ONNX intra-op threads when CODESEARCH_EMBED_THREADS is set.
         // Unset leaves fastembed/ONNX Runtime at its default (all cores): one
@@ -372,6 +445,13 @@ impl FastEmbedder {
         let model = TextEmbedding::try_new(options)
             .map_err(|e| anyhow!("Failed to initialize embedding model: {}", e))?;
 
+        GPU_ACTIVE.store(gpu_active, Ordering::Relaxed);
+        if gpu_active {
+            tracing::info!(
+                "embedding on the GPU execution provider; adaptive mini-batch capped at {GPU_BATCH_CAP}"
+            );
+        }
+
         Ok(Self { model, model_type })
     }
     /// Mini-batch size for a single ONNX `embed` call: `CODESEARCH_BATCH_SIZE`
@@ -381,17 +461,26 @@ impl FastEmbedder {
     /// loop (`EmbeddingServicePool::embed_chunks_yielding`), so both agree on
     /// how long one ONNX call (and therefore one lock acquisition) lasts.
     pub fn effective_batch_size(model_type: ModelType) -> usize {
-        // Check for env var override (tune with CODESEARCH_BATCH_SIZE=N)
-        if let Ok(env_size) = std::env::var("CODESEARCH_BATCH_SIZE") {
-            env_size.parse().unwrap_or(256)
+        // Explicit override (tune with CODESEARCH_BATCH_SIZE=N); values below
+        // the 16-text batching floor or unparseable fall back to the default.
+        if let Some(env_size) = crate::limits::embed_batch_size() {
+            return env_size;
+        }
+        // Adaptive batch size by model dimensions: bigger models get smaller
+        // batches to bound activation memory.
+        let adaptive = match model_type.dimensions() {
+            d if d <= 384 => 256, // Small models (MiniLM etc.)
+            d if d <= 768 => 128, // Medium models (BGE-base, Jina etc.)
+            _ => 64,              // Large models (BGE-large, MxBai etc.)
+        };
+        if GPU_ACTIVE.load(Ordering::Relaxed) {
+            // On GPU, activations scale with batch × seq²; this static cap
+            // protects the free VRAM window alongside the longest-text guard
+            // in embed_batch. An explicit CODESEARCH_BATCH_SIZE above wins
+            // over this cap — the deliberate override for short-chunk corpora.
+            adaptive.min(GPU_BATCH_CAP)
         } else {
-            // Adaptive batch size: without arena allocator, ONNX frees buffers after each batch
-            // so larger batches are faster without accumulating memory.
-            match model_type.dimensions() {
-                d if d <= 384 => 256, // Small models (MiniLM etc.)
-                d if d <= 768 => 128, // Medium models (BGE-base, Jina etc.)
-                _ => 64,              // Large models (BGE-large, MxBai etc.)
-            }
+            adaptive
         }
     }
 
@@ -400,7 +489,31 @@ impl FastEmbedder {
     /// Can be overridden with CODESEARCH_BATCH_SIZE environment variable
     pub fn embed_batch(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let batch_size = Self::effective_batch_size(self.model_type);
+        // On GPU the mini-batch must also respect the longest text: activations
+        // scale with batch × seq², and one long chunk pushes DirectML past free
+        // VRAM into system-memory heaps — measured 5x slower than CPU at
+        // 128 × 512. Shrinking by longest text keeps the GPU 4x faster per
+        // chunk than the CPU.
+        let batch_size = if GPU_ACTIVE.load(Ordering::Relaxed) {
+            Self::gpu_batch_cap_for(&texts, batch_size)
+        } else {
+            batch_size
+        };
         self.embed_batch_chunked(texts, batch_size)
+    }
+
+    /// Largest mini-batch that keeps the estimated attention footprint of the
+    /// batch's longest text within the VRAM budget proven safe on a 6 GB GPU
+    /// (`64 × 512²` activation elements ≈ 800 MB fp32 for MiniLM-class models;
+    /// heavier models want an explicit `CODESEARCH_BATCH_SIZE`).
+    fn gpu_batch_cap_for(texts: &[String], base: usize) -> usize {
+        // The tokenizer pads the batch to its longest text, so that text
+        // sets the sequence length.
+        let longest = texts.iter().map(String::len).max().unwrap_or(0) as f64;
+        let seq_est = (longest / GPU_CHARS_PER_TOKEN).clamp(1.0, GPU_MAX_SEQ_TOKENS);
+        let cap =
+            GPU_ACTIVATION_BUDGET * (GPU_MAX_SEQ_TOKENS / seq_est) * (GPU_MAX_SEQ_TOKENS / seq_est);
+        base.min(cap as usize)
     }
 
     /// Embed a batch of texts with configurable mini-batch size
@@ -595,6 +708,50 @@ pub fn is_model_in_cache(model: ModelType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPU mini-batch cap: pins the VRAM guard on the adaptive default, and
+    /// pins that an explicit CODESEARCH_BATCH_SIZE still wins (the deliberate
+    /// experiment knob for short-chunk corpora).
+    #[test]
+    #[serial_test::serial]
+    fn gpu_active_caps_the_adaptive_batch_but_not_the_env_override() {
+        let _env = crate::testing::EnvRestore::remove(&["CODESEARCH_BATCH_SIZE"]);
+        let prev = GPU_ACTIVE.load(Ordering::Relaxed);
+        GPU_ACTIVE.store(true, Ordering::Relaxed);
+        assert_eq!(
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            GPU_BATCH_CAP,
+            "384-dim adaptive 256 must cap to 128 on GPU"
+        );
+
+        let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "512")]);
+        assert_eq!(
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            512,
+            "explicit CODESEARCH_BATCH_SIZE wins over the static cap even on GPU"
+        );
+        GPU_ACTIVE.store(prev, Ordering::Relaxed);
+    }
+
+    /// The VRAM guard shrinks a mini-batch by its longest text (token
+    /// estimate) and leaves short-text batches at the full size.
+    #[test]
+    fn gpu_batch_cap_for_scales_with_the_longest_text() {
+        let short: Vec<String> = vec!["fn a() {}".to_string(); 128];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&short, 128), 128);
+
+        // 2048 chars ≈ 512 tokens → cap at 64.
+        let long: Vec<String> = vec!["x".repeat(2048), "y".repeat(2048)];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&long, 128), 64);
+
+        // 2000 chars ≈ 500 tokens → 64 * (512/500)² ≈ 67.
+        let mid: Vec<String> = vec!["x".repeat(2000)];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&mid, 128), 67);
+
+        // 1000 chars ≈ 250 tokens → cap 268 → still the full 128.
+        let mixed: Vec<String> = vec!["x".repeat(1000), "short".to_string()];
+        assert_eq!(FastEmbedder::gpu_batch_cap_for(&mixed, 128), 128);
+    }
 
     #[test]
     #[serial_test::serial]

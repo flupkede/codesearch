@@ -135,6 +135,9 @@ pub struct SharedStores {
     /// Every whole-repo refresh/reindex/build takes one permit from it; see
     /// [`crate::limits`].
     pub job_gate: Option<Arc<crate::limits::JobGate>>,
+    /// Serve-mode repo alias: lets the gate classify this repo's heavy jobs
+    /// as interactive (recently queried) or background. `None` standalone.
+    pub alias: Option<String>,
 }
 
 /// Mark the database directory hidden on Windows (the ".git" convention):
@@ -172,6 +175,13 @@ impl SharedStores {
         self
     }
 
+    /// Record the serve alias so gate admission can classify this repo's
+    /// heavy jobs (todo #317, defect E). No-op standalone.
+    pub fn with_alias(mut self, alias: &str) -> Self {
+        self.alias = Some(alias.to_string());
+        self
+    }
+
     /// Acquire one heavy-job permit, or `None` when no gate is attached
     /// (standalone processes keep their previous unbounded behaviour).
     ///
@@ -179,7 +189,14 @@ impl SharedStores {
     /// many repos chunk/embed/build at once. Queries never take this permit.
     pub async fn acquire_job_permit(&self) -> Option<crate::limits::JobPermit> {
         match self.job_gate.as_ref() {
-            Some(gate) => Some(gate.acquire().await),
+            Some(gate) => Some(
+                gate.acquire_for(
+                    self.alias.as_deref(),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .expect("a never-cancelled token can never abort the acquire"),
+            ),
             None => None,
         }
     }
@@ -195,7 +212,7 @@ impl SharedStores {
         cancel_token: &CancellationToken,
     ) -> crate::limits::JobAcquire {
         match self.job_gate.as_ref() {
-            Some(gate) => match gate.acquire_or_cancel(cancel_token).await {
+            Some(gate) => match gate.acquire_for(self.alias.as_deref(), cancel_token).await {
                 Some(permit) => crate::limits::JobAcquire::Ready(Some(permit)),
                 None => crate::limits::JobAcquire::Cancelled,
             },
@@ -257,6 +274,7 @@ impl SharedStores {
             readonly: false,
             changes_count: std::sync::atomic::AtomicU64::new(0),
             job_gate: None,
+            alias: None,
         })
     }
 
@@ -280,6 +298,7 @@ impl SharedStores {
             readonly: true,
             changes_count: std::sync::atomic::AtomicU64::new(0),
             job_gate: None,
+            alias: None,
         })
     }
 
