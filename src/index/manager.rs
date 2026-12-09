@@ -272,8 +272,9 @@ fn requeue_recreated_removals(
 /// Debounced Git HEAD-move flush decision: true when the quiet window
 /// (`SCIP_CSHARP_DEBOUNCE_MS`) has elapsed since the last move, or the
 /// staleness cap (`SCIP_BRANCH_DEBOUNCE_MAX_MS`) since the first — a
-/// continuous move storm must not keep the index endlessly stale.
-fn branch_flush_due(
+/// continuous move storm must not keep the index endlessly stale. Shared
+/// with the wake sweep's debounce (todo #329): same shape, same constants.
+pub(crate) fn branch_flush_due(
     pending: bool,
     first: Option<std::time::Instant>,
     last: Option<std::time::Instant>,

@@ -9401,24 +9401,22 @@ fn spawn_status_refresher(state: Arc<ServeState>) {
                     let state = state.clone();
                     let mut sweep = wake_sweep.take().unwrap_or_default();
                     move || {
-                        let wakes = sweep.detect(&state.config_snapshot(), &state);
-                        (sweep, wakes)
+                        sweep.detect(&state.config_snapshot(), &state);
+                        let due = sweep.due_wakes(std::time::Instant::now());
+                        (sweep, due)
                     }
                 })
                 .await
-                .map(|(sweep, wakes)| {
+                .map(|(sweep, due)| {
                     wake_sweep = Some(sweep);
-                    wakes
+                    due
                 })
                 .unwrap_or_default();
+                // Fire due wakes: the quiet window elapsed since the last
+                // switch (or the staleness cap since the first), so repeated
+                // switches coalesce into one reindex.
                 for candidate in detected {
-                    // Stage 4 replaces this with the debounced wake action.
-                    tracing::debug!(
-                        "wake sweep: branch switch on idle repo '{}' ({} → {})",
-                        candidate.alias,
-                        &candidate.old_head,
-                        &candidate.new_head
-                    );
+                    wake::fire_wake(&state, candidate);
                 }
             }
             tokio::time::sleep(interval).await;
