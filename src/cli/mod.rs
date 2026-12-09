@@ -200,6 +200,12 @@ pub enum RemoteCommands {
         #[arg(long)]
         api_key: Option<String>,
 
+        /// Name of an environment variable holding the secret, instead of a
+        /// plaintext `api_key` in repos.json (resolved at request time;
+        /// mutually exclusive with --api-key)
+        #[arg(long)]
+        api_key_env: Option<String>,
+
         /// Group to query on the remote (in the remote's own repos.json);
         /// defaults to the remote's virtual "all" group when omitted
         #[arg(long)]
@@ -1882,10 +1888,17 @@ async fn run_remote_command(command: RemoteCommands) -> Result<()> {
                 let peer = &config.remotes[name];
                 let group = peer.group.as_deref().unwrap_or("(remote's \"all\")");
                 let timeout = peer.timeout_secs.unwrap_or(DEFAULT_REMOTE_TIMEOUT_SECS);
-                let auth = if peer.api_key.is_empty() {
-                    "no api-key"
-                } else {
+                let auth = if !peer.api_key.is_empty() {
                     "api-key set"
+                } else if let Some(var) = &peer.api_key_env {
+                    // Never print the value — only that a var is configured.
+                    if std::env::var(var).map(|v| !v.is_empty()).unwrap_or(false) {
+                        "api-key from env"
+                    } else {
+                        "api-key env UNSET"
+                    }
+                } else {
+                    "no api-key"
                 };
                 let refs = config.groups_referencing_remote(name);
                 let wired = if refs.is_empty() {
@@ -1903,14 +1916,19 @@ async fn run_remote_command(command: RemoteCommands) -> Result<()> {
             name,
             url,
             api_key,
+            api_key_env,
             group,
             timeout_secs,
             into_group,
         } => {
+            if api_key.is_some() && api_key_env.is_some() {
+                anyhow::bail!("--api-key and --api-key-env are mutually exclusive");
+            }
             let mut config = crate::db_discovery::load_repos_config()?;
             let peer = RemotePeer {
                 url,
                 api_key: api_key.unwrap_or_default(),
+                api_key_env,
                 group,
                 timeout_secs,
             };

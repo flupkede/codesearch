@@ -5997,8 +5997,9 @@ async fn status_handler(
 /// [`crate::db_discovery::repos::RemotePeer`]: `RemotePeer` carries the
 /// `api_key` shared secret, which must NEVER leave the process via this
 /// observability endpoint. By construction this struct has no `api_key` field,
-/// so the secret cannot be serialized even by accident. Only the four
-/// operator-relevant fields are projected here.
+/// so the secret cannot be serialized even by accident. Only the five
+/// operator-relevant fields are projected here — `api_key_env` is the *name*
+/// of an environment variable, never the secret itself.
 #[derive(serde::Serialize)]
 struct RemotePeerInfo {
     alias: String,
@@ -6007,6 +6008,8 @@ struct RemotePeerInfo {
     group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key_env: Option<String>,
 }
 
 /// Remotes handler: GET /remotes
@@ -6035,6 +6038,7 @@ async fn remotes_handler() -> AxumJson<serde_json::Value> {
             url: p.url.clone(),
             group: p.group.clone(),
             timeout_secs: p.timeout_secs,
+            api_key_env: p.api_key_env.clone(),
         })
         .collect();
     remotes.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -8298,7 +8302,7 @@ fn resolve_api_key_for_url(serve_url: &str) -> Option<String> {
         .remotes
         .values()
         .find(|peer| normalize_serve_url(&peer.url) == target)
-        .map(|peer| peer.api_key.trim().to_string())
+        .map(|peer| peer.effective_api_key().trim().to_string())
         .filter(|k| !k.is_empty())
 }
 

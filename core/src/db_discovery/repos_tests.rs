@@ -1094,9 +1094,91 @@ fn make_peer(url: &str) -> RemotePeer {
     RemotePeer {
         url: url.to_string(),
         api_key: "secret".to_string(),
+        api_key_env: None,
         group: Some("docs".to_string()),
         timeout_secs: Some(15),
     }
+}
+
+// ── api_key_env: secret via environment variable ──────────────────
+
+/// An inline `api_key` always wins — an operator who has BOTH set gets the
+/// explicit one, never a surprise env lookup.
+#[test]
+#[serial_test::serial]
+fn effective_api_key_prefers_inline_over_env() {
+    let _restore = crate::testing::EnvRestore::set(&[("CS_TEST_PEER_KEY", "from-env")]);
+    let peer = RemotePeer {
+        url: "https://cloud".to_string(),
+        api_key: "inline".to_string(),
+        api_key_env: Some("CS_TEST_PEER_KEY".to_string()),
+        group: None,
+        timeout_secs: None,
+    };
+    assert_eq!(peer.effective_api_key(), "inline");
+}
+
+/// The whole point: `repos.json` carries only the variable NAME, the secret
+/// lives in the environment and is resolved at request time.
+#[test]
+#[serial_test::serial]
+fn effective_api_key_reads_env_when_inline_empty() {
+    let _restore = crate::testing::EnvRestore::set(&[("CS_TEST_PEER_KEY", "from-env")]);
+    let peer = RemotePeer {
+        url: "https://cloud".to_string(),
+        api_key: String::new(),
+        api_key_env: Some("CS_TEST_PEER_KEY".to_string()),
+        group: None,
+        timeout_secs: None,
+    };
+    assert_eq!(peer.effective_api_key(), "from-env");
+}
+
+/// A named-but-unset variable resolves to no key (the remote's own 401
+/// surfaces through federation's warning path) — never a panic, never a
+/// silent guess at another variable.
+#[test]
+#[serial_test::serial]
+fn effective_api_key_unset_env_resolves_empty() {
+    let _restore = crate::testing::EnvRestore::remove(&["CS_TEST_PEER_KEY"]);
+    let peer = RemotePeer {
+        url: "https://cloud".to_string(),
+        api_key: String::new(),
+        api_key_env: Some("CS_TEST_PEER_KEY".to_string()),
+        group: None,
+        timeout_secs: None,
+    };
+    assert_eq!(peer.effective_api_key(), "");
+}
+
+/// The env-mode peer must serialize WITHOUT the secret value anywhere in
+/// the file — `api_key` stays empty and `api_key_env` carries only the name.
+/// Serial: it reads the same env var as the effective_api_key tests, and a
+/// parallel `EnvRestore::set` in those would leak a value into this read.
+#[test]
+#[serial_test::serial]
+fn api_key_env_roundtrips_and_never_serializes_the_secret() {
+    let peer = RemotePeer {
+        url: "https://cloud".to_string(),
+        api_key: String::new(),
+        api_key_env: Some("CS_TEST_PEER_KEY".to_string()),
+        group: None,
+        timeout_secs: None,
+    };
+    let json = serde_json::to_string(&peer).unwrap();
+    assert!(
+        !json.contains("from-env") && !json.contains("secret"),
+        "the secret VALUE must never appear in the serialized peer: {json}"
+    );
+    assert!(
+        json.contains("CS_TEST_PEER_KEY"),
+        "the NAME must persist: {json}"
+    );
+
+    let loaded: RemotePeer = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.api_key_env.as_deref(), Some("CS_TEST_PEER_KEY"));
+    assert_eq!(loaded.api_key, "");
+    assert_eq!(loaded.effective_api_key(), ""); // var unset in this test's env
 }
 
 #[test]
@@ -1708,6 +1790,7 @@ fn expand_group_members_works_from_persisted_identity_after_main_tree_deletion()
         RemotePeer {
             url: "http://127.0.0.1:1".to_string(),
             api_key: "k".to_string(),
+            api_key_env: None,
             group: None,
             timeout_secs: None,
         },
