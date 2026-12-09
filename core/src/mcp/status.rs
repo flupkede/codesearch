@@ -221,8 +221,13 @@ impl CodesearchService {
                 "registered; the status snapshot has not measured this repo yet",
             );
         };
+        let csharp = snap
+            .repos
+            .iter()
+            .find(|(a, _)| a == alias)
+            .map(|(_, r)| r.csharp_index);
         let (indexed, status, status_message) =
-            snapshot_status_fields(info, label, snap.age_secs());
+            snapshot_status_fields(info, label, snap.age_secs(), csharp);
         let (total_chunks, total_files, model, error_message) = (
             info.total_chunks,
             info.total_files,
@@ -694,11 +699,14 @@ impl CodesearchService {
 }
 
 /// Map one snapshot entry to the index-status `(indexed, status, message)`
-/// triple. Pure so the serve wiring above stays a thin lookup.
+/// triple. Pure so the serve wiring above stays a thin lookup. `csharp` is
+/// the repo's C# symbol state from the same snapshot: a text-ready index
+/// whose symbols are partial/indexing must not read as a bare "ready".
 fn snapshot_status_fields(
     info: &RepoInfo,
     label: super::status_snapshot::RepoStateLabel,
     age_secs: u64,
+    csharp: Option<super::status_snapshot::CSharpIndexStatus>,
 ) -> (bool, String, String) {
     let (indexed, status, mut message) = match label {
         super::status_snapshot::RepoStateLabel::NoIndex => (
@@ -737,6 +745,23 @@ fn snapshot_status_fields(
             }
         }
     };
+    if status == "ready" {
+        match csharp {
+            Some(super::status_snapshot::CSharpIndexStatus::Partial) => {
+                message.push_str(
+                    "; C# symbol index partial (stale/degraded/restore-pending — \
+                     see find_impact warnings)",
+                );
+            }
+            Some(super::status_snapshot::CSharpIndexStatus::Indexing) => {
+                message.push_str("; C# symbol index rebuilding");
+            }
+            Some(super::status_snapshot::CSharpIndexStatus::Error) => {
+                message.push_str("; C# symbol index error");
+            }
+            _ => {}
+        }
+    }
     if label != super::status_snapshot::RepoStateLabel::NoIndex
         && info.lock_status != LOCK_STATUS_AVAILABLE
     {
@@ -771,6 +796,7 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_INDEXING, None),
             RepoStateLabel::NoIndex,
             4,
+            None,
         );
         assert!(!indexed);
         assert_eq!(status, "not_indexed");
@@ -783,6 +809,7 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_INDEXING, None),
             RepoStateLabel::Indexing,
             4,
+            None,
         );
         assert!(indexed);
         assert_eq!(status, "indexing");
@@ -796,6 +823,7 @@ mod snapshot_status_tests {
             &repo_info(137303, LOCK_STATUS_AVAILABLE, None),
             RepoStateLabel::Idle,
             2,
+            None,
         );
         assert_eq!(status, "ready");
         assert!(msg.contains("ready for searching"));
@@ -804,8 +832,22 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_AVAILABLE, None),
             RepoStateLabel::Idle,
             2,
+            None,
         );
         assert!(msg.contains("recorded stats not yet written"));
+    }
+
+    #[test]
+    fn ready_with_partial_csharp_symbols_never_reads_bare_ready() {
+        let (_, status, msg) = snapshot_status_fields(
+            &repo_info(137303, LOCK_STATUS_AVAILABLE, None),
+            RepoStateLabel::Idle,
+            2,
+            Some(crate::mcp::status_snapshot::CSharpIndexStatus::Partial),
+        );
+        assert_eq!(status, "ready");
+        assert!(msg.contains("C# symbol index partial"));
+        assert!(msg.contains("find_impact warnings"));
     }
 
     #[test]
@@ -814,6 +856,7 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_AVAILABLE, Some("env failed".to_string())),
             RepoStateLabel::Error,
             2,
+            None,
         );
         assert_eq!(status, "error");
         assert!(msg.contains("env failed"));

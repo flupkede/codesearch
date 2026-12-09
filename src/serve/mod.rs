@@ -62,7 +62,7 @@ use crate::index::{
     SymbolRebuildSignal,
 };
 use crate::mcp::types::HealthResponse;
-use crate::symbols::{csharp, RebuildScope, SymbolIndexerRegistry};
+use crate::symbols::{csharp, RebuildScope, SymbolIndexState, SymbolIndexerRegistry};
 
 // ---------------------------------------------------------------------------
 // Network auth configuration (captured at startup, passed to middleware)
@@ -5056,17 +5056,23 @@ impl ServeState {
     }
 
     /// C# status when no rebuild populated the cache: helper available and
-    /// an index on disk → Ready.
-    fn probe_csharp_index(&self, db_path: &Path) -> CSharpIndexStatus {
-        let registry = &self.symbol_registry;
-        let has_helper = registry
-            .get(LANG_CSHARP)
-            .map(|i| i.is_available())
-            .unwrap_or(false);
-        if has_helper && registry.has_index_for(LANG_CSHARP, db_path) {
-            CSharpIndexStatus::Ready
-        } else {
-            CSharpIndexStatus::None
+    /// the trait's shared classify ladder — file existence alone claimed
+    /// Ready while the index was degraded/stale or a restore gate was live
+    /// (BOIN.WT2: "ready" beside a 21h-old degraded index).
+    fn probe_csharp_index(&self, path: &Path, db_path: &Path) -> CSharpIndexStatus {
+        let Some(indexer) = self.symbol_registry.get(LANG_CSHARP) else {
+            return CSharpIndexStatus::None;
+        };
+        if !indexer.is_available() {
+            return CSharpIndexStatus::None;
+        }
+        match indexer.classify(path, db_path) {
+            SymbolIndexState::NotApplicable | SymbolIndexState::Absent => CSharpIndexStatus::None,
+            SymbolIndexState::InstallPending => CSharpIndexStatus::Indexing,
+            SymbolIndexState::RestorePending
+            | SymbolIndexState::Stale
+            | SymbolIndexState::Degraded => CSharpIndexStatus::Partial,
+            SymbolIndexState::Ready => CSharpIndexStatus::Ready,
         }
     }
 
@@ -5144,7 +5150,7 @@ impl ServeState {
                 // a .sln alone never lit the column.
                 || (text_indexing && cached_csharp.is_some());
             let csharp_index = resolve_csharp_status(cached_csharp, csharp_building, || {
-                self.probe_csharp_index(&db_path)
+                self.probe_csharp_index(path, &db_path)
             });
 
             let csharp_error = if matches!(

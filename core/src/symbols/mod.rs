@@ -628,6 +628,34 @@ pub trait SymbolIndexer: Send + Sync {
         false
     }
 
+    /// Classify the on-disk state of this language's index in the shared
+    /// precedence order — THE ladder, so every consumer (status snapshot,
+    /// TUI probe, find_impact surfaces) reads one truth instead of
+    /// copy-pasting it and drifting (the BOIN.WT2 "ready beside a degraded
+    /// index" class). Composes the predicate methods above; adapters
+    /// override those, not this.
+    fn classify(&self, project_path: &Path, db_path: &Path) -> SymbolIndexState {
+        if !self.applies_to(project_path) {
+            return SymbolIndexState::NotApplicable;
+        }
+        if self.install_pending(db_path) {
+            return SymbolIndexState::InstallPending;
+        }
+        if !self.has_index(db_path) {
+            return SymbolIndexState::Absent;
+        }
+        if self.restore_pending(db_path) {
+            return SymbolIndexState::RestorePending;
+        }
+        if !self.index_matches_builder(db_path) {
+            return SymbolIndexState::Stale;
+        }
+        if !self.index_warnings(db_path).is_empty() {
+            return SymbolIndexState::Degraded;
+        }
+        SymbolIndexState::Ready
+    }
+
     /// Which codesearch build produced the current symbol index
     /// (`scip_meta[index_builder_version]`). `None` means absent or
     /// unreadable — the C# rebuild gate treats that as stale, so a newly
@@ -816,11 +844,38 @@ pub struct SymbolIndexStatus {
     pub not_applicable: bool,
 }
 
+/// On-disk state of one language's symbol index, in classification
+/// precedence order (see [`SymbolIndexer::classify`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolIndexState {
+    NotApplicable,
+    InstallPending,
+    Absent,
+    RestorePending,
+    Stale,
+    Degraded,
+    Ready,
+}
+
+impl SymbolIndexState {
+    /// The exact wire strings `symbol_index_status` has always emitted —
+    /// find_impact answers and tests parse them.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotApplicable => "not-applicable",
+            Self::InstallPending => "install-pending",
+            Self::Absent => "absent",
+            Self::RestorePending => "restore-pending",
+            Self::Stale => "stale",
+            Self::Degraded => "degraded",
+            Self::Ready => "ready",
+        }
+    }
+}
+
 /// Compose [`SymbolIndexStatus`] for every registered symbol language, in
-/// registration order. Priority when several states apply:
-/// `install-pending` (a live dependency install) > `absent` >
-/// `restore-pending` (a live gate) > `stale` (a rebuild is imminent) >
-/// `degraded` (serving but incomplete) > `ready`.
+/// registration order, via the trait's shared [`SymbolIndexer::classify`]
+/// ladder.
 pub fn symbol_index_status(
     registry: &SymbolIndexerRegistry,
     project_path: &Path,
@@ -831,36 +886,12 @@ pub fn symbol_index_status(
         .iter()
         .filter_map(|lang| registry.get(lang))
         .map(|indexer| {
-            let age = indexer.index_age(db_path);
-            let base = SymbolIndexStatus {
-                language: indexer.language().to_string(),
-                state: String::new(),
-                age_seconds: age,
-                not_applicable: false,
-            };
-            if !indexer.applies_to(project_path) {
-                return SymbolIndexStatus {
-                    state: "not-applicable".to_string(),
-                    not_applicable: true,
-                    ..base
-                };
-            }
-            let state = if indexer.install_pending(db_path) {
-                "install-pending"
-            } else if !indexer.has_index(db_path) {
-                "absent"
-            } else if indexer.restore_pending(db_path) {
-                "restore-pending"
-            } else if !indexer.index_matches_builder(db_path) {
-                "stale"
-            } else if !indexer.index_warnings(db_path).is_empty() {
-                "degraded"
-            } else {
-                "ready"
-            };
+            let state = indexer.classify(project_path, db_path);
             SymbolIndexStatus {
-                state: state.to_string(),
-                ..base
+                language: indexer.language().to_string(),
+                state: state.as_str().to_string(),
+                age_seconds: indexer.index_age(db_path),
+                not_applicable: state == SymbolIndexState::NotApplicable,
             }
         })
         .collect()

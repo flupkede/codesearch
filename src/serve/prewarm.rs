@@ -183,9 +183,15 @@ impl ServeState {
         }
         let cached = self.csharp_index_status.get(alias).map(|e| *e.value());
         let status = resolve_csharp_status(cached, self.has_symbol_indexing_marker(alias), || {
-            self.probe_csharp_index(&path.join(DB_DIR_NAME))
+            self.probe_csharp_index(&path, &path.join(DB_DIR_NAME))
         });
-        status == CSharpIndexStatus::Ready
+        // Partial keeps the pre- fold eligible set: a degraded/stale index
+        // used to probe Ready here, and its resident workspace still spares
+        // find_impact the one-shot run.
+        matches!(
+            status,
+            CSharpIndexStatus::Ready | CSharpIndexStatus::Partial
+        )
     }
 }
 
