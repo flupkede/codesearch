@@ -14,6 +14,18 @@ more PRs land; when the release is actually tagged, the same section is
 finalized in place with a date — no renaming/migration step needed.
 -->
 
+## [1.9.9] - 2026-12-09
+
+### Added
+
+- **`CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter.** DirectML's default adapter selection is driver-dependent on hybrid laptops (the "device 0 = iGPU" assumption was a one-machine observation), so embedding could land on the discrete GPU and pay PCIe for every spill. The knob pins the DXGI adapter index; the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N") so the choice is verifiable in Task Manager's Compute engine. An invalid value is an error naming the variable, never a silent default.
+
+### Fixed
+
+- **Peer secrets can live in the environment instead of plaintext `repos.json`: `remote add --api-key-env VAR`.** The peer entry stores only the variable *name* (`api_key_env`), resolved at request time — an inline `api_key` still wins, a named-but-unset variable sends no key and the remote's own 401 surfaces through federation's warning path, and the two `remote add` key flags are mutually exclusive. All federation call sites (`post_search`, `get_chunk`, `send_management`) and the standalone-TUI key resolution now go through `effective_api_key()`; `GET /remotes` projects the variable name (never a value) alongside the existing api_key-less view.
+
+- **Literal zero-hit notes state what actually ran.** The relaxed OR fallback said "showing relaxed OR results" over an empty list, the raw chunk-content scan said "showing … scan results" when the scan found nothing, and a bare zero hit inherited "Top result has weak BM25 score" from a top result that did not exist — an agent reading only the note then retried or escaped to grep. Every note branch now matches the actual state; the CLI banner and grep-format output carry the same split.
+
 ## [1.9.8] - 2026-12-09
 
 ### Added
@@ -40,15 +52,7 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **`CODESEARCH_INDEX_JOBS` defaults to 2** (was 1). Embedding already serialises on the per-model mutex, so a second background job mostly overlaps CPU-bound phases with the other's embedding waits; the post-#317 memory work (batch caps, arena off, model reaping) lowered the per-job footprint enough to make the extra concurrent job safe. Set `CODESEARCH_INDEX_JOBS=1` on constrained machines.
 
-### Added
-
-- **`CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter.** DirectML's default adapter selection is driver-dependent on hybrid laptops (the "device 0 = iGPU" assumption was a one-machine observation), so embedding could land on the discrete GPU and pay PCIe for every spill. The knob pins the DXGI adapter index; the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N") so the choice is verifiable in Task Manager's Compute engine. An invalid value is an error naming the variable, never a silent default.
-
 ### Fixed
-
-- **Peer secrets can live in the environment instead of plaintext `repos.json`: `remote add --api-key-env VAR`.** The peer entry stores only the variable *name* (`api_key_env`), resolved at request time — an inline `api_key` still wins, a named-but-unset variable sends no key and the remote's own 401 surfaces through federation's warning path, and the two `remote add` key flags are mutually exclusive. All federation call sites (`post_search`, `get_chunk`, `send_management`) and the standalone-TUI key resolution now go through `effective_api_key()`; `GET /remotes` projects the variable name (never a value) alongside the existing api_key-less view.
-
-- **Literal zero-hit notes state what actually ran.** The relaxed OR fallback said "showing relaxed OR results" over an empty list, the raw chunk-content scan said "showing … scan results" when the scan found nothing, and a bare zero hit inherited "Top result has weak BM25 score" from a top result that did not exist — an agent reading only the note then retried or escaped to grep. Every note branch now matches the actual state; the CLI banner and grep-format output carry the same split.
 
 - **`index rm` releases a running serve's handles — the worktree is deletable again (2026-12-08 worktree-cleanup pattern).** After an `index rm` that did not reach the running serve (a direct repos.json edit, `--keep-config`, serve briefly unreachable at rm time), the repo stayed open — LMDB mmap plus the FSW task's directory-watch handle on the worktree — until its 30-minute idle eviction or a lucky query, and an agent deleting that worktree right after tripped over both. The reaper now reloads repos.json even when no query comes and drains removed repos (cancel, drop, bounded FSW join); a query naming a removed alias drains the ghost inline and fails as unknown instead of serving the still-open entry; `--keep-config` delegates to serve (`DELETE ?keep_config=true` skips only the unregister step — files deleted, handles released, registration kept) instead of falling back to the CLI's local path that cannot release serve's handles; and `reload_if_changed` no longer detaches the FSW task inline, the unbounded drain that held the env and the watch handle past the removal.
 
