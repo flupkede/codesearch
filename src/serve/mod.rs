@@ -4197,8 +4197,12 @@ impl ServeState {
                 return;
             }
 
-            match IndexManager::new_without_refresh(&path_bg, stores_bg.clone(), Some(pool_bg))
-                .await
+            match IndexManager::new_without_refresh(
+                &path_bg,
+                stores_bg.clone(),
+                Some(pool_bg.clone()),
+            )
+            .await
             {
                 Ok(im) => {
                     let im_arc = Arc::new(im);
@@ -4214,6 +4218,28 @@ impl ServeState {
                             alias_bg,
                             e
                         );
+                    }
+
+                    if token_for_task.is_cancelled() {
+                        return;
+                    }
+
+                    // Initial incremental refresh, mirroring the cold-open task:
+                    // a Warm repo's text index dates from warmup, so a branch
+                    // switch (or any edit) since then is invisible — the fresh
+                    // watcher baseline cannot see it either (todo #329).
+                    let warm_db = path_bg.join(DB_DIR_NAME);
+                    if let Err(e) = IndexManager::perform_incremental_refresh_with_stores(
+                        &path_bg,
+                        &warm_db,
+                        &stores_bg,
+                        &token_for_task,
+                        Some(&pool_bg),
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::error!("Initial refresh for '{}' failed: {}", alias_bg, e);
                     }
 
                     if token_for_task.is_cancelled() {

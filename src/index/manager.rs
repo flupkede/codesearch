@@ -2236,6 +2236,64 @@ impl IndexManager {
             let mut branch_first_move: Option<std::time::Instant> = None;
             let mut branch_last_move: Option<std::time::Instant> = None;
 
+            // Open-time symbol drift check: the GitHeadWatcher baseline starts
+            // now, so a branch switch that happened while the repo was closed
+            // or warm is invisible to the loop below. Compare each stored SCIP
+            // head against the current HEAD once; a mismatch queues the same
+            // FULL rebuild a branch flush would have run (todo #329).
+            {
+                let drift_registry = symbol_registry.clone();
+                let drift_path = path.clone();
+                let drift_db = db_path.clone();
+                let drifted: Vec<String> = tokio::task::spawn_blocking(move || {
+                    let mut drifted = Vec::new();
+                    for lang in drift_registry.installed_languages() {
+                        let Some(indexer) = drift_registry.get(&lang) else {
+                            continue;
+                        };
+                        if !indexer.applies_to(&drift_path) || !indexer.has_index(&drift_db) {
+                            continue;
+                        }
+                        let stored = indexer.index_head_sha(&drift_db);
+                        let current = crate::symbols::current_git_head(&drift_path);
+                        if matches!((stored, current), (Some(s), Some(c)) if s != c) {
+                            drifted.push(lang);
+                        }
+                    }
+                    drifted
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("symbol drift check panicked: {:?}", e);
+                    Vec::new()
+                });
+                if !drifted.is_empty() {
+                    info!(
+                        "🔀 [{}] symbol index built on another HEAD ({}), queueing full rebuild",
+                        repo_label,
+                        drifted.join(", ")
+                    );
+                    let mut queue = symbol_rebuild_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    queue.enqueue_full(PendingFullKind::Branch);
+                    if queue.ensure_runner() {
+                        drop(Self::spawn_symbol_rebuild_runner(
+                            symbol_registry.clone(),
+                            path.clone(),
+                            db_path.clone(),
+                            repo_label.clone(),
+                            csharp_notifier.clone(),
+                            indexing_cb.clone(),
+                            cancel_token.clone(),
+                            symbol_rebuild_guard.clone(),
+                            symbol_rebuild_queue.clone(),
+                        ));
+                    }
+                    drop(queue);
+                }
+            }
+
             loop {
                 // Check if shutdown was requested
                 if cancel_token.is_cancelled() {
