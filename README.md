@@ -273,9 +273,12 @@ below the VRAM limit the GPU is ~4x faster per chunk with near-zero CPU.
 With the guard, back-to-back index runs of 10,562 chunks measured a
 consistent 11-18% less CPU time (218-235 vs 263-267 CPU-s — the offload
 goal); wall time stayed within run-to-run noise on a machine in active use.
-The default DirectML device 0 (integrated GPU on hybrid laptops) measured
-better than forcing the discrete adapter, which pays PCIe for every spill
-plus wake-up and session compile. An explicit `CODESEARCH_BATCH_SIZE` still
+DirectML uses whatever adapter Windows enumerates first — on a hybrid laptop
+with an NVIDIA GPU that is the discrete adapter, on others the integrated
+one. On our measured hybrid laptop the integrated device outperformed
+forcing the discrete adapter, which pays PCIe for every spill plus wake-up
+and session compile; check Task Manager (Performance → GPU, the "Compute"
+engine) to see which adapter your build lands on. An explicit `CODESEARCH_BATCH_SIZE` still
 wins over the static cap; the longest-text guard always applies.
 
 ## MCP Configuration
