@@ -5564,6 +5564,12 @@ impl ServeState {
         // post-eviction compaction/unload passes.
         let mut evicted: Vec<String> = Vec::new();
         for alias in &to_evict {
+            // Cached C# symbol-index state must not outlive the repo (see
+            // clear_csharp_index_state): without this, an Error entry frozen
+            // from a lost double-open race renders red forever. Unconditional
+            // on the selection — a ghost alias (aged last_access, no repo
+            // state) is exactly the frozen-forever case.
+            self.clear_csharp_index_state(alias);
             let Some((_, state_removed)) = self.repos.remove(alias) else {
                 self.last_access.remove(alias);
                 continue;
@@ -5587,10 +5593,6 @@ impl ServeState {
             // bounded, so a stuck task still detaches.
             let joined = self.join_fsw_task_bounded(alias, true).await;
             if joined {
-                // Cached C# symbol-index state must not outlive the repo (see
-                // clear_csharp_index_state): without this, an Error entry
-                // frozen from a lost double-open race renders red forever.
-                self.clear_csharp_index_state(alias);
                 drop(state_removed); // release the state's own env hold before naming survivors
                 self.last_access.remove(alias);
                 info!("🕐 Evicted idle repo '{}' ({})", alias, closed_why);
