@@ -5568,10 +5568,12 @@ impl ServeState {
                 self.last_access.remove(alias);
                 continue;
             };
-            let (had_stores, cancel_token) = match &state_removed {
-                RepoState::Write { cancel_token, .. } => (true, Some(cancel_token.clone())),
-                RepoState::Warm { .. } | RepoState::Readonly { .. } => (true, None),
-                RepoState::Conflicted => (false, None),
+            let (had_stores, cancel_token, closed_why) = match &state_removed {
+                RepoState::Write { cancel_token, .. } => {
+                    (true, Some(cancel_token.clone()), "FSW stopped, DB closed")
+                }
+                RepoState::Warm { .. } | RepoState::Readonly { .. } => (true, None, "DB closed"),
+                RepoState::Conflicted => (false, None, "conflict state cleared"),
             };
             if let Some(token) = &cancel_token {
                 token.cancel();
@@ -5591,7 +5593,7 @@ impl ServeState {
                 self.clear_csharp_index_state(alias);
                 drop(state_removed); // release the state's own env hold before naming survivors
                 self.last_access.remove(alias);
-                info!("🕐 Evicted idle repo '{}' (FSW stopped, DB closed)", alias);
+                info!("🕐 Evicted idle repo '{}' ({})", alias, closed_why);
                 if had_stores {
                     self.warn_evicted_env_survivors(alias);
                 }

@@ -267,6 +267,101 @@ async fn fsw_start_blocked_by_a_slow_watcher_returns_on_cancel_within_the_join_w
     release.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Eviction of a repo whose FSW holder outlives the cooperative join must
+/// not wedge it: the eviction is deferred (the repo stays open and
+/// queryable, nothing caches Conflicted), and a later sweep completes it
+/// once the holder exits (todo #330).
+#[tokio::test]
+#[serial]
+async fn eviction_of_a_repo_whose_holder_outlives_the_join_is_deferred_not_wedged() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("stuckevict".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("stuckevict", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // Write state + an FSW task that ignores its cancel token and holds a
+    // stores clone — the wedge shape from the 2026-12-10 incident: the task's
+    // env hold outlives the cooperative join.
+    let token = tokio_util::sync::CancellationToken::new();
+    state.repos.insert(
+        "stuckevict".to_string(),
+        RepoState::Write {
+            stores: stores.clone(),
+            index_manager: None,
+            cancel_token: token.clone(),
+        },
+    );
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_clone = released.clone();
+    let task_stores = stores.clone();
+    state.fsw_tasks.insert(
+        "stuckevict".to_string(),
+        tokio::spawn(async move {
+            let _held = task_stores;
+            while !released_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }),
+    );
+    drop(stores); // the state and the task now hold the env
+
+    // Age the repo past the idle timeout.
+    state.last_access.insert(
+        "stuckevict".to_string(),
+        Instant::now() - state.idle_timeout(),
+    );
+
+    // First sweep: the join times out → eviction deferred, repo stays open.
+    let evicted = state.evict_idle_repos().await;
+    assert!(
+        evicted.is_empty(),
+        "a holder outliving the join must defer eviction, got: {evicted:?}"
+    );
+    {
+        let entry = state.repos.get("stuckevict");
+        assert!(
+            matches!(
+                entry.as_ref().map(|e| e.value()),
+                Some(RepoState::Write { .. })
+            ),
+            "the repo must stay open (queryable), not removed or Conflicted"
+        );
+    }
+    state
+        .get_or_open_stores("stuckevict", true)
+        .await
+        .expect("the deferred repo must stay queryable");
+
+    // The holder exits → the next sweep completes the eviction.
+    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The query above touched the idle clock; re-age it.
+    state.last_access.insert(
+        "stuckevict".to_string(),
+        Instant::now() - state.idle_timeout(),
+    );
+    let evicted = state.evict_idle_repos().await;
+    assert_eq!(evicted, vec!["stuckevict".to_string()]);
+    assert!(
+        state.repos.get("stuckevict").is_none(),
+        "eviction must complete once the holder drops"
+    );
+    state
+        .get_or_open_stores("stuckevict", true)
+        .await
+        .expect("the repo must reopen cleanly after the completed eviction");
+}
+
 #[tokio::test]
 async fn await_index_task_cancels_and_joins_indexing_task() {
     // FINDINGS #1: `remove_repo` stops an in-flight indexing pass via
