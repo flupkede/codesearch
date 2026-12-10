@@ -1,7 +1,9 @@
 use anyhow::{anyhow, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
+use notify_debouncer_full::{
+    new_debouncer_opt, Config as DebouncerConfig, DebounceEventResult, Debouncer, NoCache,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -99,7 +101,7 @@ struct ParentIgnore {
 /// 3. Batched events for efficient processing
 pub struct FileWatcher {
     root: PathBuf,
-    debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
+    debouncer: Option<Debouncer<RecommendedWatcher, NoCache>>,
     receiver: Option<Receiver<DebounceEventResult>>,
     /// Compiled .gitignore matcher for the repo root (None if no .gitignore found).
     gitignore: Option<Gitignore>,
@@ -284,18 +286,20 @@ impl FileWatcher {
     pub fn start(&mut self, debounce_ms: u64) -> Result<()> {
         let (tx, rx) = channel();
 
-        let debouncer = new_debouncer(
-            Duration::from_millis(debounce_ms),
-            None, // No tick rate
+        // NoCache: the default FileIdMap cache walks the whole watched tree with
+        // follow_links on every registration — uncancellable, ignores the ignore
+        // rules, and wedges start for minutes on junction-heavy trees (todo #330).
+        // Rename stitching is not needed: the FSW pipeline handles remove+create.
+        let debouncer = new_debouncer_opt(
+            DebouncerConfig::default().with_timeout(Duration::from_millis(debounce_ms)),
             tx,
+            NoCache,
         )
         .map_err(|e| anyhow!("Failed to create file watcher: {}", e))?;
 
         self.receiver = Some(rx);
         self.debouncer = Some(debouncer);
 
-        // Start watching the root directory (Debouncer implements Watcher directly
-        // since notify-debouncer-full 0.7 and tracks file-ID cache roots itself)
         if let Some(ref mut debouncer) = self.debouncer {
             debouncer
                 .watch(&self.root, RecursiveMode::Recursive)
@@ -1208,6 +1212,82 @@ mod tests {
             watcher.gitignore.is_none(),
             "Should have no gitignore matcher when no ignore files exist"
         );
+    }
+
+    /// The default FileIdMap cache walks the whole watched tree with
+    /// follow_links on every registration, so a junction-heavy checkout
+    /// (bun node_modules) wedged `start` for minutes (todo #330). NoCache
+    /// must keep start off the tree walk entirely.
+    #[test]
+    #[serial]
+    fn watcher_start_returns_promptly_over_junction_expansion() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // Exponential link fan-out: each level holds two links to the previous
+        // one, so a follow-links walk revisits every earlier level 2^n times —
+        // the same shape as the junction storm that wedged start, but bounded.
+        let base = root.join("l0");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.rs"), "fn a() {}").unwrap();
+        fs::write(base.join("b.rs"), "fn b() {}").unwrap();
+        let levels = 14;
+        let mut links = Vec::new();
+        for i in 1..=levels {
+            let level = root.join(format!("l{i}"));
+            fs::create_dir_all(&level).unwrap();
+            let prev = root.join(format!("l{}", i - 1));
+            links.push((level.join("j1"), prev.clone()));
+            links.push((level.join("j2"), prev));
+        }
+        make_links(&links);
+
+        let mut watcher = watcher_with_isolated_home(root.to_path_buf());
+        let began = std::time::Instant::now();
+        watcher.start(100).unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "watcher start walked the link tree for {:?}",
+            began.elapsed()
+        );
+    }
+
+    /// Junctions need `mklink /J` (no privilege required); one cmd process for
+    /// all of them. Unix gets a plain std symlink.
+    #[cfg(windows)]
+    fn make_links(links: &[(PathBuf, PathBuf)]) {
+        use std::os::windows::process::CommandExt;
+
+        let mut script = String::new();
+        for (link, target) in links {
+            if !script.is_empty() {
+                script.push_str(" & ");
+            }
+            script.push_str(&format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ));
+        }
+        // raw_arg: std's normal quoting escapes the embedded quotes as `\"`,
+        // which cmd cannot parse ("volume label syntax is incorrect").
+        let out = Command::new("cmd")
+            .arg("/c")
+            .raw_arg(&script)
+            .output()
+            .expect("spawn cmd for mklink");
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn make_links(links: &[(PathBuf, PathBuf)]) {
+        for (link, target) in links {
+            std::os::unix::fs::symlink(target, link).expect("symlink");
+        }
     }
 
     #[tokio::test]
