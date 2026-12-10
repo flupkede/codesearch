@@ -333,13 +333,17 @@ async fn eviction_of_a_repo_whose_holder_outlives_the_join_is_deferred_not_wedge
         assert!(
             matches!(
                 entry.as_ref().map(|e| e.value()),
-                Some(RepoState::Write { .. })
+                Some(RepoState::Warm { .. })
             ),
-            "the repo must stay open (queryable), not removed or Conflicted"
+            "the deferred repo must be re-inserted as Warm — open and queryable, \
+             with the next query re-arming FSW via the Warm→Write transition"
         );
     }
+    // touch=false: serve from the cached Warm state without triggering the
+    // Warm→Write FSW spawn (that path is pre-existing production behavior;
+    // here it would pull an embedder into the test).
     state
-        .get_or_open_stores("stuckevict", true)
+        .get_or_open_stores("stuckevict", false)
         .await
         .expect("the deferred repo must stay queryable");
 
@@ -360,6 +364,82 @@ async fn eviction_of_a_repo_whose_holder_outlives_the_join_is_deferred_not_wedge
         .get_or_open_stores("stuckevict", true)
         .await
         .expect("the repo must reopen cleanly after the completed eviction");
+}
+
+/// A remove_repo landing inside the deferred-eviction join window must not
+/// be undone by the re-insert: an unregistered alias gets no resurrected
+/// state (that would be a live env holder the reaper never re-selects — no
+/// last_access entry), and the orphaned state is dropped for the stuck
+/// task's registration-gated self-clean to handle (todo #330 final review).
+#[tokio::test]
+#[serial]
+async fn deferred_reinsert_dropped_when_the_alias_was_unregistered_during_the_join() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("rmrace".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("rmrace", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    let token = tokio_util::sync::CancellationToken::new();
+    state.repos.insert(
+        "rmrace".to_string(),
+        RepoState::Write {
+            stores: stores.clone(),
+            index_manager: None,
+            cancel_token: token.clone(),
+        },
+    );
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_clone = released.clone();
+    let task_stores = stores.clone();
+    state.fsw_tasks.insert(
+        "rmrace".to_string(),
+        tokio::spawn(async move {
+            let _held = task_stores;
+            while !released_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }),
+    );
+    drop(stores);
+
+    // The rm landed mid-join: the alias is gone from the registration.
+    {
+        let mut cfg = state.config.write().unwrap();
+        assert!(
+            cfg.unregister_alias("rmrace"),
+            "unregistration must succeed"
+        );
+    }
+
+    state
+        .last_access
+        .insert("rmrace".to_string(), Instant::now() - state.idle_timeout());
+
+    let evicted = state.evict_idle_repos().await;
+    assert!(
+        evicted.is_empty(),
+        "an unregistered alias's deferred eviction completes nothing, got: {evicted:?}"
+    );
+    assert!(
+        state.repos.get("rmrace").is_none(),
+        "the orphaned state must be dropped, not resurrected"
+    );
+    assert!(
+        !state.last_access.contains_key("rmrace"),
+        "the ghost's idle clock must be dropped so no sweep re-selects it"
+    );
+    released.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[tokio::test]

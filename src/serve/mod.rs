@@ -3568,7 +3568,7 @@ impl ServeState {
                 let state_for_task = Arc::clone(self);
 
                 let fsw_handle = tokio::spawn(async move {
-                    if let Err(e) = im_for_task.start_watching().await {
+                    if let Err(e) = im_for_task.start_watching(&token_for_task).await {
                         tracing::warn!("Could not pre-start FSW for '{}': {}", alias_bg, e);
                     }
 
@@ -4125,7 +4125,7 @@ impl ServeState {
 
                     let fsw_handle = tokio::spawn(async move {
                         // Pre-start FSW so changes during initial refresh aren't lost
-                        if let Err(e) = im_for_task.start_watching().await {
+                        if let Err(e) = im_for_task.start_watching(&token_for_task).await {
                             tracing::warn!("Could not pre-start FSW for '{}': {}", alias_clone, e);
                         }
 
@@ -4254,7 +4254,7 @@ impl ServeState {
                         return;
                     }
 
-                    if let Err(e) = im_for_task.start_watching().await {
+                    if let Err(e) = im_for_task.start_watching(&token_for_task).await {
                         tracing::warn!(
                             "Lazy FSW start for '{}': pre-start failed: {}",
                             alias_bg,
@@ -5605,12 +5605,45 @@ impl ServeState {
             // The task still holds the env: leaving the repo removed
             // would make the next query cold-open into the double-open
             // guard and cache Conflicted for as long as the holder lives.
-            // Put the state back so the repo stays open and queryable;
-            // last_access is untouched, so the next sweep re-selects the
-            // alias and retries the join. A racing cold-open that cached
-            // Conflicted during the join window is overwritten by the
-            // live state — the repo recovers instead of staying red.
-            self.repos.insert(alias.clone(), state_removed);
+            // Re-insert as Warm so the repo stays open and queryable AND
+            // the next query re-arms FSW through the existing Warm→Write
+            // transition — the cancelled task exits at its next check, and
+            // a busy repo would otherwise serve watcherless until it idled
+            // out (todo #330 final review). last_access is untouched, so
+            // the next sweep re-selects the alias and retries the join on
+            // the old handle; a racing cold-open's Conflicted entry is
+            // overwritten by the live state.
+            let still_registered = self
+                .config
+                .read()
+                .ok()
+                .is_some_and(|c| c.resolve(alias).is_some());
+            if still_registered {
+                let stores = match state_removed {
+                    RepoState::Write { stores, .. } => stores,
+                    RepoState::Warm { stores } | RepoState::Readonly { stores } => stores,
+                    RepoState::Conflicted => {
+                        // No stores to keep open; the old Conflicted arm
+                        // just dropped the alias's idle clock.
+                        self.last_access.remove(alias);
+                        continue;
+                    }
+                };
+                self.repos.insert(alias.clone(), RepoState::Warm { stores });
+            } else {
+                // remove_repo landed inside the join window: the alias is
+                // unregistered, so a re-inserted state would be a live env
+                // holder the reaper never re-selects (no last_access) —
+                // the worktree would stay locked until a query or restart.
+                // Drop it; the stuck task's registration-gated self-clean
+                // frees the DB dir when it exits. The re-inserted join
+                // handle stays in fsw_tasks for drain_removed_repos to reap.
+                self.last_access.remove(alias);
+                info!(
+                    "🕐 Eviction of '{}' deferred while it was being removed; dropped the orphaned state",
+                    alias
+                );
+            }
             self.warn_env_holders(alias, true);
         }
 

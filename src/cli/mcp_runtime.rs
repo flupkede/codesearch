@@ -811,7 +811,7 @@ pub async fn run_mcp_server_with_options(
         tokio::spawn(async move {
             // Step 0: Pre-start FSW to collect file change events during refresh
             // This ensures changes made while the refresh is running are not missed
-            if let Err(e) = index_manager_arc.start_watching().await {
+            if let Err(e) = index_manager_arc.start_watching(&bg_cancel_token).await {
                 tracing::warn!("⚠️ Could not pre-start file watcher: {}", e);
             }
 

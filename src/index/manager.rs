@@ -1599,23 +1599,33 @@ impl IndexManager {
     /// Call this BEFORE a long-running operation (like incremental refresh) to capture
     /// file changes that happen during that operation. Then call `start_file_watcher()`
     /// afterwards to begin processing the buffered events.
-    pub async fn start_watching(&self) -> Result<()> {
+    /// Pre-start the watcher so events during the initial refresh are not
+    /// lost. Routes through the same cancellable off-worker helper the FSW
+    /// task uses, so a stuck start cannot pin the caller — this is the
+    /// primary start site for all three FSW spawn paths (todo #330).
+    pub async fn start_watching(&self, cancel_token: &CancellationToken) -> Result<()> {
         // Diagnostic so a slow watcher start is visible before it wedges
         // anything downstream (todo #330).
+        let label = self.codebase_path.display().to_string();
         info!(
             "👀 Pre-starting file watcher for '{}' ({})",
             self.codebase_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.codebase_path.display().to_string()),
-            self.codebase_path.display()
+                .unwrap_or_else(|| label.clone()),
+            label
         );
-        let mut w = self.watcher.lock().await;
-        if !w.is_started() {
-            w.start(DEFAULT_FSW_DEBOUNCE_MS)?;
+        let res = Self::start_watcher_cancellable(
+            self.watcher.clone(),
+            DEFAULT_FSW_DEBOUNCE_MS,
+            cancel_token,
+            &label,
+        )
+        .await;
+        if res.is_ok() {
             info!("👀 File watcher pre-started (collecting events)");
         }
-        Ok(())
+        res
     }
 
     /// Spawn the per-repo symbol-rebuild runner (at most one alive — the
