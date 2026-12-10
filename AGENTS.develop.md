@@ -238,10 +238,13 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 | Branch | Description |
 |---|
+| `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** — FSW start wedge fixed (todo #330): the debouncer drops the Windows/macOS FileIdMap for NoCache so `FileWatcher::start` no longer walks the whole tree following junctions; the start runs cancellably via spawn_blocking + select! (a stuck start owns only the watcher Arc, the task's store Arcs drop on cancel); and a timed-out eviction join defers — the repo stays open and queryable, the join is retried on the next reaper sweep — instead of leaving it removed, reopenable into the double-open guard and cached Conflicted.
 
 - **Pending** — idle repos wake on a branch switch (todo #329): a throttled HEAD-file sweep (`CODESEARCH_WAKE_POLL_SECS`/`CODESEARCH_WAKE_ENABLED`) detects switches on unwatched repos spawn-free, debounces with the shared branch-flush window, and opens the repo like a first call so both indexes converge with the restore gate; the ready verdict folds the symbol state in via the one `SymbolIndexer::classify` ladder, and an open-time drift check queues the full symbol rebuild when the stored SCIP head differs from the current HEAD.
 
