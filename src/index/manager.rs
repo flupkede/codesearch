@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 // Lifecycle + watching stay CLI; the lock/store half lives in
 // codesearch_core::index (SharedStores re-exported by the parent module).
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use codesearch_core::index::SharedStores;
 
 /// Signal sent to the serve layer about a watcher-triggered symbol rebuild.
@@ -1600,6 +1600,16 @@ impl IndexManager {
     /// file changes that happen during that operation. Then call `start_file_watcher()`
     /// afterwards to begin processing the buffered events.
     pub async fn start_watching(&self) -> Result<()> {
+        // Diagnostic so a slow watcher start is visible before it wedges
+        // anything downstream (todo #330).
+        info!(
+            "👀 Pre-starting file watcher for '{}' ({})",
+            self.codebase_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.codebase_path.display().to_string()),
+            self.codebase_path.display()
+        );
         let mut w = self.watcher.lock().await;
         if !w.is_started() {
             w.start(DEFAULT_FSW_DEBOUNCE_MS)?;
@@ -2106,6 +2116,38 @@ impl IndexManager {
         }
     }
 
+    /// Start the watcher off the async worker and cancellably (todo #330): the
+    /// blocking start owns only the watcher Arc, so when the cancel token
+    /// fires this returns at once and the task's store Arcs drop with it —
+    /// the eviction join then lands inside the cooperative window even while
+    /// the start itself is stuck.
+    pub(crate) async fn start_watcher_cancellable(
+        watcher: Arc<Mutex<FileWatcher>>,
+        debounce_ms: u64,
+        cancel_token: &CancellationToken,
+        repo_label: &str,
+    ) -> Result<()> {
+        let started = tokio::task::spawn_blocking(move || {
+            let mut w = watcher.blocking_lock();
+            if w.is_started() {
+                return Ok(());
+            }
+            w.start(debounce_ms)
+        });
+        tokio::select! {
+            res = started => {
+                res.unwrap_or_else(|e| Err(anyhow!("watcher start task panicked: {e}")))
+            }
+            _ = cancel_token.cancelled() => {
+                info!(
+                    "👀 FSW start for '{}' cancelled; blocking start detached (owns only the watcher)",
+                    repo_label
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// Start the background file watcher.
     ///
     /// This is the **second method call** - should be called after `new()`.
@@ -2167,17 +2209,20 @@ impl IndexManager {
                 path.display()
             );
 
-            // Start the watcher inside the task (if not already started by start_watching)
+            // Start the watcher inside the task (if not already started by
+            // start_watching) — off the async worker and cancellable, so a
+            // stuck start cannot pin this task past the eviction join window
+            // (todo #330).
+            if let Err(e) = Self::start_watcher_cancellable(
+                watcher.clone(),
+                DEFAULT_FSW_DEBOUNCE_MS,
+                &cancel_token,
+                &repo_label,
+            )
+            .await
             {
-                let mut w = watcher.lock().await;
-                if !w.is_started() {
-                    if let Err(e) = w.start(DEFAULT_FSW_DEBOUNCE_MS) {
-                        error!("❌ Failed to start file watcher: {}", e);
-                        return;
-                    }
-                } else {
-                    debug!("👀 File watcher already started (pre-started), skipping init");
-                }
+                error!("❌ Failed to start file watcher: {}", e);
+                return;
             }
 
             // Event buffers - use HashSet to deduplicate

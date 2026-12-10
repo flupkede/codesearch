@@ -110,6 +110,11 @@ pub struct FileWatcher {
     parent_gitignores: Vec<ParentIgnore>,
     /// Whitelist matcher (.codesearchinclude); None = no whitelist active.
     include_matcher: Option<Gitignore>,
+    /// Test-only: when set, `start` spins (50ms slices, 10s cap) until the
+    /// flag flips, so tests can pin the cancellable-start behavior (todo
+    /// #330) without leaving a sleeping thread for the runtime to wait on.
+    #[cfg(test)]
+    start_delay: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl FileWatcher {
@@ -125,7 +130,19 @@ impl FileWatcher {
             gitignore,
             parent_gitignores,
             include_matcher,
+            #[cfg(test)]
+            start_delay: None,
         }
+    }
+
+    /// Test-only hook: make `start` block until the flag flips, so tests can
+    /// pin the cancellable-start behavior (todo #330).
+    #[cfg(test)]
+    pub(crate) fn set_start_delay_for_tests(
+        &mut self,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.start_delay = Some(release);
     }
 
     /// Resolve the actual `.git` directory for a repo root.
@@ -284,6 +301,16 @@ impl FileWatcher {
 
     /// Start watching for file changes
     pub fn start(&mut self, debounce_ms: u64) -> Result<()> {
+        #[cfg(test)]
+        if let Some(release) = &self.start_delay {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !release.load(std::sync::atomic::Ordering::Relaxed)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
         let (tx, rx) = channel();
 
         // NoCache: the default FileIdMap cache walks the whole watched tree with

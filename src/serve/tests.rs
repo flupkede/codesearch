@@ -221,6 +221,52 @@ async fn await_fsw_shutdown_noop_on_missing_alias() {
     assert!(state.fsw_tasks.is_empty());
 }
 
+/// A blocked watcher start must not pin the FSW task past the eviction
+/// join: once the cancel token fires, the task returns within the
+/// cooperative window while the blocking start is still running (todo #330).
+#[tokio::test]
+async fn fsw_start_blocked_by_a_slow_watcher_returns_on_cancel_within_the_join_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut watcher = crate::watch::FileWatcher::new(tmp.path().to_path_buf());
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    watcher.set_start_delay_for_tests(release.clone());
+    let watcher = std::sync::Arc::new(tokio::sync::Mutex::new(watcher));
+    let token = tokio_util::sync::CancellationToken::new();
+
+    let task = tokio::spawn({
+        let watcher = watcher.clone();
+        let token = token.clone();
+        async move {
+            IndexManager::start_watcher_cancellable(
+                watcher,
+                crate::constants::DEFAULT_FSW_DEBOUNCE_MS,
+                &token,
+                "delayed-start",
+            )
+            .await
+        }
+    });
+
+    // Let the task enter the blocking start (it spins until released).
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    token.cancel();
+
+    let joined = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+        task,
+    )
+    .await;
+    assert!(
+        joined.is_ok(),
+        "task did not exit within the cooperative window while start was blocked"
+    );
+    assert!(
+        joined.unwrap().unwrap().is_ok(),
+        "cancelled start must not surface as an error"
+    );
+    release.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[tokio::test]
 async fn await_index_task_cancels_and_joins_indexing_task() {
     // FINDINGS #1: `remove_repo` stops an in-flight indexing pass via

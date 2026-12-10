@@ -3219,6 +3219,63 @@ impl ServeState {
     /// Await the completion of a repo's background FSW task (if any) and drop
     /// its handle.
     ///
+    /// Bounded cooperative join of the FSW task registered for `alias`.
+    /// Returns true when the task exited (or none was registered), false on
+    /// timeout. We do NOT abort on timeout: an FSW refresh can also be parked
+    /// inside an uninterruptible `build_index` on a `spawn_blocking` thread;
+    /// aborting would detach that task and drop its post-build self-cleanup.
+    /// On timeout the handle is detached — unless `keep_on_timeout`, in which
+    /// case it is re-inserted so a later sweep can retry the join (the
+    /// deferred-eviction path, todo #330).
+    async fn join_fsw_task_bounded(&self, alias: &str, keep_on_timeout: bool) -> bool {
+        let Some((_, mut handle)) = self.fsw_tasks.remove(alias) else {
+            return true;
+        };
+        // Await through &mut so the owned handle survives a timeout and can be
+        // re-inserted for the retry sweep.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            &mut handle,
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                tracing::debug!("FSW task for '{}' exited cleanly", alias);
+                true
+            }
+            Ok(Err(join_err)) => {
+                tracing::warn!(
+                    "FSW task for '{}' panicked during shutdown: {}",
+                    alias,
+                    join_err
+                );
+                true
+            }
+            Err(_) => {
+                if keep_on_timeout {
+                    self.fsw_tasks.insert(alias.to_string(), handle);
+                    tracing::warn!(
+                        "FSW task for '{}' did not exit within {}s cooperative window; \
+                         eviction deferred — the join is retried on the next sweep",
+                        alias,
+                        crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS,
+                    );
+                } else {
+                    tracing::warn!(
+                        "FSW task for '{}' did not exit within {}s cooperative window; \
+                         detaching — its post-build guard will self-clean the DB dir",
+                        alias,
+                        crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Cancel-and-join helper for the non-eviction callers: the handle is
+    /// always released (detached on timeout), matching the pre-#330 semantics.
+    ///
     /// MUST be called AFTER the task has been signalled to stop — i.e. the
     /// caller has already invoked [`Self::stop_fsw`] (which cancels the
     /// `CancellationToken`) or otherwise cancelled the token. Once the task
@@ -3232,38 +3289,7 @@ impl ServeState {
     /// logged. The DB delete retry-loop in `remove_repo` remains as a
     /// fallback for that edge case.
     async fn await_fsw_shutdown(&self, alias: &str) {
-        if let Some((_, handle)) = self.fsw_tasks.remove(alias) {
-            // Bounded cooperative join, same rationale as `await_index_task`:
-            // we do NOT abort on timeout. An FSW refresh can also be parked
-            // inside an uninterruptible `build_index` on a `spawn_blocking`
-            // thread; aborting would detach that task and drop its post-build
-            // self-cleanup. Detaching lets the guard run and clean up.
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
-                handle,
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    tracing::debug!("FSW task for '{}' exited cleanly", alias);
-                }
-                Ok(Err(join_err)) => {
-                    tracing::warn!(
-                        "FSW task for '{}' panicked during shutdown: {}",
-                        alias,
-                        join_err
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "FSW task for '{}' did not exit within {}s cooperative window; \
-                         detaching — its post-build guard will self-clean the DB dir",
-                        alias,
-                        crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS,
-                    );
-                }
-            }
-        }
+        self.join_fsw_task_bounded(alias, false).await;
     }
 
     /// Cancel and wait (bounded) for the background *indexing* task for
@@ -5427,17 +5453,35 @@ impl ServeState {
     ///
     /// Returns the holder descriptions so tests can assert on them.
     fn warn_evicted_env_survivors(&self, alias: &str) -> Vec<String> {
+        self.warn_env_holders(alias, false)
+    }
+
+    /// Scan the in-process LMDB holders of `alias`'s DB dir and warn with the
+    /// right context: after a completed eviction the repo cannot reopen until
+    /// the holder drops; after a deferred eviction (join timed out, todo
+    /// #330) the repo is still open and queryable and the join is retried.
+    /// Returns the holder descriptions so tests can assert on them.
+    fn warn_env_holders(&self, alias: &str, deferred: bool) -> Vec<String> {
         let Some(project_path) = self.config.read().ok().and_then(|c| c.resolve(alias)) else {
             return Vec::new();
         };
         let holders = crate::lmdb_registry::open_holders_under(&project_path.join(DB_DIR_NAME));
         if !holders.is_empty() {
-            tracing::warn!(
-                "⚠️ Evicted '{}' but its LMDB env is still held in-process ({}) — \
-                 the repo cannot reopen until the holder drops; the next query retries",
-                alias,
-                holders.join(", ")
-            );
+            if deferred {
+                tracing::warn!(
+                    "⚠️ Eviction of '{}' deferred — its LMDB env is still held in-process ({}) — \
+                     the repo stays open and queryable; the join is retried on the next sweep",
+                    alias,
+                    holders.join(", ")
+                );
+            } else {
+                tracing::warn!(
+                    "⚠️ Evicted '{}' but its LMDB env is still held in-process ({}) — \
+                     the repo cannot reopen until the holder drops; the next query retries",
+                    alias,
+                    holders.join(", ")
+                );
+            }
         }
         holders
     }
@@ -5515,30 +5559,22 @@ impl ServeState {
             return Vec::new();
         }
 
+        // Only aliases whose eviction actually completed are returned: a
+        // deferred one stays open (still serving) and must not feed the
+        // post-eviction compaction/unload passes.
+        let mut evicted: Vec<String> = Vec::new();
         for alias in &to_evict {
-            // Cached C# symbol-index state must not outlive the repo (see
-            // clear_csharp_index_state): without this, an Error entry frozen
-            // from a lost double-open race renders red forever.
-            self.clear_csharp_index_state(alias);
-            let mut had_stores = false;
-            match self.repos.remove(alias) {
-                Some((_, RepoState::Write { cancel_token, .. })) => {
-                    cancel_token.cancel();
-                    had_stores = true;
-                    self.last_access.remove(alias);
-                    info!("🕐 Evicted idle repo '{}' (FSW stopped, DB closed)", alias);
-                }
-                Some((_, RepoState::Warm { .. } | RepoState::Readonly { .. })) => {
-                    had_stores = true;
-                    self.last_access.remove(alias);
-                    info!("🕐 Evicted idle repo '{}' (DB closed)", alias);
-                }
-                Some((_, RepoState::Conflicted)) => {
-                    self.last_access.remove(alias);
-                }
-                None => {
-                    self.last_access.remove(alias);
-                }
+            let Some((_, state_removed)) = self.repos.remove(alias) else {
+                self.last_access.remove(alias);
+                continue;
+            };
+            let (had_stores, cancel_token) = match &state_removed {
+                RepoState::Write { cancel_token, .. } => (true, Some(cancel_token.clone())),
+                RepoState::Warm { .. } | RepoState::Readonly { .. } => (true, None),
+                RepoState::Conflicted => (false, None),
+            };
+            if let Some(token) = &cancel_token {
+                token.cancel();
             }
             // Join the cancelled FSW task (no-op when there is none) instead
             // of detaching it: a query racing the detached drain cold-opened
@@ -5547,20 +5583,41 @@ impl ServeState {
             // failed while the holder lived (2026-12-08 opencode incident,
             // repo rendered ✗ error until serve restarted). The join is
             // bounded, so a stuck task still detaches.
-            self.await_fsw_shutdown(alias).await;
-            if had_stores {
-                self.warn_evicted_env_survivors(alias);
+            let joined = self.join_fsw_task_bounded(alias, true).await;
+            if joined {
+                // Cached C# symbol-index state must not outlive the repo (see
+                // clear_csharp_index_state): without this, an Error entry
+                // frozen from a lost double-open race renders red forever.
+                self.clear_csharp_index_state(alias);
+                drop(state_removed); // release the state's own env hold before naming survivors
+                self.last_access.remove(alias);
+                info!("🕐 Evicted idle repo '{}' (FSW stopped, DB closed)", alias);
+                if had_stores {
+                    self.warn_evicted_env_survivors(alias);
+                }
+                evicted.push(alias.clone());
+                continue;
             }
+            // The task still holds the env: leaving the repo removed
+            // would make the next query cold-open into the double-open
+            // guard and cache Conflicted for as long as the holder lives.
+            // Put the state back so the repo stays open and queryable;
+            // last_access is untouched, so the next sweep re-selects the
+            // alias and retries the join. A racing cold-open that cached
+            // Conflicted during the join window is overwritten by the
+            // live state — the repo recovers instead of staying red.
+            self.repos.insert(alias.clone(), state_removed);
+            self.warn_env_holders(alias, true);
         }
 
         if !to_evict.is_empty() {
             info!(
                 "🕐 Idle reaper: evicted {} repo(s), {} still open",
-                to_evict.len(),
+                evicted.len(),
                 self.repos.len()
             );
         }
-        to_evict
+        evicted
     }
 
     /// Recover repos that were opened readonly by the lock-contention fallback
