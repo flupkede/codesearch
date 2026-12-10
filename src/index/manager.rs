@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 // Lifecycle + watching stay CLI; the lock/store half lives in
 // codesearch_core::index (SharedStores re-exported by the parent module).
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use codesearch_core::index::SharedStores;
 
 /// Signal sent to the serve layer about a watcher-triggered symbol rebuild.
@@ -272,8 +272,9 @@ fn requeue_recreated_removals(
 /// Debounced Git HEAD-move flush decision: true when the quiet window
 /// (`SCIP_CSHARP_DEBOUNCE_MS`) has elapsed since the last move, or the
 /// staleness cap (`SCIP_BRANCH_DEBOUNCE_MAX_MS`) since the first — a
-/// continuous move storm must not keep the index endlessly stale.
-fn branch_flush_due(
+/// continuous move storm must not keep the index endlessly stale. Shared
+/// with the wake sweep's debounce (todo #329): same shape, same constants.
+pub(crate) fn branch_flush_due(
     pending: bool,
     first: Option<std::time::Instant>,
     last: Option<std::time::Instant>,
@@ -1598,13 +1599,33 @@ impl IndexManager {
     /// Call this BEFORE a long-running operation (like incremental refresh) to capture
     /// file changes that happen during that operation. Then call `start_file_watcher()`
     /// afterwards to begin processing the buffered events.
-    pub async fn start_watching(&self) -> Result<()> {
-        let mut w = self.watcher.lock().await;
-        if !w.is_started() {
-            w.start(DEFAULT_FSW_DEBOUNCE_MS)?;
+    /// Pre-start the watcher so events during the initial refresh are not
+    /// lost. Routes through the same cancellable off-worker helper the FSW
+    /// task uses, so a stuck start cannot pin the caller — this is the
+    /// primary start site for all three FSW spawn paths (todo #330).
+    pub async fn start_watching(&self, cancel_token: &CancellationToken) -> Result<()> {
+        // Diagnostic so a slow watcher start is visible before it wedges
+        // anything downstream (todo #330).
+        let label = self.codebase_path.display().to_string();
+        info!(
+            "👀 Pre-starting file watcher for '{}' ({})",
+            self.codebase_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| label.clone()),
+            label
+        );
+        let res = Self::start_watcher_cancellable(
+            self.watcher.clone(),
+            DEFAULT_FSW_DEBOUNCE_MS,
+            cancel_token,
+            &label,
+        )
+        .await;
+        if res.is_ok() {
             info!("👀 File watcher pre-started (collecting events)");
         }
-        Ok(())
+        res
     }
 
     /// Spawn the per-repo symbol-rebuild runner (at most one alive — the
@@ -2105,6 +2126,38 @@ impl IndexManager {
         }
     }
 
+    /// Start the watcher off the async worker and cancellably (todo #330): the
+    /// blocking start owns only the watcher Arc, so when the cancel token
+    /// fires this returns at once and the task's store Arcs drop with it —
+    /// the eviction join then lands inside the cooperative window even while
+    /// the start itself is stuck.
+    pub(crate) async fn start_watcher_cancellable(
+        watcher: Arc<Mutex<FileWatcher>>,
+        debounce_ms: u64,
+        cancel_token: &CancellationToken,
+        repo_label: &str,
+    ) -> Result<()> {
+        let started = tokio::task::spawn_blocking(move || {
+            let mut w = watcher.blocking_lock();
+            if w.is_started() {
+                return Ok(());
+            }
+            w.start(debounce_ms)
+        });
+        tokio::select! {
+            res = started => {
+                res.unwrap_or_else(|e| Err(anyhow!("watcher start task panicked: {e}")))
+            }
+            _ = cancel_token.cancelled() => {
+                info!(
+                    "👀 FSW start for '{}' cancelled; blocking start detached (owns only the watcher)",
+                    repo_label
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// Start the background file watcher.
     ///
     /// This is the **second method call** - should be called after `new()`.
@@ -2166,17 +2219,20 @@ impl IndexManager {
                 path.display()
             );
 
-            // Start the watcher inside the task (if not already started by start_watching)
+            // Start the watcher inside the task (if not already started by
+            // start_watching) — off the async worker and cancellable, so a
+            // stuck start cannot pin this task past the eviction join window
+            // (todo #330).
+            if let Err(e) = Self::start_watcher_cancellable(
+                watcher.clone(),
+                DEFAULT_FSW_DEBOUNCE_MS,
+                &cancel_token,
+                &repo_label,
+            )
+            .await
             {
-                let mut w = watcher.lock().await;
-                if !w.is_started() {
-                    if let Err(e) = w.start(DEFAULT_FSW_DEBOUNCE_MS) {
-                        error!("❌ Failed to start file watcher: {}", e);
-                        return;
-                    }
-                } else {
-                    debug!("👀 File watcher already started (pre-started), skipping init");
-                }
+                error!("❌ Failed to start file watcher: {}", e);
+                return;
             }
 
             // Event buffers - use HashSet to deduplicate
@@ -2235,6 +2291,56 @@ impl IndexManager {
             let mut branch_pending = false;
             let mut branch_first_move: Option<std::time::Instant> = None;
             let mut branch_last_move: Option<std::time::Instant> = None;
+
+            // Open-time symbol drift check: the GitHeadWatcher baseline starts
+            // now, so a branch switch that happened while the repo was closed
+            // or warm is invisible to the loop below. Compare each stored SCIP
+            // head against the current HEAD once; a mismatch queues the same
+            // FULL rebuild a branch flush would have run (todo #329).
+            {
+                let drift_registry = symbol_registry.clone();
+                let drift_path = path.clone();
+                let drift_db = db_path.clone();
+                let drifted: Vec<String> = tokio::task::spawn_blocking(move || {
+                    let current = crate::symbols::current_git_head(&drift_path);
+                    crate::symbols::drifted_symbol_languages(
+                        &drift_registry,
+                        &drift_path,
+                        &drift_db,
+                        current.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("symbol drift check panicked: {:?}", e);
+                    Vec::new()
+                });
+                if !drifted.is_empty() {
+                    info!(
+                        "🔀 [{}] symbol index built on another HEAD ({}), queueing full rebuild",
+                        repo_label,
+                        drifted.join(", ")
+                    );
+                    let mut queue = symbol_rebuild_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    queue.enqueue_full(PendingFullKind::Branch);
+                    if queue.ensure_runner() {
+                        drop(Self::spawn_symbol_rebuild_runner(
+                            symbol_registry.clone(),
+                            path.clone(),
+                            db_path.clone(),
+                            repo_label.clone(),
+                            csharp_notifier.clone(),
+                            indexing_cb.clone(),
+                            cancel_token.clone(),
+                            symbol_rebuild_guard.clone(),
+                            symbol_rebuild_queue.clone(),
+                        ));
+                    }
+                    drop(queue);
+                }
+            }
 
             loop {
                 // Check if shutdown was requested

@@ -221,6 +221,227 @@ async fn await_fsw_shutdown_noop_on_missing_alias() {
     assert!(state.fsw_tasks.is_empty());
 }
 
+/// A blocked watcher start must not pin the FSW task past the eviction
+/// join: once the cancel token fires, the task returns within the
+/// cooperative window while the blocking start is still running (todo #330).
+#[tokio::test]
+async fn fsw_start_blocked_by_a_slow_watcher_returns_on_cancel_within_the_join_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut watcher = crate::watch::FileWatcher::new(tmp.path().to_path_buf());
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    watcher.set_start_delay_for_tests(release.clone());
+    let watcher = std::sync::Arc::new(tokio::sync::Mutex::new(watcher));
+    let token = tokio_util::sync::CancellationToken::new();
+
+    let task = tokio::spawn({
+        let watcher = watcher.clone();
+        let token = token.clone();
+        async move {
+            IndexManager::start_watcher_cancellable(
+                watcher,
+                crate::constants::DEFAULT_FSW_DEBOUNCE_MS,
+                &token,
+                "delayed-start",
+            )
+            .await
+        }
+    });
+
+    // Let the task enter the blocking start (it spins until released).
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    token.cancel();
+
+    let joined = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+        task,
+    )
+    .await;
+    assert!(
+        joined.is_ok(),
+        "task did not exit within the cooperative window while start was blocked"
+    );
+    assert!(
+        joined.unwrap().unwrap().is_ok(),
+        "cancelled start must not surface as an error"
+    );
+    release.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Eviction of a repo whose FSW holder outlives the cooperative join must
+/// not wedge it: the eviction is deferred (the repo stays open and
+/// queryable, nothing caches Conflicted), and a later sweep completes it
+/// once the holder exits (todo #330).
+#[tokio::test]
+#[serial]
+async fn eviction_of_a_repo_whose_holder_outlives_the_join_is_deferred_not_wedged() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("stuckevict".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("stuckevict", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    // Write state + an FSW task that ignores its cancel token and holds a
+    // stores clone — the wedge shape from the 2026-12-10 incident: the task's
+    // env hold outlives the cooperative join.
+    let token = tokio_util::sync::CancellationToken::new();
+    state.repos.insert(
+        "stuckevict".to_string(),
+        RepoState::Write {
+            stores: stores.clone(),
+            index_manager: None,
+            cancel_token: token.clone(),
+        },
+    );
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_clone = released.clone();
+    let task_stores = stores.clone();
+    state.fsw_tasks.insert(
+        "stuckevict".to_string(),
+        tokio::spawn(async move {
+            let _held = task_stores;
+            while !released_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }),
+    );
+    drop(stores); // the state and the task now hold the env
+
+    // Age the repo past the idle timeout.
+    state.last_access.insert(
+        "stuckevict".to_string(),
+        Instant::now() - state.idle_timeout(),
+    );
+
+    // First sweep: the join times out → eviction deferred, repo stays open.
+    let evicted = state.evict_idle_repos().await;
+    assert!(
+        evicted.is_empty(),
+        "a holder outliving the join must defer eviction, got: {evicted:?}"
+    );
+    {
+        let entry = state.repos.get("stuckevict");
+        assert!(
+            matches!(
+                entry.as_ref().map(|e| e.value()),
+                Some(RepoState::Warm { .. })
+            ),
+            "the deferred repo must be re-inserted as Warm — open and queryable, \
+             with the next query re-arming FSW via the Warm→Write transition"
+        );
+    }
+    // touch=false: serve from the cached Warm state without triggering the
+    // Warm→Write FSW spawn (that path is pre-existing production behavior;
+    // here it would pull an embedder into the test).
+    state
+        .get_or_open_stores("stuckevict", false)
+        .await
+        .expect("the deferred repo must stay queryable");
+
+    // The holder exits → the next sweep completes the eviction.
+    released.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The query above touched the idle clock; re-age it.
+    state.last_access.insert(
+        "stuckevict".to_string(),
+        Instant::now() - state.idle_timeout(),
+    );
+    let evicted = state.evict_idle_repos().await;
+    assert_eq!(evicted, vec!["stuckevict".to_string()]);
+    assert!(
+        state.repos.get("stuckevict").is_none(),
+        "eviction must complete once the holder drops"
+    );
+    state
+        .get_or_open_stores("stuckevict", true)
+        .await
+        .expect("the repo must reopen cleanly after the completed eviction");
+}
+
+/// A remove_repo landing inside the deferred-eviction join window must not
+/// be undone by the re-insert: an unregistered alias gets no resurrected
+/// state (that would be a live env holder the reaper never re-selects — no
+/// last_access entry), and the orphaned state is dropped for the stuck
+/// task's registration-gated self-clean to handle (todo #330 final review).
+#[tokio::test]
+#[serial]
+async fn deferred_reinsert_dropped_when_the_alias_was_unregistered_during_the_join() {
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = crate::cache::safe_canonicalize(tmp.path()).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.register_with_alias(repo_path.clone(), Some("rmrace".to_string()))
+            .unwrap();
+    }
+    let db_path = repo_path.join(DB_DIR_NAME);
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("rmrace", &db_path, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("brand-new repo must open Write");
+    };
+
+    let token = tokio_util::sync::CancellationToken::new();
+    state.repos.insert(
+        "rmrace".to_string(),
+        RepoState::Write {
+            stores: stores.clone(),
+            index_manager: None,
+            cancel_token: token.clone(),
+        },
+    );
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_clone = released.clone();
+    let task_stores = stores.clone();
+    state.fsw_tasks.insert(
+        "rmrace".to_string(),
+        tokio::spawn(async move {
+            let _held = task_stores;
+            while !released_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }),
+    );
+    drop(stores);
+
+    // The rm landed mid-join: the alias is gone from the registration.
+    {
+        let mut cfg = state.config.write().unwrap();
+        assert!(
+            cfg.unregister_alias("rmrace"),
+            "unregistration must succeed"
+        );
+    }
+
+    state
+        .last_access
+        .insert("rmrace".to_string(), Instant::now() - state.idle_timeout());
+
+    let evicted = state.evict_idle_repos().await;
+    assert!(
+        evicted.is_empty(),
+        "an unregistered alias's deferred eviction completes nothing, got: {evicted:?}"
+    );
+    assert!(
+        state.repos.get("rmrace").is_none(),
+        "the orphaned state must be dropped, not resurrected"
+    );
+    assert!(
+        !state.last_access.contains_key("rmrace"),
+        "the ghost's idle clock must be dropped so no sweep re-selects it"
+    );
+    released.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[tokio::test]
 async fn await_index_task_cancels_and_joins_indexing_task() {
     // FINDINGS #1: `remove_repo` stops an in-flight indexing pass via
@@ -912,7 +1133,7 @@ fn state_with_config(config: ReposConfig) -> ServeState {
 ///
 /// Callers that need to seed a `.codesearch.db` inside the repo do so from the
 /// returned `repo_path` after this call.
-fn state_with_repo(alias: &str) -> (tempfile::TempDir, std::path::PathBuf, ServeState) {
+pub(crate) fn state_with_repo(alias: &str) -> (tempfile::TempDir, std::path::PathBuf, ServeState) {
     let tmp = tempfile::tempdir().unwrap();
     let config_file = tmp.path().join("repos.json");
     let repo_path = tmp.path().join(alias);
@@ -10063,5 +10284,69 @@ async fn discover_worktrees_skips_temp_worktrees_and_claims_throttle() {
     assert!(
         !worktree_discovery_due(stamp, ServeState::unix_now_ms()),
         "the immediately-following pass is throttled"
+    );
+}
+
+/// The probe (no rebuild cache in the map) must never answer Ready from
+/// file existence alone: a degraded or stale index reads Partial, absent
+/// reads None (todo #329 — observed live: "ready" beside a 21h-old
+/// degraded index after a serve restart emptied the rebuild cache).
+#[test]
+#[serial]
+fn probe_csharp_index_never_claims_ready_over_a_degraded_or_stale_index() {
+    use crate::constants::{
+        SCIP_INDEX_BUILDER_VERSION, SCIP_INDEX_BUILDER_VERSION_KEY, SCIP_INDEX_WARNINGS_KEY,
+        SCIP_REFS_COVERAGE_COMPLETE, SCIP_REFS_COVERAGE_KEY,
+    };
+    use crate::serve::CSharpIndexStatus;
+
+    let helper_root = tempfile::tempdir().unwrap();
+    let _helper = dummy_csharp_helper(helper_root.path());
+
+    // No index at all: nothing to serve.
+    let (_tmp, repo_path, state) = state_with_repo("probefault");
+    std::fs::write(repo_path.join("test.sln"), b"Solution File").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    assert_eq!(
+        state.probe_csharp_index(&repo_path, &db),
+        CSharpIndexStatus::None,
+        "a repo without a symbol index must not read Ready"
+    );
+
+    // Degraded meta (the helper survived build failures): Partial.
+    let (_tmp, repo_path, state) = state_with_repo("probedegraded");
+    std::fs::write(repo_path.join("test.sln"), b"Solution File").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    seed_scip_meta(
+        &db,
+        &[
+            (SCIP_INDEX_BUILDER_VERSION_KEY, SCIP_INDEX_BUILDER_VERSION),
+            (SCIP_REFS_COVERAGE_KEY, SCIP_REFS_COVERAGE_COMPLETE),
+            (
+                SCIP_INDEX_WARNINGS_KEY,
+                r#"["Broken.csproj: Msbuild failed when processing the file"]"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        state.probe_csharp_index(&repo_path, &db),
+        CSharpIndexStatus::Partial,
+        "a degraded index must never read Ready"
+    );
+
+    // Clean meta stamped by this build: Ready.
+    let (_tmp, repo_path, state) = state_with_repo("probeready");
+    std::fs::write(repo_path.join("test.sln"), b"Solution File").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    seed_scip_meta(
+        &db,
+        &[
+            (SCIP_INDEX_BUILDER_VERSION_KEY, SCIP_INDEX_BUILDER_VERSION),
+            (SCIP_REFS_COVERAGE_KEY, SCIP_REFS_COVERAGE_COMPLETE),
+        ],
+    );
+    assert_eq!(
+        state.probe_csharp_index(&repo_path, &db),
+        CSharpIndexStatus::Ready
     );
 }

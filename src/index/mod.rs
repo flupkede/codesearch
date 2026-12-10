@@ -21,6 +21,9 @@ pub use manager::{
     CSharpRebuildNotifier, IndexManager, IndexingHeartbeat, IndexingStatusCallback,
     SymbolRebuildSignal,
 };
+// The debounced branch-flush decision is shared with the serve wake sweep
+// (todo #329): same shape, same constants, one implementation.
+pub(crate) use manager::branch_flush_due;
 // Store-open mechanics live in core; re-exported so `crate::index::` call
 // sites (serve, mcp, tests) stay valid. The lock fn is reachable directly
 // via codesearch_core::index; no crate-internal callers.

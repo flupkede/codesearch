@@ -743,6 +743,20 @@ pub const REMOTE_PEER_RETRY_BACKOFF_ENV: &str = "CODESEARCH_REMOTE_RETRY_BACKOFF
 /// stretches on its own; this knob only sets the idle pace.
 pub const STATUS_REFRESH_SECS_ENV: &str = "CODESEARCH_STATUS_REFRESH_SECS";
 
+/// Wake sweep poll interval (seconds): how often the serve re-reads the HEAD
+/// file of every registered repo it does not currently watch (Warm/evicted),
+/// so a branch switch on an idle repo starts converging the indexes instead
+/// of waiting for the first MCP call to cold-open the repo.
+pub const WAKE_POLL_SECS_ENV: &str = "CODESEARCH_WAKE_POLL_SECS";
+
+/// Default wake poll interval; a switch detected at poll N wakes the repo
+/// after the branch-flush quiet window on top, so repeated switches
+/// coalesce rather than restart the reindex.
+pub const WAKE_POLL_DEFAULT_SECS: u64 = 15;
+
+/// Kill-switch for the wake sweep ("0"/"false" disables; default on).
+pub const WAKE_ENABLED_ENV: &str = "CODESEARCH_WAKE_ENABLED";
+
 /// Cooperative join window (seconds) for `await_index_task` and
 /// `await_fsw_shutdown`: how long a background indexing / file-watcher task
 /// is given to observe its `CancellationToken` and exit on its own before it

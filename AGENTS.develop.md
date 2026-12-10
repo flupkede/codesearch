@@ -238,10 +238,15 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 | Branch | Description |
 |---|
+| `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** — FSW start wedge fixed (todo #330): the debouncer drops the Windows/macOS FileIdMap for NoCache so `FileWatcher::start` no longer walks the whole tree following junctions; every watcher start (pre-start and the FSW task's own) runs cancellably via spawn_blocking + select! (a stuck start owns only the watcher Arc, the task's store Arcs drop on cancel); and a timed-out eviction join defers — the repo is re-inserted as Warm (stays open and queryable, the next query re-arms the watcher) and the join is retried on the next sweep — instead of leaving it removed, reopenable into the double-open guard and cached Conflicted.
+
+- **Pending** — idle repos wake on a branch switch (todo #329): a throttled HEAD-file sweep (`CODESEARCH_WAKE_POLL_SECS`/`CODESEARCH_WAKE_ENABLED`) detects switches on unwatched repos spawn-free, debounces with the shared branch-flush window, and opens the repo like a first call so both indexes converge with the restore gate; the ready verdict folds the symbol state in via the one `SymbolIndexer::classify` ladder, and an open-time drift check queues the full symbol rebuild when the stored SCIP head differs from the current HEAD.
 
 - **Pending** — `CODESEARCH_DIRECTML_DEVICE` accepts an adapter-name substring (`intel`, `nvidia`) beside the DXGI index: enumeration order is boot-dependent on hybrids, so an index pin silently moved to the discrete GPU after a reboot; a name pin resolves against the DXGI adapter descriptions at init (zero/ambiguous matches error listing candidates), and the startup log names the resolved adapter for every mode.
 

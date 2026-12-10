@@ -168,9 +168,9 @@ impl ServeState {
             .collect()
     }
 
-    /// A repo is worth a resident workspace when the C# adapter applies to it
-    /// and its symbol index is Ready: a repo with no usable index would have
-    /// its first `find_impact` fall back to a one-shot run regardless.
+    /// A repo is worth a resident workspace when the C# adapter applies to
+    /// it and its symbol index is usable: a repo with no usable index would
+    /// have its first `find_impact` fall back to a one-shot run regardless.
     fn csharp_prewarm_eligible(&self, alias: &str) -> bool {
         let Some(path) = self.config.read().ok().and_then(|c| c.resolve(alias)) else {
             return false;
@@ -183,9 +183,17 @@ impl ServeState {
         }
         let cached = self.csharp_index_status.get(alias).map(|e| *e.value());
         let status = resolve_csharp_status(cached, self.has_symbol_indexing_marker(alias), || {
-            self.probe_csharp_index(&path.join(DB_DIR_NAME))
+            self.probe_csharp_index(&path, &path.join(DB_DIR_NAME))
         });
-        status == CSharpIndexStatus::Ready
+        // Preserve the pre-fold eligible set exactly: a degraded/stale index
+        // used to PROBE Ready here (file existence alone), so a probe-Partial
+        // stays eligible — but a CACHED Partial (a rebuild ended degraded)
+        // was excluded before the fold and still is.
+        match status {
+            CSharpIndexStatus::Ready => true,
+            CSharpIndexStatus::Partial => cached.is_none(),
+            _ => false,
+        }
     }
 }
 
