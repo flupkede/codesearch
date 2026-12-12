@@ -217,6 +217,40 @@ pub fn open_holders_under(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// In-process holders of the env open at EXACTLY `path` (canonicalized) —
+/// unlike [`open_holders_under`], subdirectory envs (e.g. `db_dir/scip`)
+/// do NOT count: a compaction of `db_dir` needs its own env closed, not its
+/// children's (a resident C# workspace must not block compaction forever).
+pub fn env_holders_of_exact(path: &Path) -> Vec<String> {
+    let canonical = match safe_canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let Some(registry) = LMDB_REGISTRY.get() else {
+        return Vec::new();
+    };
+    // Clone the description and release the shard guard before touching
+    // SHARED_ENVS (same no-nested-locks rule as open_holders_under).
+    let Some(entry) = registry.get(&canonical) else {
+        return Vec::new();
+    };
+    let description = entry.value().description.clone();
+    drop(entry);
+    let shared_cache = SHARED_ENVS.get();
+    match shared_cache.and_then(|c| c.get(&canonical)) {
+        Some(env) => {
+            if Arc::strong_count(env.value()) > 1 {
+                vec![description]
+            } else {
+                Vec::new()
+            }
+        }
+        // Not in the shared cache: the registry entry itself proves a live
+        // single-owner TrackedEnv somewhere.
+        None => vec![description],
+    }
+}
+
 // ── Shared-env cache ────────────────────────────────────────────
 
 /// Process-wide cache of LMDB environments that multiple components must use
