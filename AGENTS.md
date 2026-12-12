@@ -238,11 +238,13 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 | Branch | Description |
 |---|
-| `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
+| `features/compact-holder-guard` | todo #334 auto-compact wedge: holder guard + bounded compaction |
 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** — auto-compact wedge fixed (todo #334): compact_db_dir refuses with a named-holder error when an in-process env is open at the exact db_dir level (env_holders_of_exact — held scip/ subenvs don't count), and both compact routes run under a hard timeout (300s + 20s/100MB, cap 1800s) with a start log; the auto-compact warns on timeout and the next sweep retries.
 
 - **Pending** — FSW start wedge fixed (todo #330): the debouncer drops the Windows/macOS FileIdMap for NoCache so `FileWatcher::start` no longer walks the whole tree following junctions; every watcher start (pre-start and the FSW task's own) runs cancellably via spawn_blocking + select! (a stuck start owns only the watcher Arc, the task's store Arcs drop on cancel); and a timed-out eviction join defers — the repo is re-inserted as Warm (stays open and queryable, the next query re-arms the watcher) and the join is retried on the next sweep — instead of leaving it removed, reopenable into the double-open guard and cached Conflicted.
 
