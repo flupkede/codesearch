@@ -561,6 +561,25 @@ pub const COMPACT_INTERVAL_DAYS_ENV: &str = "CODESEARCH_COMPACT_INTERVAL_DAYS";
 /// against a not-yet-closed mmap fails with a sharing violation.
 pub const AUTO_COMPACT_SETTLE_SECS: u64 = 30;
 
+/// Bound on one compaction: the mdb copy takes the DB write lock for the
+/// whole run, so a wedged lock would otherwise hold the copy-source env open
+/// forever and wedge the repo behind the double-open guard (todo #334,
+/// 2026-12-12 opencode incident). Base floor in seconds.
+pub const COMPACT_TIMEOUT_BASE_SECS: u64 = 300;
+
+/// Added per 100 MB of `data.mdb` (a 2.2 GB index gets ~12 min).
+pub const COMPACT_TIMEOUT_SECS_PER_100MB: u64 = 20;
+
+/// Hard cap on the per-compaction bound.
+pub const COMPACT_TIMEOUT_MAX_SECS: u64 = 1800;
+
+/// The cooperative timeout for one compaction of `old_bytes` (see
+/// [`COMPACT_TIMEOUT_BASE_SECS`]).
+pub fn compact_timeout_secs(old_bytes: u64) -> u64 {
+    let per_size = old_bytes / (100 * 1024 * 1024) * COMPACT_TIMEOUT_SECS_PER_100MB;
+    (COMPACT_TIMEOUT_BASE_SECS + per_size).min(COMPACT_TIMEOUT_MAX_SECS)
+}
+
 // --- Cloud keep-warm (scale-to-zero suspend after idle) ----------------------
 
 /// URL serve self-pings (its own ingress FQDN) to stay warm while active.

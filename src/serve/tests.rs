@@ -10350,3 +10350,121 @@ fn probe_csharp_index_never_claims_ready_over_a_degraded_or_stale_index() {
         CSharpIndexStatus::Ready
     );
 }
+
+/// The manual compact_repo path must route through the bounded wrapper
+/// (todo #334): a real compaction of a small env completes and reports the
+/// freed size.
+#[tokio::test]
+#[serial]
+async fn compact_repo_end_to_end_compacts_a_small_env() {
+    let (tmp, repo_path, state) = state_with_repo("compacte2e");
+    let db_dir = repo_path.join(DB_DIR_NAME);
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let mut opts = heed::EnvOpenOptions::new();
+    opts.map_size(256 * 1024 * 1024).max_dbs(4);
+    unsafe { opts.flags(codesearch_core::lmdb_registry::BASE_ENV_FLAGS) };
+    // SAFETY: test-local single-owner env on a fresh temp dir.
+    let held = unsafe {
+        codesearch_core::lmdb_registry::TrackedEnv::open(&opts, &db_dir, "compact e2e test")
+    }
+    .unwrap();
+    {
+        let db = codesearch_core::lmdb_registry::create_named_db::<
+            heed::types::Str,
+            heed::types::Str,
+        >(&held, "chunks")
+        .unwrap();
+        // The core fixture's churn shape (half the entries rewritten) builds
+        // a freelist, and ~12 MB makes the compact take real milliseconds so
+        // the wiring proof (timeout base 0 → TimedOut) is deterministic.
+        let value = "x".repeat(4096);
+        let mut txn = held.write_txn().unwrap();
+        for i in 0..3000 {
+            db.put(&mut txn, format!("key{i:06}").as_str(), value.as_str())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let mut txn = held.write_txn().unwrap();
+        for i in 0..1500 {
+            db.put(&mut txn, format!("key{i:06}").as_str(), value.as_str())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    drop(held);
+
+    let outcome = state.compact_repo("compacte2e").await.unwrap();
+    assert!(outcome.freed_bytes() > 0, "must report freed bytes");
+    assert!(
+        codesearch_core::vectordb::compact::read_last_compact_unix_ms(&db_dir) > 0,
+        "the compact stamp must be written"
+    );
+    drop(tmp);
+}
+
+/// The bounded compact wrapper must surface all three outcomes (todo #334):
+/// Done on a real compaction, TimedOut when the bound elapses, Failed when
+/// the target has no compactable data.mdb.
+#[tokio::test]
+async fn compact_bounded_reports_done_timedout_and_failed_arms() {
+    let state = ServeState::new(ReposConfig::default(), None);
+
+    // Failed: no data.mdb at all (metadata read fails first).
+    let empty = tempfile::tempdir().unwrap();
+    match state
+        .compact_bounded(
+            empty.path().to_path_buf(),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    {
+        CompactBounded::Failed(_) => {}
+        other => panic!("missing data.mdb must surface as Failed, got {other:?}"),
+    }
+
+    // Done: a real (tiny) env compacts cleanly after its holder drops.
+    // ~12 MB of entries: enough that the compact takes real milliseconds, so
+    // the zero-bound arm below cannot be outrun by the blocking thread.
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let mut opts = heed::EnvOpenOptions::new();
+    opts.map_size(256 * 1024 * 1024).max_dbs(4);
+    unsafe { opts.flags(codesearch_core::lmdb_registry::BASE_ENV_FLAGS) };
+    // SAFETY: test-local single-owner env on a fresh temp dir.
+    let held = unsafe {
+        codesearch_core::lmdb_registry::TrackedEnv::open(&opts, &db_dir, "compact bounded test")
+    }
+    .unwrap();
+    {
+        let db = codesearch_core::lmdb_registry::create_named_db::<
+            heed::types::Str,
+            heed::types::Str,
+        >(&held, "chunks")
+        .unwrap();
+        let mut txn = held.write_txn().unwrap();
+        let value = "x".repeat(4096);
+        for i in 0..3000 {
+            db.put(&mut txn, format!("key{i:06}").as_str(), value.as_str())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    drop(held);
+    match state
+        .compact_bounded(db_dir.clone(), std::time::Duration::from_secs(30))
+        .await
+    {
+        CompactBounded::Done(outcome) => assert!(outcome.freed_bytes() > 0),
+        other => panic!("a real compaction must be Done, got {other:?}"),
+    }
+
+    // TimedOut: a zero bound elapses before spawn_blocking can finish.
+    match state
+        .compact_bounded(db_dir, std::time::Duration::ZERO)
+        .await
+    {
+        CompactBounded::TimedOut(secs) => assert_eq!(secs, 0),
+        other => panic!("a zero bound must surface as TimedOut, got {other:?}"),
+    }
+}
