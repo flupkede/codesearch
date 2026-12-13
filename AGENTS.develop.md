@@ -141,8 +141,9 @@ chunking only.
 
 GitHub Actions produces release binaries per tag (plain + `-with-csharp`
 variants): `codesearch-{windows-x86_64.zip,linux-x86_64.tar.gz,macos-arm64.tar.gz}`.
-Single-file native binaries, no runtime dependencies. macOS build is manual-trigger
-only (expensive runners).
+Single-file native binaries, no runtime dependencies. All three platforms
+build on every tag push; on a manual `workflow_dispatch` the macOS job can be
+skipped via its `include_macos` input (cost knob, default on).
 
 ---
 
@@ -150,7 +151,7 @@ only (expensive runners).
 
 - **Version:** `Major.Minor.Patch` (semver). Patch auto-bumps +1 on every PR merged to `develop` (`.github/workflows/bump-develop.yml`); minor bumps manually at release (`scripts/bump-version.sh --type minor`, resets patch→0). Per-commit uniqueness: `build.rs` `+<commit_count>`. See `RELEASING.md`.
 - **Validation:** `cargo check` for iteration → `cargo clippy --all-targets -- -D warnings` → `cargo test --lib --bins` before a branch is done. No `--release` builds during the fix loop.
-- **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`. Stop serve first — a running `codesearch.exe` is file-locked on Windows.
+- **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`.
 
 ## Implemented features (orientation only — narratives live in CHANGELOG.md)
 
@@ -182,7 +183,7 @@ TUI `i` overlay. The TUI discovery tick is config-only (zero HTTP).
 - **Never write separate `AGENTS_xxx.md` sibling files** unless explicitly requested. OpenCode reads `AGENTS.md` only. Out-of-repo planning goes to `C:\WorkArea\AI\codesearch\instructions\`.
 - **Root file hygiene (markdown)**: root markdown is allowlisted — `AGENTS.develop.md`, `README.md`, `README_CSharp.md`, `CHANGELOG.md`, `RELEASING.md` always; `AGENTS.md` and `CLAUDE.md` on **feature branches only** (branch-local, dropped at finalization — the pre-commit guard rejects them on `develop`/`master`). Anything else (diagnoses, plans, test scenarios, worklogs) goes into `.docs/` (gitignored, local-only). Enforced by the `pre-commit` root-md allowlist guard and the `agent-files-check` CI workflow.
 - **Path normalization**: all path comparisons must go through a single normalize utility. Windows UNC prefixes (`\\?\C:\`), backslash/forward-slash mismatches, and worktree `.git` file resolution have each caused subtle bugs in the past.
-- **ONNX arena allocator**: uses `kNextPowerOfTwo` growth, never returns memory to OS. ~2GB memory during indexing is a known limitation. No local fix available until upstream fastembed exposes `OrtArenaCfg`.
+- **ONNX arena allocator**: off by default (`CODESEARCH_ONNX_ARENA=1` re-enables it); when on it grows via `kNextPowerOfTwo` and never returns memory to the OS (~2 GB during indexing on the CPU execution provider). GPU mode (DirectML, default on Windows — `CODESEARCH_DEVICE=cpu` opts out) sidesteps the arena for inference but loads `DirectML.dll` via the default loader order (beside the binary, or the Windows 10 1903+ inbox copy in `System32` — no extra file on an up-to-date Windows; `PATH`-only copies are deliberately not probed), and its mini-batches are bounded by the longest-text VRAM guard (README → *GPU embedding*): a batch whose fp32 attention footprint (batch × seq²) exceeds free VRAM collapses to 5x-slower-than-CPU via D3D12 system-memory heaps.
 - **Git worktrees**: `find_git_root` returns the worktree directory itself. Each worktree is a separate indexable repo. Groups can be used to search across worktrees of the same base repo.
 
 ## Runtime locations
@@ -237,12 +238,37 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 | Branch | Description |
 |---|
+| `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
 
 ---
 
 ## Changelog highlights (recent)
 
 - **Pending** — upstream #384 stage 2: separate loopback-only `codesearch-server` HTTP binary owns PostgreSQL pgvector/pg_search persistence, server-side embeddings, database cache and transactional revision-CAS file publication. Local CLI storage and behavior remain unchanged; authentication/federation/publication scheduling are deferred.
+
+- **Pending** — FSW start wedge fixed (todo #330): the debouncer drops the Windows/macOS FileIdMap for NoCache so `FileWatcher::start` no longer walks the whole tree following junctions; every watcher start (pre-start and the FSW task's own) runs cancellably via spawn_blocking + select! (a stuck start owns only the watcher Arc, the task's store Arcs drop on cancel); and a timed-out eviction join defers — the repo is re-inserted as Warm (stays open and queryable, the next query re-arms the watcher) and the join is retried on the next sweep — instead of leaving it removed, reopenable into the double-open guard and cached Conflicted.
+
+- **Pending** — idle repos wake on a branch switch (todo #329): a throttled HEAD-file sweep (`CODESEARCH_WAKE_POLL_SECS`/`CODESEARCH_WAKE_ENABLED`) detects switches on unwatched repos spawn-free, debounces with the shared branch-flush window, and opens the repo like a first call so both indexes converge with the restore gate; the ready verdict folds the symbol state in via the one `SymbolIndexer::classify` ladder, and an open-time drift check queues the full symbol rebuild when the stored SCIP head differs from the current HEAD.
+
+- **Pending** — `CODESEARCH_DIRECTML_DEVICE` accepts an adapter-name substring (`intel`, `nvidia`) beside the DXGI index: enumeration order is boot-dependent on hybrids, so an index pin silently moved to the discrete GPU after a reboot; a name pin resolves against the DXGI adapter descriptions at init (zero/ambiguous matches error listing candidates), and the startup log names the resolved adapter for every mode.
+
+- **Pending** — `CODESEARCH_DIRECTML_DEVICE` pins the DirectML adapter: the driver-default selection is machine-dependent on hybrid laptops (the "device 0 = iGPU" note was a one-machine assumption — a serve landed on the discrete RTX, 1.9 GiB VRAM, PCIe spills), so the DXGI index can be pinned and the serve startup log names the active mode ("driver default selection" / "pinned to DXGI device N"); invalid values error naming the variable, never a silent default. `CODESEARCH_GPU_DUTY_TARGET` (default 0.9) additionally caps background embedding's GPU wall-time share with a batch-proportional pause, so a full index run no longer hammers a shared iGPU to 100%.
+
+- **Pending** — peer secrets via environment variable: `remote add --api-key-env VAR` stores only the variable name in `repos.json` and resolves the secret at request time (inline `api_key` wins, unset var sends no key, both flags mutually exclusive); all federation call sites and the standalone-TUI key resolution go through `effective_api_key()`, and literal zero-hit notes now state what actually ran instead of claiming results over an empty list.
+
+- **Pending** — `index rm` releases a running serve's handles (2026-12-08 worktree-cleanup pattern): the reaper picks up repos.json edits with no query needed and drains removed repos with a bounded FSW join, a query for a removed alias fails as unknown instead of serving the ghost, and `--keep-config` delegates to serve (`?keep_config=true`) so the worktree is deletable right after the rm.
+
+- **Pending** — idle-eviction LMDB wedge fixed (2026-12-08 opencode incident, todo #131 wedge family): eviction joins the cancelled FSW task (bounded) instead of detaching it, so a query can no longer cold-open against the task's still-held env and wedge the repo ✗-red until a serve restart; surviving in-process holders are named in one warning line, an own-holder reopen failure reports the real cause instead of "another codesearch process", and `warmup_repo` clears stale cached conflicts like `get_or_open_stores`.
+
+- **Pending** — idle-reaper hardening: the reaper no longer evicts a repo whose lazy-open initial refresh is still running (progress-entry liveness beside the indexing markers), and vendored-rmcp sessions whose worker died while still registered answer the MCP-spec 404 instead of a 500, so clients reinitialize instead of derailing.
+
+- **Pending** — audit debt fixes: the GPU embedding flag now requires a loadable DirectML runtime (no more GPU caps and GPU log on CPU-fallback hardware), the progress registry's check-and-insert is atomic so concurrent same-repo passes cannot blank each other's live progress, the idle reaper unloads embedding models in a blocking task instead of stalling its Tokio worker, and the Docker warmup ships only the model cache with a header that matches the runtime-stage design.
+
+- **Pending** — audit fixes on the three open findings: snapshot `status(project)` records on the serve dashboard again (routing was the only recorder, the snapshot branch skipped it); the analyzer-strip shape test requires the full analyzer-template shape (`IncludeAssets` naming analyzers + `PrivateAssets=all` — either marker alone strips ordinary libraries); an ungated strip-restore timeout degrades with an honest not-attempted reason instead of starting per-project restores that race the strip restore's obj writes.
+
+- **Pending** — OpenCode plugin guard default flipped from advisory `nudge` to enforced `prune`, and `hooks opencode install` writes a documented settings template when `~/.config/opencode/codesearch.json` is missing — an installed-but-unconfigured plugin no longer leaves grep/glob unguarded; prune still engages only while the hub answers `/healthz` and the repo is registered (fail-open unchanged).
+
+- **Pending** — `Indexing` stays lit while overlapping watcher flows run: the detached HEAD-move refresh, FSW flushes and the symbol pass shared one boolean `Watcher` marker, so the symbol pass finishing first cleared it for a 13-minute text refresh healing 1241 files — TUI, `/status`, the reindex 409 guard and `GET /indexing?wait=` all read idle on 12 cores; the callback now counts open windows per alias (a leaked begin ages out with the marker timeout), and the C# column defers `ready` while the embedder runs where a C# index state exists.
 
 - **Pending** — KB git PAT kept out of uploaded snapshots (private report GHSA-pxrc-5gh7-28qj): per-command credential helper instead of URL splicing, `.git` excluded from snapshots, stored remote metadata scrubbed at capture/load/restore; index-job readiness unblocked for restored snapshots (warmup age gate pinned off, HNSW graph repair + idle-reaper poke); Docker build fixed for the vendored rmcp.
 
@@ -256,7 +282,9 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 - **Pending** — security wave (Aikido/RUSTSEC): root-lock cookie/url/rustix bumps, `rmcp` re-vendored 3.5.0 → 3.9.0 with the codesearch bridge re-applied and a fresh vendor lock (webpki-root-certs, rustls-webpki, quinn-udp, ctutils, tokio, rustix, url), and a direct `Microsoft.Build.Tasks.Core` 17.14.8 reference in the C# helper (CVE-2025-26646; Roslyn stays 4.13). Aikido-unfixable pins (rand/weezl/moxcms/lzma-rust2/bincode/paste) and both SAST groups are ignored in the dashboard with per-finding reasons.
 
-- **Pending** — all Claude Code guard hooks run natively: `codesearch hook grep-guard` / `subagent-preamble` / `web-guard` / `edit-guard` / `edit-guard-post` subcommands replace the per-call pwsh/bash script spawns (~7.4 s per Edit → single fast process), `hooks claude install` registers the binary's own subcommands, writes no script files and migrates pre-native script registrations away on re-install; the script twins stay in `integrations/` as the contract reference.
+- **Pending** — all Claude Code guard hooks run natively: `codesearch hook grep-guard` / `subagent-preamble` / `web-guard` / `edit-guard` / `edit-guard-post` subcommands replace the per-call pwsh/bash script spawns (~7.4 s per Edit → single fast process), `hooks claude install` registers the binary's own subcommands, writes no script files and migrates pre-native script registrations away on re-install.
+
+- **Pending** — grep-guard allows md/log greps: an all-`.md`/`.log` grep of covered paths — shell operands, a native Grep file path, or a glob/include filter whose final component selects only md/log — is allowed outright before any hub probe, in the Rust hook and the OpenCode plugin alike; mixed md+code targets stay denied and the denial names the allowance. The superseded script-guard twins and hook installers (`integrations/claude-code/hooks/`, its `install.{sh,ps1}`) are removed: the twins had already drifted (no exemption) and the installers registered what the native install migrates away; the root release installers are untouched.
 
 - **Pending** — hidden-folder registrations refused: paths with a dot-prefixed component (`.tmpXXXX` scratch, `.opencode/worktrees`) get no index at either registration site (serve `POST /repos` + CLI `index add`, force override), matching the post-checkout hook's skip; linked worktrees at ordinary paths stay indexable.
 

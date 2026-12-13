@@ -22,6 +22,13 @@ pub struct RemotePeer {
     /// the remote is bound to a non-localhost address).
     #[serde(default)]
     pub api_key: String,
+    /// Name of an environment variable holding the shared secret, as an
+    /// alternative to a plaintext `api_key` in `repos.json`. Resolved at
+    /// request time by [`RemotePeer::effective_api_key`]; an inline `api_key`
+    /// always wins. Storing the *name* (never the value) keeps the secret out
+    /// of `~/.codesearch/repos.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
     /// Group to query on the remote (in the remote's own `repos.json`).
     /// When `None`, the remote's virtual `"all"` group is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +36,29 @@ pub struct RemotePeer {
     /// Per-peer request timeout in seconds (default 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+}
+
+impl RemotePeer {
+    /// The shared secret to send, resolved at request time: an inline
+    /// `api_key` wins; otherwise the value of the env var named by
+    /// `api_key_env`. A named-but-unset or empty variable resolves to no key
+    /// — the request then fails with the remote's own 401, which federation
+    /// already surfaces as a warning, instead of failing the whole fan-out.
+    pub fn effective_api_key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return self.api_key.clone();
+        }
+        match &self.api_key_env {
+            Some(var) => match std::env::var(var) {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::warn!("peer api key env var '{var}' is not set; sending no key");
+                    String::new()
+                }
+            },
+            None => String::new(),
+        }
+    }
 }
 
 /// A resolved federation target — either a local repo or a remote peer.

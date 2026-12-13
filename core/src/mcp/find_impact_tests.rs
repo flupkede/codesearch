@@ -441,7 +441,12 @@ fn populate_overload_fixture(db_path: &std::path::Path) {
         &bincode::serde::encode_to_vec(vec![v1.clone(), v2.clone()], bincode::config::legacy())
             .unwrap(),
     );
-    names.put(&mut wtxn, "Validate", &payload).unwrap();
+    // Scheme-namespaced, exactly the way the rebuild flow writes it.
+    let key = crate::symbols::scip_parse::simple_name_key(
+        crate::constants::SCIP_SCHEME_CSHARP,
+        "Validate",
+    );
+    names.put(&mut wtxn, key.as_str(), &payload).unwrap();
     wtxn.commit().unwrap();
 }
 
@@ -690,14 +695,37 @@ fn populate_polyglot_fixture(db_path: &std::path::Path) {
             .put(&mut wtxn, key, &stored_refs_bytes("src/p.cs", "definition"))
             .unwrap();
     }
-    let by_name: [(&str, &[&str]); 3] = [
-        ("CsOnly", &[CS_ONLY_KEY]),
-        ("TsOnly", &[TS_ONLY_KEY]),
-        ("Both", &[CS_BOTH_KEY, CS_BOTH_OVERLOAD_KEY, TS_BOTH_KEY]),
+    let by_name: [(&str, &str, &[&str]); 4] = [
+        (
+            crate::constants::SCIP_SCHEME_CSHARP,
+            "CsOnly",
+            &[CS_ONLY_KEY],
+        ),
+        (
+            crate::constants::SCIP_SCHEME_TYPESCRIPT,
+            "TsOnly",
+            &[TS_ONLY_KEY],
+        ),
+        // The shared name holds each language's own keys under that
+        // language's namespaced entry — the polyglot reality the
+        // scheme-namespaced tables encode.
+        (
+            crate::constants::SCIP_SCHEME_CSHARP,
+            "Both",
+            &[CS_BOTH_KEY, CS_BOTH_OVERLOAD_KEY],
+        ),
+        (
+            crate::constants::SCIP_SCHEME_TYPESCRIPT,
+            "Both",
+            &[TS_BOTH_KEY],
+        ),
     ];
-    for (name, keys) in by_name {
+    for (scheme, name, keys) in by_name {
         // The simple-name payload shares the key-list wire format.
-        names.put(&mut wtxn, name, &warnings_bytes(keys)).unwrap();
+        let key = crate::symbols::scip_parse::simple_name_key(scheme, name);
+        names
+            .put(&mut wtxn, key.as_str(), &warnings_bytes(keys))
+            .unwrap();
     }
     wtxn.commit().unwrap();
 }
@@ -938,6 +966,10 @@ async fn without_language_a_name_not_decided_by_the_indexes_returns_retry_entrie
     let ts_root = tempfile::tempdir().unwrap();
     let _csharp = make_helper_available(&csharp_root);
     let _ts = make_ts_helper_available(&ts_root);
+    // The Rust/Python adapters must not leak into this answer's language
+    // list: pin them unavailable (empty override = not found) so the
+    // assertion stays deterministic on a machine that has rust-analyzer.
+    let _no_rust = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_HELPER_ENV, "")]);
     let (service, project) = build_service();
     populate_polyglot_fixture(&project.path().join(".codesearch.db"));
 
@@ -1196,6 +1228,66 @@ async fn answers_carry_the_symbol_index_status() {
         statuses.iter().all(|s| s["language"] != "typescript"),
         "non-applicable languages must be filtered out of find_impact answers: {out}"
     );
+}
+
+/// The TS install gate rides find_impact answers: while the meta says
+/// `installing`, the answer carries the install-pending warning and the
+/// symbol_index entry reads install-pending — the caller must know the
+/// answer came from the previous index (or none), never read `references:
+/// []` as verified absence while an install is rebuilding the index.
+#[tokio::test]
+#[serial_test::serial]
+async fn find_impact_warns_on_install_pending() {
+    let helper_root = tempfile::tempdir().unwrap();
+    let _guard = make_ts_helper_available(&helper_root);
+    let (service, root) = build_service();
+    std::fs::write(root.path().join("tsconfig.json"), "{}").expect("tsconfig");
+    let db_path = root.path().join(".codesearch.db");
+    // Install gate armed: the meta state a running rebuild wrote.
+    let env = crate::symbols::get_shared_scip_env(&db_path).expect("shared env");
+    let meta = crate::lmdb_registry::create_named_db::<heed::types::Str, heed::types::Str>(
+        &env,
+        crate::constants::SCIP_META_DB_NAME,
+    )
+    .unwrap();
+    let mut wtxn = env.write_txn().expect("wtxn");
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_TYPESCRIPT_INSTALL_STATE_KEY,
+        "installing",
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            symbol_name: Some("NoSuchSymbol".to_string()),
+            language: Some("typescript".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let warnings: Vec<String> = v["warnings"]
+        .as_array()
+        .expect("warnings present on the empty answer")
+        .iter()
+        .map(|w| w.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("dependency install in progress")),
+        "install-pending warning must ride the answer: {out}"
+    );
+    let ts = v["symbol_index"]
+        .as_array()
+        .expect("symbol_index present")
+        .iter()
+        .find(|s| s["language"] == "typescript")
+        .expect("typescript status entry present");
+    assert_eq!(ts["state"], "install-pending", "{out}");
 }
 
 #[tokio::test]

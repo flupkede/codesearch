@@ -48,8 +48,11 @@ use serde::{Deserialize, Serialize};
 
 use super::helper_gate::{self, HelperPurpose};
 use super::resident::{UpdateOutcome, WorkspacePool};
-use super::scip_parse;
-use super::{ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, SymbolReference};
+use super::scip_parse::{self, simple_name_key};
+use super::{
+    delete_scip_file_positions, delete_scip_prefixed, ImpactQuery, KeyMatch, RebuildScope,
+    RebuildSummary, SymbolIndexer, SymbolReference,
+};
 
 // ── Helper stderr routing ─────────────────────────────────────────
 
@@ -219,6 +222,10 @@ const SCIP_POSITION_DB_NAME: &str = crate::constants::SCIP_POSITION_DB_NAME;
 
 /// LMDB database name for the simple-name-to-symbols index.
 const SCIP_SIMPLE_NAMES_DB_NAME: &str = crate::constants::SCIP_SIMPLE_NAMES_DB_NAME;
+
+/// LMDB database name for the per-language indexed-file coverage table
+/// (drives the scheme-scoped position deletes of a full rebuild).
+const SCIP_FILES_DB_NAME: &str = crate::constants::SCIP_FILES_DB_NAME;
 
 /// LMDB database name for the on-demand reference cache (populated by find-refs).
 const SCIP_REF_CACHE_DB_NAME: &str = crate::constants::SCIP_REF_CACHE_DB_NAME;
@@ -1450,7 +1457,10 @@ impl CSharpSymbolIndexer {
         }
 
         let simple = extract_simple_name(symbol);
-        let candidates: Vec<String> = match simple_names_db.get(&rtxn, &simple as &str)? {
+        // Scheme-namespaced: the shared table holds several languages'
+        // simple-name lists side by side.
+        let key = simple_name_key(crate::constants::SCIP_SCHEME_CSHARP, &simple);
+        let candidates: Vec<String> = match simple_names_db.get(&rtxn, key.as_str())? {
             Some(b) => deserialize_keys_v1(b)?,
             None => return Ok(KeyMatch::NotFound),
         };
@@ -1925,6 +1935,35 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         let simple_names_db = create_named_db::<Str, Bytes>(&env, SCIP_SIMPLE_NAMES_DB_NAME)?;
         let ref_cache_db = create_named_db::<Str, Bytes>(&env, SCIP_REF_CACHE_DB_NAME)?;
         let ref_warnings_db = create_named_db::<Str, Bytes>(&env, SCIP_REF_WARNINGS_DB_NAME)?;
+        let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+
+        // The previously indexed C# files, read before the write txn: a full
+        // rebuild derives its position deletes from them (the shared tables
+        // hold several languages' data — a whole-table clear would destroy
+        // the other adapters' indexes).
+        let csharp_file_prefix = format!("{} ", crate::constants::SCIP_SCHEME_CSHARP);
+        let old_files: Vec<String> = {
+            let rtxn = env.read_txn()?;
+            let mut out = Vec::new();
+            if let Some(db) = open_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)? {
+                let cursor = db.range(
+                    &rtxn,
+                    &(
+                        std::ops::Bound::Included(csharp_file_prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ),
+                )?;
+                for item in cursor {
+                    let (key, _) = item?;
+                    if !key.starts_with(&csharp_file_prefix) {
+                        break;
+                    }
+                    out.push(key[csharp_file_prefix.len()..].to_string());
+                }
+            }
+            out
+        };
+
         let mut wtxn = env.write_txn()?;
 
         // Collect affected files (non-empty only for incremental/Files scope).
@@ -1951,10 +1990,23 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         };
 
         if !is_incremental {
-            // Full rebuild: wipe everything and start fresh.
-            symbols_db.clear(&mut wtxn)?;
-            positions_db.clear(&mut wtxn)?;
-            simple_names_db.clear(&mut wtxn)?;
+            // Full rebuild: wipe THIS language's slice of the shared tables
+            // and start fresh. The ref-cache/ref-warnings tables are C#-private,
+            // so they clear whole.
+            delete_scip_prefixed(&symbols_db, &mut wtxn, &csharp_file_prefix)?;
+            for file in &old_files {
+                delete_scip_file_positions(&positions_db, &mut wtxn, file)?;
+            }
+            delete_scip_prefixed(
+                &simple_names_db,
+                &mut wtxn,
+                &format!(
+                    "{}{}",
+                    crate::constants::SCIP_SCHEME_CSHARP,
+                    crate::constants::SCIP_SIMPLE_NAME_SEP
+                ),
+            )?;
+            delete_scip_prefixed(&files_db, &mut wtxn, &csharp_file_prefix)?;
             ref_cache_db.clear(&mut wtxn)?;
             ref_warnings_db.clear(&mut wtxn)?;
         } else {
@@ -2208,18 +2260,34 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         );
 
         // ── Build simple-name index ────────────────────────────────
-        // For incremental rebuilds: rebuild from ALL current scip_symbols entries
-        // (existing + newly written) so that simple-name lookups stay consistent.
-        // For full rebuilds: the DB was cleared, so we only have new entries.
-        simple_names_db.clear(&mut wtxn)?;
+        // For incremental rebuilds: rebuild from ALL current C# scip_symbols
+        // entries (existing + newly written) so that simple-name lookups stay
+        // consistent. For full rebuilds: the language's slice was cleared, so
+        // we only have new entries. The shared table holds several languages'
+        // lists side by side: this rebuild deletes and rewrites only its own
+        // scheme-namespaced slice, and the scan filters to C# keys so a
+        // foreign key never joins a C# candidate list.
+        delete_scip_prefixed(
+            &simple_names_db,
+            &mut wtxn,
+            &format!(
+                "{}{}",
+                crate::constants::SCIP_SCHEME_CSHARP,
+                crate::constants::SCIP_SIMPLE_NAME_SEP
+            ),
+        )?;
 
         let mut all_simple_names: HashMap<String, Vec<String>> = HashMap::new();
 
-        // Scan all scip_symbols (includes both existing and newly written entries)
+        // Scan this language's scip_symbols (includes both existing and newly
+        // written entries)
         {
             let sym_iter = symbols_db.iter(&wtxn)?;
             for result in sym_iter {
                 let (key, _) = result?;
+                if super::symbol_key_scheme(key) != Some(crate::constants::SCIP_SCHEME_CSHARP) {
+                    continue;
+                }
                 let simple = extract_simple_name(key);
                 if !simple.is_empty() {
                     all_simple_names
@@ -2230,18 +2298,33 @@ impl SymbolIndexer for CSharpSymbolIndexer {
             }
         }
 
-        for (key, keys) in &all_simple_names {
+        for (simple, keys) in &all_simple_names {
             let bytes = serialize_keys_v1(keys)
-                .with_context(|| format!("Failed to serialize simple name key: {}", key))?;
+                .with_context(|| format!("Failed to serialize simple name key: {}", simple))?;
+            let key = simple_name_key(crate::constants::SCIP_SCHEME_CSHARP, simple);
             simple_names_db
                 .put(&mut wtxn, key.as_str(), &bytes)
-                .with_context(|| put_ctx(SCIP_SIMPLE_NAMES_DB_NAME, key, bytes.len()))?;
+                .with_context(|| put_ctx(SCIP_SIMPLE_NAMES_DB_NAME, &key, bytes.len()))?;
         }
 
         tracing::debug!(
             "scip-csharp simple-name index: {} entries",
             all_simple_names.len()
         );
+
+        // ── Coverage table: which files this language indexed ──────
+        // Drives the next rebuild's scheme-scoped position deletes.
+        let mut indexed_files: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for refs in index.values() {
+            for r in refs.iter().filter(|r| r.kind == "definition") {
+                indexed_files.insert(r.file.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        for file in &indexed_files {
+            let key = scip_parse::indexed_file_key(crate::constants::SCIP_SCHEME_CSHARP, file);
+            files_db.put(&mut wtxn, key.as_str(), &[])?;
+        }
 
         // Write metadata.
         // For incremental rebuilds `total_symbols` only counts the merged project —
@@ -2838,18 +2921,21 @@ pub(super) mod tests {
         let names = open_named_db::<Str, Bytes>(&env, SCIP_SIMPLE_NAMES_DB_NAME)
             .unwrap()
             .unwrap();
-        // Stored deliberately out of order: resolution must sort.
+        // Stored deliberately out of order: resolution must sort. Keys are
+        // scheme-namespaced, exactly the way the rebuild flow writes them.
         names
             .put(
                 &mut wtxn,
-                "Validate",
+                scip_parse::simple_name_key(crate::constants::SCIP_SCHEME_CSHARP, "Validate")
+                    .as_str(),
                 &serialize_keys_v1(&[validate2.clone(), validate1.clone()]).unwrap(),
             )
             .unwrap();
         names
             .put(
                 &mut wtxn,
-                "Compute",
+                scip_parse::simple_name_key(crate::constants::SCIP_SCHEME_CSHARP, "Compute")
+                    .as_str(),
                 &serialize_keys_v1(std::slice::from_ref(&compute)).unwrap(),
             )
             .unwrap();

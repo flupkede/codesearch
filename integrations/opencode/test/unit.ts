@@ -12,7 +12,7 @@
 import assert from "node:assert/strict"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
-import { astGrepToolNames, HealthRunner, shellGrepTargets, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
+import { allMdLogTargets, astGrepToolNames, filterRestrictsToMdLog, HealthRunner, isMdLogPath, shellGrepTargets, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
 
 type Loose = Record<string, any>
 
@@ -83,12 +83,14 @@ function testAstGrepToolNames(): void {
 
 function healthSettings(overrides: Loose = {}): Loose {
   return {
+    mcpServer: "codesearch",
     health: {
       enabled: true,
       intervalMs: 40,
       initialDelayMs: 10,
       maxBackoffMs: 80,
       reconnect: true,
+      reloadMinIntervalMs: 300_000,
       autoStart: false,
       startCommand: "",
       ...overrides,
@@ -174,9 +176,11 @@ async function testHealthRunner(): Promise<void> {
     await hub.restart()
     let reloads = 0
     let recovered = 0
+    const reloadLogPositions: number[] = []
     const ctx = {
       mcp: {
         reload: async () => {
+          reloadLogPositions.push(logs.length)
           reloads += 1
         },
       },
@@ -203,6 +207,13 @@ async function testHealthRunner(): Promise<void> {
       logs.some((line) => /hub recovered/.test(line)),
       "recovery is logged",
     )
+    // Down ticks reload on their own schedule, so a bare reload count cannot
+    // pin the recovery path; a reload logged AFTER the recovery line can.
+    const recoveredAt = logs.findIndex((line) => /hub recovered/.test(line))
+    assert.ok(
+      reloadLogPositions.some((pos) => pos > recoveredAt),
+      "a reload fires after the recovery log, not just while down",
+    )
     // stop() must latch: even a probe that is already in flight must not
     // reschedule another one afterwards.
     hub.hold(true)
@@ -216,8 +227,119 @@ async function testHealthRunner(): Promise<void> {
     hub.release()
   }
 
+  // While the hub is healthy, a failed MCP server is repaired via list() +
+  // reload, rate-limited; a connected server is left alone.
+  {
+    let reloads = 0
+    let servers: Loose = { data: [{ name: "codesearch", status: { status: "failed", error: "exit 255" } }] }
+    const ctx = {
+      mcp: {
+        list: async () => servers,
+        reload: async () => {
+          reloads += 1
+        },
+      },
+    }
+    const runner = new HealthRunner(ctx as any, hub.url, healthSettings() as any, () => {}, log, warn)
+    runner.start()
+    await waitFor(() => reloads >= 1, "a reload for the failed server status")
+    assert.ok(
+      warnings.some((line) => /reports failed/.test(line)),
+      "the failed status is warned about",
+    )
+    const afterFirst = reloads
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(reloads, afterFirst, "the reload rate limit blocks immediate repeats")
+    runner.stop()
+
+    let reloadsOk = 0
+    const ctxOk = {
+      mcp: {
+        list: async () => ({ data: [{ name: "codesearch", status: { status: "connected" } }] }),
+        reload: async () => {
+          reloadsOk += 1
+        },
+      },
+    }
+    const runnerOk = new HealthRunner(ctxOk as any, hub.url, healthSettings() as any, () => {}, log, warn)
+    runnerOk.start()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(reloadsOk, 0, "a connected server is never reloaded")
+    runnerOk.stop()
+  }
+
+  // Fail-open guards: a missing server entry and a rejecting list() both
+  // leave the MCP alone.
+  {
+    let reloadsEmpty = 0
+    const ctxEmpty = {
+      mcp: {
+        list: async () => ({ data: [] }),
+        reload: async () => {
+          reloadsEmpty += 1
+        },
+      },
+    }
+    const runnerEmpty = new HealthRunner(ctxEmpty as any, hub.url, healthSettings() as any, () => {}, log, warn)
+    runnerEmpty.start()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(reloadsEmpty, 0, "a missing server entry never reloads")
+    runnerEmpty.stop()
+
+    let reloadsThrow = 0
+    const ctxThrow = {
+      mcp: {
+        list: async () => {
+          throw new Error("list unavailable")
+        },
+        reload: async () => {
+          reloadsThrow += 1
+        },
+      },
+    }
+    const runnerThrow = new HealthRunner(ctxThrow as any, hub.url, healthSettings() as any, () => {}, log, warn)
+    runnerThrow.start()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(reloadsThrow, 0, "a rejecting list() fails open without reloading")
+    runnerThrow.stop()
+  }
+
+  // health.reconnect=false gates the healthy-state check too: no warn, no
+  // reload, even when the server reports failed.
+  {
+    const warnsBefore = warnings.length
+    let reloadsOff = 0
+    const ctxOff = {
+      mcp: {
+        list: async () => ({ data: [{ name: "codesearch", status: { status: "failed", error: "exit 255" } }] }),
+        reload: async () => {
+          reloadsOff += 1
+        },
+      },
+    }
+    const runnerOff = new HealthRunner(
+      ctxOff as any,
+      hub.url,
+      healthSettings({ reconnect: false }) as any,
+      () => {},
+      log,
+      warn,
+    )
+    runnerOff.start()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(reloadsOff, 0, "reconnect=false never reloads from the healthy check")
+    assert.ok(
+      !warnings.slice(warnsBefore).some((line) => /reports failed/.test(line)),
+      "reconnect=false never warns about a failed server status",
+    )
+    runnerOff.stop()
+  }
+
   // start() is a no-op when health probing is disabled.
   {
+    // Let the previous block's last in-flight probe land before the
+    // snapshot, or its hit can tick the count over after it.
+    await new Promise((resolve) => setTimeout(resolve, 60))
     const hits = hub.hits()
     const runner = new HealthRunner(
       {} as any,
@@ -327,6 +449,28 @@ function testShellGrepTargetsWin32(): void {
     }
   } finally {
     if (original) Object.defineProperty(process, "platform", original)
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * md/log exemption — grep on docs and logs is allowed outright
+ * ------------------------------------------------------------------ */
+
+function testMdLogExemption(): void {
+  for (const yes of ["README.md", "C:/logs/app.LOG", "notes.Md", "/repo/build/*.log", "/repo/x.md/"]) {
+    assert.ok(isMdLogPath(yes), yes)
+  }
+  for (const no of ["src/main.rs", "/repo", "app.log.1", "notes.md.bak", ""]) {
+    assert.ok(!isMdLogPath(no), no)
+  }
+  assert.ok(allMdLogTargets(["a.md", "b.LOG"]))
+  assert.ok(!allMdLogTargets([]), "no targets: not exempt")
+  assert.ok(!allMdLogTargets(["a.md", "b.rs"]))
+  for (const yes of ["*.md", "*.LOG", "**/*.md", "docs/*/*.log", "docs/notes.md"]) {
+    assert.ok(filterRestrictsToMdLog(yes), yes)
+  }
+  for (const no of ["*.rs", "*.{md,log}", "!*.md", "!**/*.md", "!src/*.md", "Makefile", "", "**/*"]) {
+    assert.ok(!filterRestrictsToMdLog(no), no)
   }
 }
 
@@ -484,6 +628,7 @@ async function main(): Promise<void> {
   testAstGrepToolNames()
   testShellGrepTargets()
   testShellGrepTargetsWin32()
+  testMdLogExemption()
   await testWaitRebuildSettled()
   await testWaitRebuildSettledLongPoll()
   await testHealthRunner()

@@ -1,18 +1,16 @@
 //! `codesearch hook edit-guard` / `codesearch hook edit-guard-post` — the
-//! native port of the Claude Code edit-guard hook scripts
-//! (`integrations/claude-code/hooks/edit-guard{,-post}.*` plus the shared
-//! `codesearch-common` helpers they source). One process per hook call: no
-//! pwsh/bash, no jq, no spawned `git`.
+//! Claude Code edit guards as native subcommands. One process per hook call:
+//! no pwsh/bash, no jq, no spawned `git`.
 //!
-//! Contract, identical to the scripts (spec: commit e5c7d5d):
+//! Contract (spec: commit e5c7d5d):
 //! - the event JSON arrives on stdin
-//! - stdout carries the same JSON the scripts write; a silent allow is
+//! - stdout carries the hook's JSON decision; a silent allow is
 //!   empty stdout
 //! - the process ALWAYS exits 0, even on internal error (fail-open), so
 //!   the entry points swallow every failure
 //!
 //! Windows drive-letter paths fold case in the comparisons (NTFS), UNC and
-//! POSIX paths compare case-sensitively — mirroring codesearch-common.ps1.
+//! POSIX paths compare case-sensitively.
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -22,13 +20,13 @@ use crate::utils::rename_retry::{
     is_transient_rename_error, RENAME_RETRY_ATTEMPTS, RENAME_RETRY_DELAY_MS,
 };
 
-/// Marker state file, shared with the script twins: `$TEMP/` (Windows) or
+/// Marker state file: `$TEMP/` (Windows) or
 /// `${TMPDIR:-/tmp}` plus this name.
 const STATE_FILE_NAME: &str = ".codesearch-edit-guard-state.json";
 /// A consultation unblocks edits for this many seconds (5 minutes).
 const WINDOW_SECS: i64 = 300;
 /// Opts a pure remote-serve setup into enforcement without a local
-/// repos.json. No core constant exists; the script twins use the bare name.
+/// repos.json. No core constant exists.
 const SERVER_ENV: &str = "CODESEARCH_SERVER";
 
 /// `Edit`/`Write`/`MultiEdit` — the PreToolUse tools edit-guard fires on.
@@ -275,7 +273,7 @@ fn upsert_state(keys: &[String], mark_tool: &str) {
 }
 
 // ---
-// Shared helpers (ports of codesearch-common)
+// Shared helpers
 // ---
 
 /// Target paths of an Edit/Write/MultiEdit event: the primary `file_path`
@@ -294,7 +292,7 @@ fn edit_target_paths(inp: &Value) -> Vec<String> {
     if let Some(edits) = obj.get("edits").filter(|v| !v.is_null()) {
         let items: Vec<&Value> = match edits {
             Value::Array(a) => a.iter().collect(),
-            other => vec![other], // a single object iterates once, like @() in the twin
+            other => vec![other], // a single object iterates once
         };
         for e in items {
             if let Some(v) = e.get("file_path") {
@@ -673,18 +671,18 @@ fn checked_recently(state: &Map<String, Value>, key: &str, now: i64) -> bool {
 }
 
 // ---
-// grep-guard (`codesearch hook grep-guard`) — port of grep-guard.{sh,ps1}
+// grep-guard (`codesearch hook grep-guard`)
 // ---
 
 /// The Bash-tool escape hatch: these tokens invoke the grep family (whole
 /// tokens, `.exe` and path prefixes stripped, quoted spans removed first).
 const GREP_FAMILY: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "rg"];
 /// In-flight-rebuild wait cap, parity with the opencode grep-guard plugin
-/// (0 = legacy instant WAIT deny; the twins use the bare env name).
+/// (0 = legacy instant WAIT deny).
 const GREP_WAIT_ENV: &str = "CODESEARCH_GREP_GUARD_WAIT_MS";
 const DEFAULT_WAIT_CAP_MS: u64 = 120_000;
-/// Bearer key for the /indexing probe on a network-bound serve (the twins
-/// use the bare name; distinct from the serve's management key).
+/// Bearer key for the /indexing probe on a network-bound serve (distinct
+/// from the serve's management key).
 const API_KEY_ENV: &str = "CODESEARCH_API_KEY";
 /// Liveness probe answer time — keeps grep latency low; /healthz is instant.
 const PROBE_TIMEOUT_SECS: u64 = 2;
@@ -737,13 +735,21 @@ async fn grep_guard(raw: &str) -> String {
             }
             let targets = grep_target_paths(&cmd);
             let mut root = None;
+            let mut covered: Vec<String> = Vec::new();
             for candidate in &targets {
                 if let Some(r) = resolve_target_git_root(candidate) {
                     if target_registered(&r) {
-                        root = Some(r);
-                        break;
+                        covered.push(candidate.clone());
+                        if root.is_none() {
+                            root = Some(r);
+                        }
                     }
                 }
+            }
+            // Docs and logs are not code: an all-md/log grep of covered
+            // paths is allowed outright, before any hub probe.
+            if all_md_log_targets(&covered) {
+                return String::new();
             }
             // Every operand is outside every indexed repo: not an indexed search.
             match root {
@@ -754,6 +760,24 @@ async fn grep_guard(raw: &str) -> String {
         }
         "Grep" => {
             let path = inp.get("path").map(ps_string).unwrap_or_default();
+            // A file target with a docs/log extension is exempt outright. A
+            // directory or cwd target is exempt when a glob/include filter
+            // narrows it to md/log. An explicit file operand ignores such
+            // filters (the searcher reads it regardless of the glob), so
+            // file-vs-dir is decided by the filesystem, not the spelling; an
+            // unresolvable path reads nothing either way and keeps the
+            // narrowed check.
+            let is_file = std::fs::metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            let narrowed = ["glob", "include"].iter().any(|k| {
+                inp.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(filter_restricts_to_md_log)
+            });
+            if is_md_log_target(&path) || (!is_file && narrowed) {
+                return String::new();
+            }
             resolve_target_git_root(&path).unwrap_or_default()
         }
         _ => return String::new(),
@@ -886,7 +910,9 @@ error, you MUST pass project=\"<repo-alias>\" (single repo) or group=\"<group>\"
 available_groups — pick from that list (the alias may differ from the folder\n\
 name).\n\n\
 Grep is always allowed for targets outside any git repo, and for repos\n\
-codesearch does not cover (no local index, no CODESEARCH_SERVER)."
+codesearch does not cover (no local index, no CODESEARCH_SERVER). Grep on\n\
+.md/.log files (docs, logs) is allowed outright — this denial means the\n\
+command also reaches code files."
     .to_string()
 }
 
@@ -1093,8 +1119,8 @@ fn grep_target_paths_with_base(cmd: &str, cwd: &str) -> Vec<String> {
             let p = if looks_absolute(tok) {
                 tok.to_string()
             } else if let Some(rest) = tok.strip_prefix('~') {
-                // sh twin resolves HOME, the ps1 twin $env:USERPROFILE —
-                // honour both so `~/repo` operands resolve on every platform.
+                // HOME on POSIX, USERPROFILE on Windows — honour both so
+                // `~/repo` operands resolve on every platform.
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .unwrap_or_default();
@@ -1137,11 +1163,42 @@ fn drop_redirections(s: &str) -> String {
     from.replace_all(&s, " ").into_owned()
 }
 
+/// Grep on these targets is allowed outright: docs (`.md`) and logs
+/// (`.log`) are prose/records, not code — the index adds nothing there and
+/// grep is the right tool. Matched as a case-insensitive path SUFFIX, so a
+/// `*.md` glob operand qualifies and a `.log.1` rotation does not; a
+/// directory whose name happens to end in the extension is exempted with it.
+const MD_LOG_EXTS: &[&str] = &[".md", ".log"];
+
+fn is_md_log_target(path: &str) -> bool {
+    let lower = path.trim().trim_end_matches(['/', '\\']).to_lowercase();
+    MD_LOG_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Every target a docs/log file and at least one target: the grep never
+/// reads code, so the guard steps aside before any hub probe.
+fn all_md_log_targets(targets: &[String]) -> bool {
+    !targets.is_empty() && targets.iter().all(|t| is_md_log_target(t))
+}
+
+/// A Grep-tool `glob`/`include` filter restricts to md/log when its FINAL
+/// path component selects only md/log files (`*.md`, `*.log`, or a literal
+/// md/log name) — glob semantics make the last component govern every
+/// match's extension. A negation (`!…`, whole pattern or final component)
+/// or brace list stays guarded.
+fn filter_restricts_to_md_log(value: &str) -> bool {
+    let lower = value.trim().to_lowercase();
+    let last = lower.rsplit('/').next().unwrap_or("");
+    !lower.starts_with('!')
+        && !last.starts_with('!')
+        && (last.ends_with(".md") || last.ends_with(".log"))
+}
+
 // ---
-// web-guard (`codesearch hook web-guard`) — port of web-guard.{sh,ps1}
+// web-guard (`codesearch hook web-guard`)
 // ---
 
-/// Web-steer retry cache, shared with the script twins: `$TEMP` (Windows) or
+/// Web-steer retry cache: `$TEMP` (Windows) or
 /// `${TMPDIR:-/tmp}` plus this name; `{ "<tool>|<mount>": <unix secs> }`.
 const WEB_CACHE_FILE_NAME: &str = ".codesearch-web-guard.json";
 const WEB_CACHE_TTL_SECS: i64 = 300;
@@ -1338,8 +1395,7 @@ fn write_web_cache(cache: &Map<String, Value>) {
 }
 
 // ---
-// subagent-preamble (`codesearch hook subagent-preamble`) — port of
-// subagent-preamble.{sh,ps1}
+// subagent-preamble (`codesearch hook subagent-preamble`)
 // ---
 
 /// Idempotency marker: a prompt already carrying it is left untouched.
@@ -1357,9 +1413,8 @@ pub fn run_subagent_preamble() {
 
 /// The rewritten-input decision for one Agent event, or empty when nothing
 /// to inject (non-Agent tool, no prompt, marker already present). An EMPTY
-/// prompt is also skipped — a deliberate divergence from the twins, which
-/// rewrite it: the spawn fails downstream regardless, so there is nothing
-/// to steer.
+/// prompt is also skipped: the spawn fails downstream regardless, so there
+/// is nothing to steer.
 fn subagent_preamble(raw: &str) -> String {
     let Ok(data) = serde_json::from_str::<Value>(raw.trim()) else {
         return String::new();
@@ -1600,7 +1655,7 @@ mod tests {
         }
     }
 
-    // --- edit-guard cases (ported from run-tests.sh) ---
+    // --- edit-guard cases ---
 
     #[serial]
     #[test]
@@ -1720,7 +1775,7 @@ mod tests {
     #[test]
     fn multiedit_partial_marks_denied() {
         let fx = fixture();
-        // Mark the .cs first (as earlier cases in run-tests.sh do), so the
+        // Mark the .cs first (as earlier cases do), so the
         // denial names the unmarked .py — MultiEdit needs EVERY path marked.
         edit_guard_post(&post_find_impact(&fx.root_a.join("x.cs")));
         deny(
@@ -1745,7 +1800,7 @@ mod tests {
         );
     }
 
-    // --- edit-guard-post cases (ported from run-tests.sh) ---
+    // --- edit-guard-post cases ---
 
     #[serial]
     #[test]
@@ -2052,8 +2107,8 @@ mod tests {
         allow(&fx, &raw, "all-duplicate paths marked");
     }
 
-    // --- grep-guard (pure detector/target helpers; HTTP probes need a live
-    // serve and are covered by the twin-parity contract + manual e2e) ---
+    // --- grep-guard (detector/target helpers; the HTTP-probe paths are
+    // integration-tested against the in-process stub hub) ---
 
     #[test]
     fn grep_family_detector_matches_contract() {
@@ -2147,6 +2202,44 @@ mod tests {
             "grep foo",
             "stdin redirect dropped"
         );
+    }
+
+    #[test]
+    fn md_log_target_predicate() {
+        for yes in [
+            "README.md",
+            "C:/logs/app.LOG",
+            "notes.Md",
+            "/repo/build/*.log",
+            "/repo/x.md/",
+        ] {
+            assert!(is_md_log_target(yes), "{yes}");
+        }
+        for no in ["src/main.rs", "/repo", "app.log.1", "notes.md.bak", ""] {
+            assert!(!is_md_log_target(no), "{no}");
+        }
+        assert!(all_md_log_targets(&["a.md".into(), "b.LOG".into()]));
+        assert!(!all_md_log_targets(&[]), "no targets: not exempt");
+        assert!(!all_md_log_targets(&["a.md".into(), "b.rs".into()]));
+    }
+
+    #[test]
+    fn glob_filter_md_log_predicate() {
+        for yes in ["*.md", "*.LOG", "**/*.md", "docs/*/*.log", "docs/notes.md"] {
+            assert!(filter_restricts_to_md_log(yes), "{yes}");
+        }
+        for no in [
+            "*.rs",
+            "*.{md,log}",
+            "!*.md",
+            "!**/*.md",
+            "!src/*.md",
+            "Makefile",
+            "",
+            "**/*",
+        ] {
+            assert!(!filter_restricts_to_md_log(no), "{no}");
+        }
     }
 
     // --- grep-guard HTTP decision path (in-process stub hub) ---
@@ -2365,6 +2458,116 @@ mod tests {
         let envs = grep_env(&dead_base_url(), "0");
         let out = run_async(grep_guard(&grep_event(&fx.root_b)));
         assert!(out.is_empty(), "unregistered repo: allow, got {out}");
+        drop(envs);
+    }
+
+    fn bash_event(cmd: &str) -> String {
+        json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }).to_string()
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_allows_md_log_targets_despite_live_hub() {
+        // The stub would deny a code target (live + fresh); an empty answer
+        // proves the md/log exemption fires before any probe.
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        std::fs::write(fx.root_a.join("README.md"), "").unwrap();
+        let out = run_async(grep_guard(&grep_event(&fx.root_a.join("README.md"))));
+        assert!(out.is_empty(), "md file target: silent allow, got {out}");
+        let log = format!(
+            "{}/app.log",
+            fx.root_a.display().to_string().replace('\\', "/")
+        );
+        let out = run_async(grep_guard(&bash_event(&format!("grep -n ERROR {log}"))));
+        assert!(out.is_empty(), "log operand: silent allow, got {out}");
+        drop(envs);
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_denies_mixed_md_and_code_targets() {
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        std::fs::write(fx.root_a.join("README.md"), "").unwrap();
+        let root = fx.root_a.display().to_string().replace('\\', "/");
+        let out = run_async(grep_guard(&bash_event(&format!(
+            "grep -n TODO {root}/README.md {root}/x.cs"
+        ))));
+        let v: Value = serde_json::from_str(&out).expect("mixed targets: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        drop(envs);
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_glob_narrowed_md_search_allowed_code_not() {
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        let event = |path: String, glob: &str| {
+            json!({
+                "tool_name": "Grep",
+                "tool_input": { "path": path, "glob": glob }
+            })
+            .to_string()
+        };
+        let root = fx.root_a.display().to_string();
+        let out = run_async(grep_guard(&event(root.clone(), "**/*.md")));
+        assert!(
+            out.is_empty(),
+            "md-narrowed dir search: silent allow, got {out}"
+        );
+        // A dot-only cwd spelling is a directory target, not a file.
+        let out = run_async(grep_guard(&event(format!("{root}/."), "**/*.md")));
+        assert!(
+            out.is_empty(),
+            "cwd-spelled dir target: silent allow, got {out}"
+        );
+        let out = run_async(grep_guard(&event(root.clone(), "*.rs")));
+        let v: Value = serde_json::from_str(&out).expect("code glob: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        // A negated glob selects everything BUT md: still guarded.
+        let out = run_async(grep_guard(&event(root, "!**/*.md")));
+        let v: Value = serde_json::from_str(&out).expect("negated glob: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        drop(envs);
+    }
+
+    #[serial]
+    #[test]
+    fn grep_guard_extensionless_file_operand_stays_guarded() {
+        let fx = fixture();
+        let base = stub_hub(vec![Some(r#"{"covered":true,"indexing":false}"#)]);
+        let envs = grep_env(&base, "0");
+        std::fs::write(fx.root_a.join("Makefile"), "all:\n\t@echo hi\n").unwrap();
+        let event = |path: String, glob: &str| {
+            json!({
+                "tool_name": "Grep",
+                "tool_input": { "path": path, "glob": glob }
+            })
+            .to_string()
+        };
+        // An explicit file operand ignores the glob: the searcher reads it
+        // regardless, so the md/log narrowing must not exempt it.
+        let out = run_async(grep_guard(&event(
+            fx.root_a.join("Makefile").display().to_string(),
+            "**/*.md",
+        )));
+        let v: Value = serde_json::from_str(&out).expect("file operand: deny JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        // An unresolvable path reads nothing either way: the narrowed check
+        // still applies.
+        let out = run_async(grep_guard(&event(
+            fx.root_a.join("no-such-dir").display().to_string(),
+            "**/*.md",
+        )));
+        assert!(
+            out.is_empty(),
+            "unresolvable dir-ish path keeps the narrowed check, got {out}"
+        );
         drop(envs);
     }
 

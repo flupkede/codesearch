@@ -50,39 +50,24 @@ See [Embedding model](#embedding-model) for configuration and reindexing require
 graph TB
     Agent[AI Agent / MCP Client] -->|MCP stdio or HTTP| Router{MCP Router}
 
-    Router --> Search[search tool]
-    Router --> Find[find tool]
-    Router --> Explore[explore tool]
-    Router --> GetChunk[get_chunk tool]
-    Router --> FindImpact[find_impact tool]
-    Router --> Status[status tool]
+    Router --> Search[search]
+    Router --> Find[find]
+    Router --> Explore[explore]
+    Router --> GetChunk[get_chunk]
+    Router --> FindImpact[find_impact]
+    Router --> Status[status]
 
-    Search -->|mode=semantic| Semantic[Vector ANN + BM25 + RRF Fusion]
-    Search -->|mode=literal| Literal[Tantivy FTS / Regex]
+    Search -->|semantic| Semantic[arroy ANN + Tantivy BM25, RRF fusion]
+    Search -->|literal| Literal[Tantivy FTS / regex, chunk scan fallback]
+    Find --> SymbolIndex[Symbol index / dependency graph]
+    Explore --> TreeSitter[Tree-sitter AST]
+    FindImpact --> ScipLMDB[(SCIP symbols, LMDB)] --> CSharpHelper[scip-csharp / scip-typescript]
+    Semantic --> LMDB[(LMDB + Tantivy index)]
 
-    Find -->|definition/usages| SymbolIndex[Symbol Index]
-    Find -->|imports/dependents| DepGraph[Dependency Graph]
-
-    Explore -->|outline| TreeSitter[Tree-sitter AST]
-    Explore -->|similar| Semantic
-
-    Semantic --> Arroy[arroy ANN vectors]
-    Semantic --> Tantivy[Tantivy BM25]
-    Arroy --> LMDB[(LMDB)]
-    Tantivy --> TantivyIdx[(Tantivy Index)]
-
-    GetChunk --> LMDB
-
-    FindImpact -->|C# symbols| CSharpHelper[scip-csharp helper]
-    CSharpHelper -->|SCIP index| ScipLMDB[(LMDB scip_symbols)]
-
-    subgraph "Serve Mode (multi-repo + federation)"
-        ServeRouter[HTTP Router] -->|project/group routing| Repo1[Repo A]
-        ServeRouter --> Repo2[Repo B]
-        ServeRouter --> RepoN[Repo N]
-        ServeRouter -->|"@peer fan-out · TLS"| CloudPeer["Cloud serve peer<br/>results merged via RRF"]
+    subgraph "Serve mode (multi-repo + federation)"
+        ServeRouter[HTTP router] --> Repos[Repo A · B · N]
+        ServeRouter -->|"@peer fan-out · TLS"| CloudPeer["Cloud serve peer, results merged via RRF"]
     end
-
     Router -->|client mode| ServeRouter
 ```
 
@@ -174,9 +159,20 @@ codesearch index /path/to/my-project
 
 # Full rebuild
 codesearch index /path/to/my-project --force
+
+# Live indexing progress for a registered repo (from the running serve)
+codesearch index status my-project
 ```
 
-`codesearch index add` is intended to be run from inside the repo you want to register — pass the path explicitly if launched from elsewhere. First-time indexing takes 2–5 minutes; subsequent runs are incremental (10–30s) and branch switches re-index automatically. Use `codesearch index list/rm/prune` to manage registrations (see [Serve Mode](#serve-mode-multi-repo)).
+`codesearch index add` is intended to be run from inside the repo you want to register — pass the path explicitly if launched from elsewhere. First-time indexing takes 2–5 minutes; subsequent runs are incremental (10–30s) and branch switches re-index automatically. Use `codesearch index list/rm/prune` to manage registrations (see [Serve Mode](#serve-mode-multi-repo)). `codesearch index status <alias>` shows live progress (phase, files X/Y with %, embedded chunks) from the running serve, or on-disk totals plus the lock state when it is down.
+
+### Start the serve hub
+
+```bash
+codesearch serve          # TUI dashboard on 127.0.0.1:39725 (--no-tui for headless)
+```
+
+This is the step that makes codesearch the default for everything beyond one repo: one process holds every registered repo, answers cross-repo group queries, and is what the agent guards resolve against. Agent config stays the same either way — `codesearch mcp` (`auto` mode) connects to this hub whenever it is running. See [Serve Mode (Multi-Repo)](#serve-mode-multi-repo) for registration, groups, worktrees and the TUI.
 
 ### Embedding model
 
@@ -255,45 +251,55 @@ recording contract) is queried with the built-in 384-dim default rather than the
 serve default, and the search response carries a warning naming the assumed model
 and the re-index command.
 
+### GPU embedding (DirectML, Windows only)
+
+Local ONNX embedding inference runs on the DirectML execution provider
+(Windows, any DX12 adapter) by default, with CPU fallback when the provider
+is unavailable; set `CODESEARCH_DEVICE=cpu` to opt out (`gpu` warns instead
+of falling back silently when the build has no GPU provider). No extra file
+is needed on an up-to-date Windows: the loader finds the inbox `DirectML.dll`
+that Windows 10 1903+ ships in `System32`. Only when that is missing or too
+old, drop a newer `DirectML.dll` (from the [Microsoft.AI.DirectML](https://www.nuget.org/packages/Microsoft.AI.DirectML/)
+NuGet package) next to the binary — a `PATH`-only copy is deliberately not
+probed, so it does not enable the GPU flag.
+
+On GPU the mini-batch is bounded twice: statically at 128, and dynamically by
+the batch's longest text (`batch ≤ 64 × (512/est_tokens)²`, ~4 chars per
+token). DirectML collapses when a batch's fp32 attention footprint
+(batch × seq²) exceeds free VRAM: D3D12 falls back to system-memory heaps and
+executes over PCIe. Measured on a hybrid laptop: 128 × seq 512 took 31.9 s
+per batch on GPU vs 6.5 s on CPU, while 32 × seq 512 ran 3.4 s vs 13.4 s —
+below the VRAM limit the GPU is ~4x faster per chunk with near-zero CPU.
+With the guard, back-to-back index runs of 10,562 chunks measured a
+consistent 11-18% less CPU time (218-235 vs 263-267 CPU-s — the offload
+goal); wall time stayed within run-to-run noise on a machine in active use.
+DirectML's default selection is driver-dependent on hybrids — it takes
+whatever adapter the driver prefers, which is the discrete one on some
+machines and the integrated one on others. On our measured hybrid laptop
+the integrated device outperformed forcing the discrete adapter, which
+pays PCIe for every spill plus wake-up and session compile. If the default
+lands on the wrong adapter for your machine, pin it with
+`CODESEARCH_DIRECTML_DEVICE` — either a DXGI index or (preferred) a
+case-insensitive adapter-name substring like `intel` or `nvidia`, matched
+against the DXGI adapter descriptions. DXGI enumeration order is
+boot- and driver-dependent, so an index pin can silently move to another
+physical GPU after a reboot; a name pin cannot. The serve log names the
+resolved adapter for every mode ("driver default selection" /
+"'intel' matched DXGI device 0 (Intel(R) UHD Graphics 770)" /
+"pinned to DXGI device N (description)"), so a moved pin is visible in the
+log; Task Manager's GPU numbering is performance-sorted, not DXGI order. An explicit `CODESEARCH_BATCH_SIZE` still
+wins over the static cap; the longest-text guard always applies.
+
 ## MCP Configuration
 
 codesearch connects to AI agents via MCP. Two modes:
 
 | Mode | How | Best for |
 |------|-----|----------|
-| **Local (stdio)** | `codesearch mcp` — single repo, auto-index + file watching | Working on one project |
-| **Serve (HTTP)** | `codesearch serve` — multi-repo, TUI dashboard, lazy FSW | Multiple repos, cross-repo search |
+| **Serve (HTTP)** | `codesearch serve` — multi-repo, TUI dashboard, lazy FSW | Everything else — the default |
+| **Local (stdio)** | `codesearch mcp` — single repo, auto-index + file watching | Exactly one repo, one agent session |
 
-### Local / Single Repo
-
-The agent spawns `codesearch mcp` as a subprocess. It auto-detects the nearest index and starts a file watcher.
-
-**OpenCode** — `~/.config/opencode/config.json`:
-
-```json
-{
-  "mcp": {
-    "codesearch": {
-      "type": "local",
-      "command": ["codesearch", "mcp"],
-      "enabled": true
-    }
-  }
-}
-```
-
-**Claude Code / Claude Desktop** — `~/.config/claude-code/config.json` or `claude_desktop_config.json` (identical schema):
-
-```json
-{
-  "mcpServers": {
-    "codesearch": {
-      "command": "codesearch",
-      "args": ["mcp"]
-    }
-  }
-}
-```
+**Rule of thumb: serve is the default; local stdio fits exactly one agent session in one repo — no worktrees.** Each local-stdio instance is a separate process with its own embedding-model load and its own index — a second session, a second repo, or a git worktree means a second model in RAM, no cross-repo search at all, and two stdio processes on the same repo fight over the LMDB write lock (the loser opens read-only). One serve process shares a single loaded model across every repo and worktree, answers group queries with cross-repo RRF (including groups spanning the worktrees of one base repo), seeds new worktree indexes from the parent's embedding cache, and is what the OpenCode plugin guards and the Claude Code guard hooks resolve against — without it, that enforcement layer stays inactive. The `mcp` command defaults to `auto`: it connects to serve when it is running and falls back to local stdio only when it is not, so the same agent config works either way.
 
 ### Serve / Multi-Repo
 
@@ -304,7 +310,7 @@ Start the server first, then connect your agent. The server manages all register
 codesearch serve
 ```
 
-**OpenCode** — connect via HTTP:
+**OpenCode 2** — connect via HTTP:
 
 ```json
 {
@@ -333,6 +339,39 @@ codesearch serve
 
 > **Note:** In multi-repo mode, agents must specify `project` or `group` in tool calls. `status` always works without scope. `get_chunk` auto-routes when the chunk_id is unique across repos; if ambiguous, it returns candidates and requires `project`.
 
+### Local / Single Repo
+
+The agent spawns `codesearch mcp` as a subprocess. It auto-detects the nearest index and starts a file watcher. Fine for exactly one repo — for anything beyond that, see the rule of thumb above: run `serve` and every client below connects to it via `auto` mode anyway.
+
+**OpenCode 2** — `~/.config/opencode/opencode.json` (or `opencode.jsonc`; project-level `.opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "codesearch": {
+      "type": "local",
+      "command": ["codesearch", "mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+For structural enforcement (grep/glob guards, scope-aware guidance) install the plugin too: `codesearch hooks opencode install` — see [Agent Guidance](#agent-guidance-making-agents-use-codesearch-not-grep).
+
+**Claude Code / Claude Desktop** — `~/.config/claude-code/config.json` or `claude_desktop_config.json` (identical schema):
+
+```json
+{
+  "mcpServers": {
+    "codesearch": {
+      "command": "codesearch",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
 ### Agent Guidance (making agents use codesearch, not grep)
 
 codesearch publishes **instructions** to every MCP client on connect (via the `initialize` handshake) — *when* to reach for codesearch vs grep/glob, *which* tool to pick, and the serve-mode caveats. Most clients (OpenCode, Cursor) surface these automatically.
@@ -341,13 +380,13 @@ If your agent skips codesearch and falls back to grep/glob too often, paste this
 
 > Prefer codesearch for semantic, cross-file, or symbol-oriented lookup ("where is X implemented", "find usages of Y", "how does Z flow"). Use plain grep/glob for a single known file, trivial one-line edits, or exact literal searches. In remote-serve mode, returned paths are from the **server's** filesystem — read content via `get_chunk` rather than opening paths locally, and unindexed dirs (`.venv`, `node_modules`, `build/`) simply return nothing.
 
-OpenCode: put this in the user-level `~/.config/opencode/AGENTS.md` (applies across all projects), or install the [OpenCode plugin](integrations/opencode/README.md), which injects this guidance with the resolved project scope automatically. Claude Code reads a project-level `AGENTS.md`, so add it per-project (or symlink a shared one).
+OpenCode 2: install the plugin — `codesearch hooks opencode install` (user scope, applies across all projects) — and it injects this guidance with the resolved project scope automatically. Claude Code reads a project-level `AGENTS.md`, so add it per-project (or symlink a shared one).
 
 **Claude Code specifically** tends to ignore this advice more than other clients — its MCP tool schemas are deferred (an extra `ToolSearch` call is needed before codesearch tools are even callable), while Grep/Glob are always fully loaded and zero-friction, and spawned subagents don't inherit `AGENTS.md` or the MCP `initialize` instructions at all.
 
 To make the preference **structural** instead of advisory, this repo ships five Claude Code hooks (four `PreToolUse` guards plus one `PostToolUse` companion):
 
-- **`grep-guard`** — on `Grep`. Blocks a grep against an in-repo path when codesearch covers that repo (the target repo — resolved from the grep target's own git root — is registered with the serve hub in `~/.codesearch/repos.json`, or a `CODESEARCH_SERVER` env var is set for remote-serve setups), with a message telling the model how to load and call codesearch instead. Grep is auto-allowed **only when the serve hub is genuinely down**, established by a live probe of the unauthenticated `/healthz` endpoint (`CODESEARCH_SERVER` > `127.0.0.1:$CODESEARCH_SERVE_PORT` > `127.0.0.1:39725`); only a connection-level failure counts as down. A low-confidence or empty codesearch result is a *successful* call meaning "reformulate the query", so it does **not** open the escape hatch — the deny message steers to `find`/`explore`/a single clean term instead. Greps outside any registered repo are never blocked, and the hook fails open (never traps the model).
+- **`grep-guard`** — on `Grep`. Blocks a grep against an in-repo path when codesearch covers that repo, with a message telling the model how to load and call codesearch instead. Availability is detected via the repo's registration with the serve hub (`~/.codesearch/repos.json`, honoring the `CODESEARCH_REPOS_CONFIG` / `CODESEARCH_HOME` overrides) or `CODESEARCH_SERVER` for remote-serve setups — **not** by checking for a running process (the hub runs almost constantly) and **not** via a stale local `.codesearch.db`. Grep is auto-allowed **only when the hub is genuinely down**, established by a live probe of the unauthenticated `/healthz` endpoint; only a connection-level failure counts as down. A low-confidence or empty codesearch result is a *successful* call meaning "reformulate the query", so it does **not** open the escape hatch — the deny message steers to `find`/`explore`/a single clean term instead. Greps outside any registered repo are never blocked, and the hook fails open (never traps the model).
 - **`edit-guard`** — on `Edit`/`Write`/`MultiEdit`. Blocks an edit to a code file in a codesearch-registered repo until codesearch was consulted for that exact path within the last 5 minutes — `find_impact` for SCIP-backed languages (`.cs .ts .tsx .mts .cts`), `find(kind="usages")` for other source code; docs, markup and config files (`.md`, `.json`, ...) are never gated, a usages lookup answers nothing there — making the caller-aware-editing protocol structural. Its companion **`edit-guard-post`** (`PostToolUse`) records the markers on every `find_impact` call and every `find(kind="usages")`; any outcome counts ("no results" included), so the guard can never wedge. Unregistered repos, non-git paths and hook failures fail open.
 - **`subagent-preamble`** — on `Agent` (the subagent-spawn tool). Prepends a short codesearch preamble to every subagent prompt, since subagents otherwise don't inherit `AGENTS.md` or MCP instructions at all — including the edit-guard protocol above.
 - **`web-guard`** — on `WebSearch`/`WebFetch`. When you have remote documentation projects mounted (`codesearch remote mount`, e.g. `cloud/inriver`, `cloud/example-dam`), it blocks the first web call with guidance to search those indexed mounts first — often more precise and current than the open web. Same 5-minute retry-escape; when no mounts are configured it does nothing.
@@ -359,11 +398,16 @@ codesearch hooks claude install            # preferred — self-contained, all p
 codesearch hooks claude install --project  # project scope (./.claude)
 ```
 
-The native command embeds the hook scripts in the binary (no source tree needed) and merges the registrations into `settings.json`. The equivalent from-source installers still live in [`integrations/claude-code/`](integrations/claude-code/) (`install.ps1` / `install.sh`) if you'd rather run them directly.
+The native command merges the registrations into `settings.json` — the guards are the binary's own subcommands, no source tree or copied files needed.
 
-**OpenCode** gets the same structural treatment through the OpenCode v2 plugin in [`integrations/opencode/`](integrations/opencode/README.md): it resolves the session directory to an indexed project, injects scope-aware guidance once per session, rescues empty greps with index hits, optionally prunes or blocks `grep`/`glob`, keeps the serve hub healthy (with optional auto-start), and adds `/codesearch*` commands, a `codesearch_scope` tool, a skill and compaction assistance. Install by copying `codesearch.ts` into `~/.config/opencode/plugins/` — see the [integration README](integrations/opencode/README.md).
+**OpenCode 2** gets the same structural treatment through the [OpenCode plugin](integrations/opencode/README.md) (OpenCode 2 only): it resolves the session directory to an indexed project, injects scope-aware guidance once per session, rescues empty greps with index hits, optionally prunes or blocks `grep`/`glob`, keeps the serve hub healthy (with optional auto-start), and adds `/codesearch*` commands, a `codesearch_scope` tool, a skill and compaction assistance. Install (idempotent — user scope applies to every project; `--project` is this repo only):
 
-Note: the grep-guard detects "codesearch is available **for this repo**" via that repo's registration with the serve hub (`~/.codesearch/repos.json`, honoring the `CODESEARCH_REPOS_CONFIG` / `CODESEARCH_HOME` overrides) or `CODESEARCH_SERVER` — **not** by checking whether a `codesearch` process is running (that runs almost constantly as a multi-repo hub and would false-fire in every directory), and **not** via a local `.codesearch.db` directory (a stale db from a since-unregistered repo used to deny Grep even though the hub could not answer for it). For a remote-serve setup with no local registration, set `CODESEARCH_SERVER` to opt back into enforcement.
+```bash
+codesearch hooks opencode install             # user scope (~/.config/opencode/plugins)
+codesearch hooks opencode install --project   # project scope (./.opencode/plugins)
+```
+
+The plugin is embedded in the binary — no source checkout needed, a rerun overwrites it with the binary's own copy. A user-scope install also writes the plugin's settings file (`~/.config/opencode/codesearch.json`, guards pinned to the enforced `prune` default) when it does not exist yet; deleting it falls back to the plugin's built-in defaults.
 
 ## MCP Tools Reference
 
@@ -456,6 +500,10 @@ A call that stays undecided returns a `retry_with` array: one entry per candidat
 
 > **Note:** SCIP precision requires the `-with-csharp` release variant (or a separately installed `scip-csharp` helper) for C#, and `npx` (with `scip-typescript`, fetched on first use) on the host's PATH for TypeScript. Without a backend for a language, `find_impact` returns a clear message — use `find kind="usages"` as the lexical fallback. See [C# Semantic Search](#c-semantic-search).
 
+**TypeScript dependency auto-install.** `scip-typescript` drives `tsc`, so a repo without installed dependencies can never build a symbol index. When a TS rebuild starts and `node_modules` is missing or older than the lockfile, the adapter runs the lockfile-matched install itself: `bun install --frozen-lockfile` (`bun.lock`/`bun.lockb`), `pnpm install --frozen-lockfile` (`pnpm-lock.yaml`), `npm ci` (`package-lock.json`). One attempt per rebuild — no retry loop; a failure leaves the previous index in place and surfaces as an index warning (`install-pending` while the install runs), never a hard error. Repos without a recognized lockfile are never auto-installed. Postinstall scripts run (no `--ignore-scripts`): esbuild-class packages need them to place their native binary, and without it `tsc` cannot run — treat the committed lockfile as the supply-chain boundary.
+
+**Selective TypeScript indexing.** A repo-root `tsconfig.scip.json` (machine-local; keep it out of version control in your own repos) overrides the root `tsconfig.json` for the SCIP run. `tsc` follows imports, so a narrow `include` still pulls the transitive closure of what you point it at.
+
 On a running `codesearch serve` the same lookup is available over plain REST — `POST /find-impact` with the identical request body, no MCP session required (same auth class as the other read-only REST endpoints).
 
 ### `status` — Index Info
@@ -484,7 +532,7 @@ This starts a background HTTP server with:
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` | Navigate repo list |
-| `i` | Show info overlay (chunks, files, model, DB size) |
+| `i` | Show info overlay (chunks, files, model, DB size; live indexing progress while a pass runs) |
 | `d` | Run doctor diagnostics on selected repo |
 | `n` | Force reindex selected repo |
 | `c` | Compact selected repo's LMDB index (frees dead pages; see `codesearch index compact`) |
@@ -620,7 +668,8 @@ codesearch can fan-out read queries (`search`, `get_chunk`) to **remote peers** 
 ```bash
 codesearch remote add cloud \
   --url https://codesearch-serve.<env>.<region>.azurecontainerapps.io \
-  --api-key $API_KEY --timeout-secs 90
+  --api-key-env API_KEY --timeout-secs 90   # secret read from the env var at request time
+# (--api-key <key> stores the key in repos.json instead; the two flags are mutually exclusive)
 codesearch remote list          # show configured peers
 codesearch remote rm cloud      # remove a peer entry
 ```
@@ -721,7 +770,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_MODEL_LOAD_TIMEOUT_SECS` | Bound on a cold-cache embedding-model load (default: 600). On expiry the loader fails fast with a hint to pre-populate the cache via `codesearch setup`; search itself only uses models already loaded or provably on disk |
 | `CODESEARCH_CACHE_MAX_MEMORY` | Embedding cache MB (default: 500) |
 | `CODESEARCH_MAX_LMDB_MAP_SIZE_MB` | Hard cap (MB) for LMDB auto-resize on `MDB_MAP_FULL`, applied to both the vector store and the persistent embedding cache (default: 16384 = 16GB; clamped to at least 1024). Raise this for very large corpora (millions of chunks) that legitimately exceed the default cap — see #189. |
-| `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size |
+| `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size (minimum 16; smaller or invalid values fall back to the adaptive default) |
 | `CODESEARCH_EMBED_PROVIDER` | `fastembed` (default) or `openai`; one active strategy per process/install (`--embed-provider`) |
 | `CODESEARCH_EMBED_BASE_URL` | Explicit OpenAI-compatible API base URL, e.g. `http://localhost:4000/v1`; no default (`--embed-base-url`) |
 | `CODESEARCH_EMBED_API_KEY` | Optional bearer key for embedding requests; environment only, never persisted |
@@ -733,17 +782,36 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_EMBED_DOCUMENT_PREFIX` | Remote document prefix (default: empty; `--embed-document-prefix`) |
 | `CODESEARCH_EMBED_MAX_INPUT_BYTES` | Remote UTF-8 input limit including prefix (default: 24000; `--embed-max-input-bytes`) |
 | `CODESEARCH_INCREMENTAL_BATCH_SIZE` | Files read/chunked per incremental-refresh batch (default: 200) |
-| `CODESEARCH_INDEX_JOBS` | Max concurrent heavy repo jobs — refresh / reindex / HNSW build — in one serve process (default: 1; queries are never gated). See [Indexing limits](#indexing-limits) |
+| `CODESEARCH_INDEX_JOBS` | Max concurrent heavy repo jobs — refresh / reindex / HNSW build — in one serve process (default: 2; a repo queried in the last 5 minutes gets one reserved extra slot; queries are never gated). See [Indexing limits](#indexing-limits) |
 | `CODESEARCH_EMBED_THREADS` | ONNX intra-op threads per embedding session (unset = ONNX default, all cores) |
+| `CODESEARCH_DEVICE` | `auto` (default: GPU with CPU fallback), `cpu`, or `gpu` — see [GPU embedding](#gpu-embedding-directml-windows-only) |
+| `CODESEARCH_DIRECTML_DEVICE` | Pin the DirectML adapter by DXGI index or adapter-name substring like `intel` (unset = DirectML's driver-default selection, which is machine-dependent on hybrid laptops). DXGI order is boot-dependent, so prefer a name — the serve log names the resolved adapter and its index |
+| `CODESEARCH_GPU_DUTY_TARGET` | Fraction of wall time background embedding may occupy on the GPU (default 0.9; after each GPU mini-batch the pool pauses proportionally to the batch time, so the desktop keeps breathing; `1.0` disables). CPU embedding keeps the fixed `CODESEARCH_EMBED_PAUSE_MS` pause |
 | `CODESEARCH_EMBED_PAUSE_MS` | Pause (ms) between background embedding mini-batches, a duty cycle for shared machines (default: 0) |
 | `CODESEARCH_MIN_FREE_MB` | Free-memory floor (MB) a heavy job waits for (max 30 s, then proceeds with a warning) before starting (default: 0 = disabled) |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | Hard cap on chunks held in memory per refresh batch; splits the batch early (default: 0 = disabled) |
 | `CODESEARCH_SCIP_CSHARP` | Override path to `scip-csharp` helper |
+| `CSHARP_SCIP_CONCURRENCY` | Process-wide gate for scip-csharp runs (index, one-shot find-refs, resident spawns); default 2 — parallel across worktrees of different repos, never two compiles of one solution |
+| `CODESEARCH_SCIP_LMDB_MAP_MB` | LMDB map size (MB) for the SCIP symbol store (default: 1024) |
+| `CODESEARCH_SCIP_MAX_RESIDENT` | Max resident C# workspaces kept warm (default: 2) |
+| `CODESEARCH_SCIP_WORKSPACE_HEAP_CAP` | Heap cap (bytes) for a resident C# workspace (default: ~1.5 GB) |
+| `CODESEARCH_SCIP_WORKSPACE_IDLE_SECS` | Idle time before a resident C# workspace is evicted (default: 3600) |
 | `CODESEARCH_SCIP_RESIDENT_UPDATE_TIMEOUT_SECS` | Bound (default: 30) on applying a Files rebuild to the resident C# helper in place; on timeout, error, or a project-file change the resident is reloaded instead |
 | `CODESEARCH_SCIP_RESIDENT_PREWARM` | Default on, `0` disables. After the startup symbol pass, serve preloads resident C# workspaces for the most recently used C# repos, up to `CODESEARCH_SCIP_MAX_RESIDENT` |
 | `CODESEARCH_EXTENSION_MAP` | Path to the extension→language map (default: `~/.codesearch/extensions.json`) — see [Extension map](#extension-map) |
 | `ORT_DYLIB_PATH` | `load-dynamic` builds only: path of the ONNX Runtime shared library (1.31 or newer) — see [CPUs without AVX2](#cpus-without-avx2) |
+| `CODESEARCH_FSW_TEXT_QUIET_MS` | File-watcher quiet window (ms) before a text re-embed batch runs (default: 5000) |
+| `CODESEARCH_STATUS_REFRESH_SECS` | Cadence (secs) of the background /status snapshot the TUI and agents poll (default: 2) |
+| `CODESEARCH_FIND_IMPACT_BUDGET_SECS` | Wall-clock budget for one `find_impact` call (default: 45) |
+| `CODESEARCH_GREP_GUARD_WAIT_MS` | How long the grep-guard waits for an in-flight index rebuild to settle before answering (grep-guard hooks only) |
+| `CODESEARCH_MAX_INDEXING_SECS` | Upper bound on a single repo's indexing pass before it is marked failed (serve warmup) |
+| `CODESEARCH_IDLE_SUSPEND_SECS` | Cloud serve: idle window before the keep-warm task stops self-pinging and lets the host scale to zero (default: 7200) |
+| `CODESEARCH_MCP_PROXY_IDLE_DISCONNECT_SECS` | Client side of scale-to-zero: how long `codesearch mcp` keeps its HTTP session open while idle (default: 60) |
+| `CODESEARCH_KEEP_WARM_URL` | Cloud serve: ingress URL the keep-warm task pings while active |
+| `CODESEARCH_LOG_RETENTION_DAYS` / `CODESEARCH_LOG_MAX_FILES` / `CODESEARCH_LOG_CLEANUP_INTERVAL_HOURS` | Log rotation in `~/.codesearch/logs/` (defaults: 5 days / 5 files / cleanup hourly) |
 | `RUST_LOG` | Log level (e.g. `codesearch=debug`) |
+
+Knobs for heavy indexing work (`CODESEARCH_EMBED_PAUSE_MS`, `CODESEARCH_MIN_FREE_MB`, `CODESEARCH_MAX_CHUNKS_PER_BATCH`, `CODESEARCH_EMBED_UNLOAD_IDLE_SECS`, `CODESEARCH_FTS_WRITER_MB`, `CODESEARCH_FTS_MAX_SEGMENTS`, `CODESEARCH_ONNX_ARENA`) are documented with their defaults in [Indexing limits](#indexing-limits) below.
 
 ### Indexing limits
 
@@ -757,12 +825,16 @@ them without editing anything:
 
 | Knob | Default | Effect |
 |------|---------|--------|
-| `CODESEARCH_INDEX_JOBS` | `1` | Max repos doing a refresh / reindex / HNSW build at once. Queries never take this slot. |
+| `CODESEARCH_INDEX_JOBS` | `2` | Max repos doing a background refresh / reindex / HNSW build at once. A repo queried in the last 5 minutes gets one reserved extra slot on top, so it never queues behind a warmup storm. Queries never take these slots. |
 | `CODESEARCH_EMBED_THREADS` | unset (all cores) | ONNX intra-op threads per embedding session. |
 | `CODESEARCH_INCREMENTAL_BATCH_SIZE` | `200` | Files read/chunked per refresh batch. |
 | `CODESEARCH_MAX_CHUNKS_PER_BATCH` | `0` (off) | Split a batch early once it reaches this many chunks (a few huge files can produce more memory than many small ones). |
 | `CODESEARCH_EMBED_PAUSE_MS` | `0` | Sleep this long between background embedding mini-batches (duty cycle). |
 | `CODESEARCH_MIN_FREE_MB` | `0` (off) | A job waits (bounded to 30 s, then proceeds with a warning) until this much memory is free. |
+| `CODESEARCH_ONNX_ARENA` | off | ONNX arena allocator for inference; `1`/`on` re-enables it (it never returns memory to the OS — ~2 GB while indexing). |
+| `CODESEARCH_EMBED_UNLOAD_IDLE_SECS` | `1800` (0 = never) | Idle time before `serve` unloads an embedding model; the next query reloads it. |
+| `CODESEARCH_FTS_WRITER_MB` | `50` (min 15) | FTS writer heap per thread; lowering it trades writer RAM for more, smaller segments. |
+| `CODESEARCH_FTS_MAX_SEGMENTS` | `8` (0 = off) | Segment count past which a commit compacts the FTS index down to one segment. |
 
 `codesearch serve` also accepts `--index-jobs`, `--embed-threads`,
 `--embed-pause-ms` and `--min-free-mb`, which set the corresponding variable
@@ -887,7 +959,7 @@ Federation is **operator-to-operator**, not end-user-facing. The only inputs tha
 
 #### Secrets
 
-- **Storage.** Each peer's `api_key` is stored in **plaintext** in `~/.codesearch/repos.json` (your home directory, outside any git repo — it is never committed). Protect it with filesystem permissions, the same way you would an SSH key or a `.env` file. On the server side, inject the key from a secret store — the reference cloud deployment sets it as an Azure Container Apps secret (`secretref:api-key`), so it never sits in the image or in source.
+- **Storage.** Each peer's `api_key` is stored in **plaintext** in `~/.codesearch/repos.json` (your home directory, outside any git repo — it is never committed). Protect it with filesystem permissions, the same way you would an SSH key or a `.env` file. Prefer the environment indirection instead: `codesearch remote add <name> --url … --api-key-env VAR_NAME` stores only the variable *name* in `repos.json` and resolves the secret at request time (`api_key_env`; an inline `api_key` always wins) — the value then lives wherever your secrets already live (shell profile, secret manager, CI variable). On the server side, inject the key from a secret store — the reference cloud deployment sets it as an Azure Container Apps secret (`secretref:api-key`), so it never sits in the image or in source.
 - **Transport.** The key is sent only as an `Authorization: Bearer <key>` header, over HTTPS. Use `https://` peer URLs; the federation client uses **rustls with certificate verification enabled** — there is no certificate-bypass (`danger_accept_invalid_certs`) anywhere in the codebase.
 - **Never in URLs or logs.** The key is not appended to query strings and is not written to logs; it lives only in the `Authorization` header of the in-flight request.
 

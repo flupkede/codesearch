@@ -384,6 +384,9 @@ async fn run_remote_tui_loop(
                                                 },
                                                 symbol_warnings: info.symbol_warnings,
                                                 symbol_index: info.symbol_index,
+                                                indexing_progress: info
+                                                    .indexing_progress
+                                                    .map(std::convert::Into::into),
                                                 copy_feedback: None,
                                             },
                                             Err(e) => OverlayState::Doctor {
@@ -564,6 +567,10 @@ struct InfoResponse {
     /// talking to an older serve still deserializes (renders no section).
     #[serde(default)]
     symbol_index: Vec<crate::symbols::SymbolIndexStatus>,
+    /// Live indexing counters from the peer's registry. `default` for the
+    /// same older-serve compatibility as the fields above.
+    #[serde(default)]
+    indexing_progress: Option<codesearch_core::federation::RemoteIndexingProgress>,
 }
 
 #[derive(Debug, Deserialize)]

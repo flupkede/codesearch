@@ -301,6 +301,7 @@ async function main(): Promise<void> {
     configPath,
     JSON.stringify({
       url: "",
+      guards: { mode: "nudge" },
       log: { guards: false, rescue: false, health: false, commands: false, scope: false, recall: false },
     }),
   )
@@ -311,7 +312,7 @@ async function main(): Promise<void> {
   process.env.CODESEARCH_PLUGIN_HEALTH = "0"
   delete process.env.CODESEARCH_PLUGIN_GUARDS
 
-  /* ---------------- nudge mode (default) ---------------- */
+  /* ---------------- nudge mode (explicit config) ---------------- */
 
   const one = await setupPlugin("/work/my-service")
   assert.ok(one.app.hooks.context?.length === 1, "context hook registered")
@@ -399,7 +400,7 @@ async function main(): Promise<void> {
 
   // Bash escape hatch in NUDGE mode: the grep runs and the after-hook appends
   // the one-time tip. The guard's job here is "try codesearch first", not
-  // "block grep" — denying in the default mode was the reported friction.
+  // "block grep" — denying greps at call time was the reported friction.
   const bashBefore = one.app.toolHooks["execute.before"][0]
   await bashBefore({ tool: "bash", input: { command: 'grep -rn "new Uri" --include="*.cs" .' }, sessionID: "s1-bash" })
   const bashAfter: Loose = {
@@ -564,6 +565,35 @@ async function main(): Promise<void> {
   assert.match(pruneBash, /shell grep is blocked/, "prune denies shell grep too (no bypass of the hiding)")
   await pruned.cleanup()
 
+  /* ---------------- missing config file: the default is prune ---------------- */
+
+  // The installed-but-unconfigured gap: no settings file at all must not
+  // degrade the guard to advisory nudge — the plugin default enforces.
+  const userConfig = process.env.CODESEARCH_CONFIG
+  process.env.CODESEARCH_CONFIG = join(tmp, "absent-codesearch.json")
+  delete process.env.CODESEARCH_PLUGIN_GUARDS
+  const defaulted = await setupPlugin("/work/my-service")
+  let defaultEvent: Loose | undefined
+  for (let i = 0; i < 30 && !defaultEvent; i++) {
+    const candidate = userMessage(`sd-${i}`, `dq${i}`, "How does the uploader work?")
+    await defaulted.app.hooks.context[0](candidate)
+    if (candidate.tools.grep === undefined) defaultEvent = candidate
+    else await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.ok(defaultEvent, "the missing-config default engages prune once the hub is reachable")
+  assert.equal(defaultEvent!.tools.grep, undefined, "missing-config default removes grep")
+  assert.equal(defaultEvent!.tools.glob, undefined, "missing-config default removes glob")
+  assert.ok(defaultEvent!.tools.read, "missing-config default keeps unrelated tools")
+  let defaultBash = ""
+  try {
+    await defaulted.app.toolHooks["execute.before"][0]({ tool: "bash", input: { command: "grep -rn x ." }, sessionID: "sd" })
+  } catch (err) {
+    defaultBash = String(err)
+  }
+  assert.match(defaultBash, /shell grep is blocked/, "missing-config default denies the shell bypass too")
+  await defaulted.cleanup()
+  process.env.CODESEARCH_CONFIG = userConfig
+
   /* ---------------- block mode (fail-open everywhere else) ---------------- */
 
   process.env.CODESEARCH_PLUGIN_GUARDS = "block"
@@ -613,6 +643,98 @@ async function main(): Promise<void> {
   assert.match(blockCross, /sibling-api/, "block-mode shell denial follows the target, not the session")
   await before({ tool: "bash", input: { command: "find . -type f | grep -v x | sort" }, sessionID: "s3" })
   await before({ tool: "bash", input: { command: "grep -rn x .", workdir: "/tmp/elsewhere" }, sessionID: "s3" })
+
+  // md/log exemption: a docs/log target is allowed outright — native file
+  // path, md-narrowed directory search and shell operand alike — while a
+  // mixed md/code command stays guarded.
+  await before({ tool: "grep", input: { pattern: "x", path: "/work/my-service/README.md" }, sessionID: "s3" })
+  await before({ tool: "grep", input: { pattern: "x", path: "/work/my-service/docs", include: "*.md" }, sessionID: "s3" })
+  // A dot-only cwd spelling is a directory target, not a file.
+  await before({ tool: "grep", input: { pattern: "x", path: "/work/my-service/.", include: "*.md" }, sessionID: "s3" })
+  await before({ tool: "bash", input: { command: "grep -n TODO README.md" }, sessionID: "s3" })
+  let mixedBlocked = ""
+  try {
+    await before({ tool: "bash", input: { command: "grep -n x README.md src/" }, sessionID: "s3" })
+  } catch (err) {
+    mixedBlocked = String(err)
+  }
+  assert.match(mixedBlocked, /shell grep is blocked/, "mixed md/code targets stay guarded")
+  assert.match(mixedBlocked, /\.md\/\.log files/, "denial names the md/log allowance")
+
+  // Sanctioned greps must not get the post-hoc bypass tip either: the
+  // after-hook leaves an md/log grep's output untouched. Distinct session
+  // IDs so each assertion discriminates independently of the other's
+  // one-time-per-session marking.
+  const mdNativeAfter: Loose = {
+    tool: "grep",
+    status: "completed",
+    sessionID: "s3-md-native",
+    callID: "g-md",
+    input: { pattern: "x", path: "/work/my-service/README.md" },
+    result: { output: "README.md:1: x" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](mdNativeAfter)
+  assert.doesNotMatch(String(mdNativeAfter.result.output), /tip:/, "sanctioned native md grep gets no tip")
+  const mdBashAfter: Loose = {
+    tool: "bash",
+    status: "completed",
+    sessionID: "s3-md-bash",
+    callID: "b-md",
+    input: { command: "grep -n TODO README.md" },
+    result: { output: "README.md:1: TODO" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](mdBashAfter)
+  assert.doesNotMatch(String(mdBashAfter.result.output), /tip:/, "sanctioned md shell grep gets no bypass tip")
+
+  // An extension-less FILE operand is guarded even with an md include: the
+  // searcher reads an explicit file regardless of the glob, so the stat
+  // decides file-vs-dir, not the spelling. nested-parent is a real dir.
+  writeFileSync(join(nestedParent, "Makefile"), "all:\n\t@echo hi\n")
+  let makefileBlocked = ""
+  try {
+    await before({
+      tool: "grep",
+      input: { pattern: "x", path: join(nestedParent, "Makefile"), include: "*.md" },
+      sessionID: "s3",
+    })
+  } catch (err) {
+    makefileBlocked = String(err)
+  }
+  assert.match(makefileBlocked, /codesearch/, "extension-less file operand stays guarded despite the md include")
+  // Its directory stays exempt: the stat says directory.
+  await before({ tool: "grep", input: { pattern: "x", path: nestedParent, include: "*.md" }, sessionID: "s3" })
+
+  // A sanctioned docs grep that legitimately returns nothing gets no rescue
+  // promotion either — empty is a normal outcome for docs. The code sibling
+  // proves the promotion mechanism itself still fires.
+  const mdRescueAfter: Loose = {
+    tool: "grep",
+    status: "completed",
+    sessionID: "s3-md-rescue",
+    callID: "g-md-empty",
+    input: { pattern: "deprecated", path: "/work/my-service/README.md" },
+    result: { output: "" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](mdRescueAfter)
+  assert.doesNotMatch(
+    String(mdRescueAfter.result.output),
+    /\[codesearch\]/,
+    "sanctioned md grep with no hits gets no rescue promotion",
+  )
+  const codeRescueAfter: Loose = {
+    tool: "grep",
+    status: "completed",
+    sessionID: "s3-code-rescue",
+    callID: "g-code-empty",
+    input: { pattern: "deprecated", path: "/work/my-service/src" },
+    result: { output: "" },
+  }
+  await blocked.app.toolHooks["execute.after"][0](codeRescueAfter)
+  assert.match(
+    String(codeRescueAfter.result.output),
+    /\[codesearch\]/,
+    "code grep with no hits still gets the rescue promotion",
+  )
 
   // The same denial names ast-grep once the session's tool map has it.
   const astBlocked = await setupPlugin("/work/my-service")

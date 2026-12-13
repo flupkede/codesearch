@@ -204,6 +204,16 @@ pub(crate) fn session_id_required_response() -> Response<BoxBody<Bytes, Infallib
         .expect("valid response")
 }
 
+/// MCP spec: server MUST respond with 404 Not Found for terminated/unknown
+/// sessions, so the client reinitializes instead of treating the server as
+/// broken.
+pub(crate) fn session_not_found_response() -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .status(http::StatusCode::NOT_FOUND)
+        .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
+        .expect("valid response")
+}
+
 pub(crate) async fn expect_json<B>(
     body: B,
     max_bytes: usize,

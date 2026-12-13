@@ -61,6 +61,20 @@ pub fn compact_db_dir(db_dir: &Path) -> Result<CompactionOutcome> {
         ));
     }
     let old_bytes = std::fs::metadata(&data_path)?.len();
+    // The copy-source open and the write-lock-taking copy both assume the
+    // store env is NOT open (eviction guaranteed it) — enforce that instead
+    // of trusting it: a live in-process holder makes the copy wait on the DB
+    // write lock forever while the repo wedges behind the double-open guard
+    // (todo #334, 2026-12-12 opencode incident). Subdirectory envs
+    // (db_dir/scip) do not count — the compact never touches them.
+    let holders = crate::lmdb_registry::env_holders_of_exact(db_dir);
+    if !holders.is_empty() {
+        return Err(anyhow!(
+            "cannot compact '{}': its LMDB env is still held in-process ({}) — evict the repo or wait for the holder to drop",
+            db_dir.display(),
+            holders.join(", ")
+        ));
+    }
     let tmp_path = db_dir.join(COMPACT_TMP_SUFFIX);
     let _ = std::fs::remove_file(&tmp_path);
 
@@ -252,6 +266,34 @@ mod tests {
         }
         drop(env);
         Ok(())
+    }
+
+    /// A live in-process env holder must make the compact fail fast naming
+    /// the holder — not hang on the write lock behind it (todo #334). After
+    /// the holder drops, the same compact must succeed.
+    #[test]
+    fn compact_refuses_while_an_in_process_env_holder_is_alive() {
+        let tmp = tempdir().unwrap();
+        let db_dir = tmp.path().join("db");
+        build_bloated_env(&db_dir, 500, 4096, 100).unwrap();
+
+        // Reopen the env and keep it alive: the registry now reports a holder.
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(256 * 1024 * 1024).max_dbs(4);
+        unsafe { opts.flags(BASE_ENV_FLAGS) };
+        // SAFETY: test-local single-owner env on a fresh temp dir.
+        let held = unsafe { TrackedEnv::open(&opts, &db_dir, "compact test holder") }.unwrap();
+
+        let err = compact_db_dir(&db_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("still held in-process") && msg.contains("compact test holder"),
+            "the refusal must name the holder, got: {msg}"
+        );
+
+        drop(held);
+        let outcome = compact_db_dir(&db_dir).unwrap();
+        assert!(outcome.freed_bytes() > 0);
     }
 
     #[test]

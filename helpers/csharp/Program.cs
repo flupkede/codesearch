@@ -594,6 +594,40 @@ public static class Program
                     // target.
                 }
             }
+            // Analyzer-only PackageReferences the configured feeds cannot
+            // resolve (NU1101/NU1102) fail the restore for EVERY project even
+            // though analyzers never enter the semantic model — VS2026 loads
+            // the same solution fine. Retry ONCE with those references
+            // stripped via a generated MSBuild import staged under
+            // .codesearch.db/tmp; the csprojs are never touched. Anything not
+            // provably analyzer-only stays (stripping a compile-time package
+            // would trade a degraded index for CS0246 noise), and a still
+            // failing retry falls through to the per-project fallback below.
+            var strippable = AnalyzerStrip.SelectStrippable(
+                AnalyzerStrip.ExtractUnresolvedPackages(restoreOutput),
+                Path.GetDirectoryName(solutionPath) ?? ".");
+            if (strippable.Count > 0)
+            {
+                switch (TryRestoreWithAnalyzerStrip(
+                    solutionPath, strippable, timeoutSeconds, gateRestorePending))
+                {
+                    case StripRestoreOutcome.Restored:
+                        return [];
+                    case StripRestoreOutcome.StillRunningUngated:
+                        // The strip restore keeps writing obj/ in the
+                        // background; per-project dotnet restores would race
+                        // those writes (same obj/assets files), so degrade
+                        // with an honest per-project reason instead — the
+                        // same contract as the VS-MSBuild timeout arm above.
+                        return loadable.Select(e => new ProjectRestoreFailure(
+                            Path.GetFileNameWithoutExtension(e.RelativePath),
+                            e.RelativePath,
+                            "not attempted — an analyzer-strip restore is still running")).ToList();
+                }
+                // Failed → the per-project fallback below still runs: in a
+                // mixed-TFM solution it recovers the projects the CLI CAN
+                // target.
+            }
             var fallback = RestorePerProjectFallback(
                 solutionPath, solutionDir: Path.GetDirectoryName(solutionPath) ?? ".",
                 loadable, timeoutSeconds, gateRestorePending);
@@ -635,6 +669,110 @@ public static class Program
                 $"[INFO] dotnet restore could not start ({ex.GetType().Name}: {ex.Message}) — continuing without it.");
             return [];
         }
+    }
+
+    /// <summary>
+    /// One retry of the solution restore with analyzer-only PackageReferences
+    /// (NU1101/NU1102, all confirmed analyzer-shaped across the csprojs)
+    /// removed through a generated <c>CustomBeforeMicrosoftCommonTargets</c>
+    /// import passed to the restore only — no csproj is modified and the
+    /// staged file is deleted before returning.
+    ///
+    /// The strip is restore-scope ON PURPOSE: the workspace (created before
+    /// the restore runs) cannot pick up a late property, and it does not need
+    /// one — the design-time evaluation reads references and analyzers from
+    /// the restored assets file (<c>ResolvePackageAssets</c> is
+    /// assets-authoritative and tolerates a PackageReference its assets
+    /// lack), so the stripped package simply contributes nothing and the
+    /// semantic model is unaffected. Same bounded-wait, no-kill contract as
+    /// the primary restore: on timeout the marker is written and the pending
+    /// gate applies; on an ungated timeout the restore keeps running, so the
+    /// caller must NOT start per-project restores (they race the strip
+    /// restore's obj writes) — it degrades instead. On failure the caller
+    /// falls through to the per-project path.
+    /// </summary>
+    private static StripRestoreOutcome TryRestoreWithAnalyzerStrip(
+        string solutionPath, List<string> packageIds, int timeoutSeconds, bool gateRestorePending)
+    {
+        var solutionDir = Path.GetDirectoryName(solutionPath) ?? ".";
+        var targetsPath = Path.Combine(
+            WorkspaceLoad.FilteredSolutionStagingDir(solutionDir),
+            $"{Path.GetFileNameWithoutExtension(solutionPath)}-strip-analyzers.targets");
+        try
+        {
+            File.WriteAllText(targetsPath, AnalyzerStrip.TargetsFileContent(packageIds));
+            var psi = new ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"restore \"{solutionPath}\" --nologo -v q --ignore-failed-sources " +
+                            $"-p:CustomBeforeMicrosoftCommonTargets=\"{targetsPath}\"",
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            };
+            using var process = Process.Start(psi);
+            if (process is null)
+            {
+                return StripRestoreOutcome.Failed;
+            }
+            var stdoutDrain = process.StandardOutput.ReadToEndAsync();
+            var stderrDrain = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(timeoutSeconds * 1000))
+            {
+                RestorePendingMarker.Write(
+                    solutionPath, process.Id, process.StartTime.ToUniversalTime());
+                if (gateRestorePending)
+                {
+                    Console.Error.WriteLine(
+                        $"[RESTORE-PENDING] analyzer-strip restore still running after {timeoutSeconds}s " +
+                        $"for '{solutionPath}' — not building an index while restore is in flight.");
+                    throw new RestorePendingException();
+                }
+                Console.Error.WriteLine(RestorePolicy.StillRunningWarning(
+                    timeoutSeconds, "analyzer-strip dotnet restore"));
+                return StripRestoreOutcome.StillRunningUngated;
+            }
+            if (process.ExitCode != 0)
+            {
+                var output = stderrDrain.GetAwaiter().GetResult()
+                    + Environment.NewLine + stdoutDrain.GetAwaiter().GetResult();
+                Console.Error.WriteLine(
+                    "[INFO] Analyzer-strip restore still failed:" +
+                    RestorePolicy.ExtractRestoreErrors(output));
+                return StripRestoreOutcome.Failed;
+            }
+            Console.Error.WriteLine(
+                "[INFO] Restore succeeded with analyzer-only package(s) stripped: " +
+                $"{string.Join(", ", packageIds)} — analyzers do not affect the semantic model.");
+            return StripRestoreOutcome.Restored;
+        }
+        catch (RestorePendingException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // The strip retry is an optimization: any infra failure falls
+            // back to the per-project restore path unchanged.
+            Console.Error.WriteLine(
+                $"[INFO] Analyzer-strip restore could not start ({ex.GetType().Name}: {ex.Message}).");
+            return StripRestoreOutcome.Failed;
+        }
+        finally
+        {
+            // Restore-scope only (see the doc comment): nothing outlives this
+            // call, so nothing can leak into the workspace load or the tree.
+            try { File.Delete(targetsPath); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>Outcome of the analyzer-strip solution restore retry.</summary>
+    private enum StripRestoreOutcome
+    {
+        Restored,
+        Failed,
+        /// <summary>Timed out ungated: the restore keeps running, serve degrades.</summary>
+        StillRunningUngated,
     }
 
     /// <summary>Outcome of the one-shot VS-MSBuild solution restore.</summary>

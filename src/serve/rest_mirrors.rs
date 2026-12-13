@@ -153,10 +153,18 @@ pub(crate) async fn rest_find_impact_handler(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::serve::ServeState>>,
     axum::Json(req): axum::Json<FindImpactRequest>,
 ) -> Result<axum::response::Json<serde_json::Value>, RestError> {
+    // Tripwire (todo #317): record the caller-visible wall-clock duration
+    // per requested alias — cold-open waits, gate starvation and census
+    // retry storms all land here. Recorded on the error path too: a busy
+    // answer IS the latency signal.
+    let alias = req
+        .project
+        .clone()
+        .unwrap_or_else(|| "unscoped".to_string());
+    let started = std::time::Instant::now();
     let service = make_service(&state)?;
-    let result = service
-        .find_impact(Parameters(req))
-        .await
-        .map_err(mcp_err_to_http)?;
+    let result = service.find_impact(Parameters(req)).await;
+    state.record_find_impact_latency(&alias, started.elapsed().as_millis() as u64);
+    let result = result.map_err(mcp_err_to_http)?;
     Ok(axum::Json(call_tool_result_to_json(result)))
 }

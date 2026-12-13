@@ -299,6 +299,29 @@ pub struct RemoteRepoInfo {
     pub db_size_human: String,
     #[serde(default)]
     pub model: String,
+    /// Live indexing counters from the peer's in-process registry; `None`
+    /// when the peer runs no indexing pass (or an older serve that does not
+    /// send the key at all).
+    #[serde(default)]
+    pub indexing_progress: Option<RemoteIndexingProgress>,
+}
+
+/// Live indexing counters as the peer's `/repos/{alias}/info` reports them.
+/// Every field defaults so an older/newer peer still parses.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RemoteIndexingProgress {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub files_done: usize,
+    #[serde(default)]
+    pub files_total: usize,
+    #[serde(default)]
+    pub files_percent: Option<u8>,
+    #[serde(default)]
+    pub chunks_done: usize,
+    #[serde(default)]
+    pub elapsed_secs: u64,
 }
 
 /// `POST /repos` success payload (HTTP 202).
@@ -432,7 +455,7 @@ impl FederationClient {
                 .post(&url)
                 .timeout(Self::peer_timeout(peer))
                 .json(&body);
-            let req = attach_bearer(req, &peer.api_key);
+            let req = attach_bearer(req, &peer.effective_api_key());
 
             match req.send().await {
                 Ok(resp) => {
@@ -534,7 +557,7 @@ impl FederationClient {
                 peer_retry_backoff((attempt - 1) as usize).await;
             }
             let req = self.client.get(&url).timeout(Self::peer_timeout(peer));
-            let req = attach_bearer(req, &peer.api_key);
+            let req = attach_bearer(req, &peer.effective_api_key());
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -604,7 +627,7 @@ impl FederationClient {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let req = attach_bearer(req, &peer.api_key);
+        let req = attach_bearer(req, &peer.effective_api_key());
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -774,6 +797,7 @@ mod tests {
         RemotePeer {
             url,
             api_key: String::new(),
+            api_key_env: None,
             group: None,
             timeout_secs: Some(5),
         }
@@ -848,6 +872,7 @@ mod tests {
         let slow_peer = RemotePeer {
             url: format!("http://{addr}"),
             api_key: String::new(),
+            api_key_env: None,
             group: None,
             timeout_secs: Some(1),
         };

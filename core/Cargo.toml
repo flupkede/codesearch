@@ -22,6 +22,10 @@ load-dynamic = ["ort/load-dynamic", "fastembed/ort-load-dynamic"]
 # Forwarded by the CLI package's cuda/tensorrt features.
 cuda = ["ort/cuda"]
 tensorrt = ["ort/tensorrt"]
+# DirectML EP (Windows, any DX12 GPU). Enabled by default for Windows CLI
+# builds via the root package's cfg(windows) dependency entry; active by
+# default at runtime (CODESEARCH_DEVICE=cpu opts out) with CPU fallback.
+directml = ["ort/directml"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -105,6 +109,12 @@ tree-sitter-json = "0.24.8"
 tree-sitter-md = "0.5.3"
 tree-sitter-dart = "0.3.0"
 tree-sitter-proto = "0.6"
+
+# DXGI adapter enumeration for the DirectML device knob (embed/adapter.rs).
+# Same crate sysinfo already pulls in (0.62); the DXGI feature set is added
+# here. Compile cost is Windows-only.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
 
 [dev-dependencies]
 # federation's tests spin real axum echo/health servers

@@ -828,6 +828,192 @@ async fn literal_regex_zero_bm25_hits_falls_back_to_raw_scan() {
         results.is_empty(),
         "the pattern does not exist, so the scan must also come up empty: {parsed:?}"
     );
+    // Honesty: with the scan ALSO empty, the note must not claim results are
+    // being shown — "showing … scan results" over an empty list is a claim
+    // the response does not keep.
+    assert!(
+        note.contains("found no match either"),
+        "an empty scan fallback must say the scan found nothing too, got: {note}"
+    );
+    assert!(
+        !note.contains("showing raw chunk-content scan results"),
+        "an empty scan fallback must not claim it is showing results, got: {note}"
+    );
+}
+
+/// A multi-word query whose terms appear NOWHERE: exact AND is empty, the
+/// relaxed OR fallback runs and also finds nothing — the note must state
+/// both passes came up empty, never "showing relaxed OR results".
+#[tokio::test]
+async fn literal_relaxed_fallback_empty_states_both_passes_found_nothing() {
+    use rmcp::model::ContentBlock;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let stores = std::sync::Arc::new(
+        crate::index::SharedStores::new(&root.path().join(".codesearch.db"), 2).expect("stores"),
+    );
+    {
+        let mut vs = stores.vector_store.write().await;
+        let chunk = crate::chunker::Chunk::new(
+            "fn ordinary() { let value = 1; }".to_string(),
+            0,
+            0,
+            crate::chunker::ChunkKind::Function,
+            "src/plain.rs".to_string(),
+        );
+        vs.insert_chunks(vec![crate::embed::EmbeddedChunk::new(
+            chunk,
+            vec![1.0, 0.0],
+        )])
+        .expect("insert chunks");
+        vs.build_index().expect("build index");
+    }
+    {
+        let mut fts = stores.fts_store.write().await;
+        fts.add_chunk(
+            0,
+            "fn ordinary() { let value = 1; }",
+            "src/plain.rs",
+            None,
+            "Function",
+        )
+        .expect("fts doc");
+        fts.commit().expect("commit");
+    }
+
+    let service = super::CodesearchService::new_with_stores(
+        Some(root.path().to_path_buf()),
+        Some(stores.clone()),
+    )
+    .expect("service");
+
+    let request = super::LiteralSearchRequest {
+        query: "quantum zebra frobnicator".to_string(),
+        regex: None,
+        phrase: None,
+        limit: Some(10),
+        file_glob: None,
+        language: None,
+        format: None,
+        project: None,
+        group: None,
+    };
+    let result = service
+        .literal_search(rmcp::handler::server::wrapper::Parameters(request))
+        .await
+        .expect("literal search must succeed");
+
+    let json = match &result.content[0] {
+        ContentBlock::Text(t) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json response");
+    assert_eq!(
+        parsed["relaxed_fallback"],
+        serde_json::Value::Bool(true),
+        "exact AND empty with >=2 significant terms must run the relaxed pass: {parsed}"
+    );
+    assert!(
+        parsed["results"]
+            .as_array()
+            .expect("results array")
+            .is_empty(),
+        "none of the terms exist, so the relaxed pass must also be empty: {parsed:?}"
+    );
+    let note = parsed["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("found no chunk covering"),
+        "an empty relaxed fallback must say it found no covering chunk, got: {note}"
+    );
+    assert!(
+        !note.contains("showing relaxed OR results"),
+        "an empty relaxed fallback must not claim it is showing results, got: {note}"
+    );
+}
+
+/// A single-term query with zero hits never relaxes (one significant term),
+/// fires no fallback — the note must be an explicit no-matches statement,
+/// never "Top result has weak BM25 score" (there is no top result).
+#[tokio::test]
+async fn literal_zero_hits_without_fallback_get_an_explicit_no_match_note() {
+    use rmcp::model::ContentBlock;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let stores = std::sync::Arc::new(
+        crate::index::SharedStores::new(&root.path().join(".codesearch.db"), 2).expect("stores"),
+    );
+    {
+        let mut vs = stores.vector_store.write().await;
+        let chunk = crate::chunker::Chunk::new(
+            "fn ordinary() { let value = 1; }".to_string(),
+            0,
+            0,
+            crate::chunker::ChunkKind::Function,
+            "src/plain.rs".to_string(),
+        );
+        vs.insert_chunks(vec![crate::embed::EmbeddedChunk::new(
+            chunk,
+            vec![1.0, 0.0],
+        )])
+        .expect("insert chunks");
+        vs.build_index().expect("build index");
+    }
+    {
+        let mut fts = stores.fts_store.write().await;
+        fts.add_chunk(
+            0,
+            "fn ordinary() { let value = 1; }",
+            "src/plain.rs",
+            None,
+            "Function",
+        )
+        .expect("fts doc");
+        fts.commit().expect("commit");
+    }
+
+    let service = super::CodesearchService::new_with_stores(
+        Some(root.path().to_path_buf()),
+        Some(stores.clone()),
+    )
+    .expect("service");
+
+    let request = super::LiteralSearchRequest {
+        query: "frobnicatorzzz".to_string(),
+        regex: None,
+        phrase: None,
+        limit: Some(10),
+        file_glob: None,
+        language: None,
+        format: None,
+        project: None,
+        group: None,
+    };
+    let result = service
+        .literal_search(rmcp::handler::server::wrapper::Parameters(request))
+        .await
+        .expect("literal search must succeed");
+
+    let json = match &result.content[0] {
+        ContentBlock::Text(t) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json response");
+    assert!(
+        parsed["results"]
+            .as_array()
+            .expect("results array")
+            .is_empty(),
+        "the term does not exist: {parsed:?}"
+    );
+    let note = parsed["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("No matches in the indexed chunks"),
+        "a bare zero hit must carry an explicit no-matches note, got: {note}"
+    );
+    assert!(
+        !note.contains("Top result"),
+        "a zero hit must never claim a weak TOP result (there is none), got: {note}"
+    );
 }
 
 /// One store seeded with a single lexical+vector chunk — the minimal group

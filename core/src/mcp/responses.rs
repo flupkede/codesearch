@@ -1,7 +1,6 @@
 use super::helpers::{prefix_path_with_alias, SourcedResult};
 use crate::embed::EmbeddingModel;
 use crate::index::SharedStores;
-use crate::vectordb::VectorStore;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::ErrorData as McpError;
 use std::path::Path;
@@ -36,16 +35,12 @@ pub(crate) fn read_model_metadata(db_path: &Path) -> (String, usize) {
     )
 }
 
-/// Read chunk/file counts from metadata.json (written after each indexing operation).
-/// Returns `(total_chunks, total_files)` defaulting to `(0, 0)`.
-///
-/// When metadata.json reports `total_chunks == 0` but the LMDB database exists,
-/// falls back to opening the store read-only and counting live chunks.
-/// This catches the case where a metadata writer clobbered the stats fields
-/// (see `merge_metadata_atomic` for the definitive fix). The fallback is lazy —
-/// only triggered when metadata reports zero — so it does not unnecessarily
-/// open databases for repos that already have correct metadata.
-pub(crate) fn read_metadata_stats(db_path: &Path) -> (usize, usize) {
+/// Recorded stats only: parse metadata.json and return `(total_chunks,
+/// total_files)` when the keys are present and non-zero, else `(0, 0)`.
+/// Never touches the database — the snapshot task's contract is metadata
+/// reads only, and inheriting the live-count fallback here would full-scan
+/// a large LMDB inside the snapshot cycle, stalling every repo's refresh.
+pub(crate) fn read_metadata_stats_recorded(db_path: &Path) -> (usize, usize) {
     let metadata_path = db_path.join("metadata.json");
     if let Ok(content) = std::fs::read_to_string(&metadata_path) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -57,69 +52,12 @@ pub(crate) fn read_metadata_stats(db_path: &Path) -> (usize, usize) {
                 .get("total_files")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-
             if total_chunks > 0 {
                 return (total_chunks, total_files);
             }
-
-            // Metadata says 0 chunks — try live LMDB count as fallback.
-            // This is safe in serve context: `read_metadata_stats` is only called
-            // for repos NOT yet opened in SharedStores (opened repos use vs.stats()
-            // directly), so no double-open risk.
-            if let Some((live_chunks, live_files)) = live_chunk_count(db_path) {
-                tracing::info!(
-                    "metadata.json reports 0 chunks for {}, but LMDB has {} chunks / {} files — using live count",
-                    db_path.display(), live_chunks, live_files
-                );
-                return (live_chunks, live_files);
-            }
-
-            return (total_chunks, total_files);
         }
     }
     (0, 0)
-}
-
-/// Open the LMDB read-only and count chunks/files.
-/// Returns `None` if the database cannot be opened (missing, corrupt, or
-/// already locked by another handle).
-///
-/// # Safety (LMDB double-open)
-///
-/// This function is only called when `get_opened_stores(alias)` returned `None`,
-/// meaning no `SharedStores` handle exists for this repo. There is a theoretical
-/// race window between that check and this `open_readonly` call where another task
-/// could open the repo via `get_or_open_stores`. In practice this is safe because:
-/// 1. The tokio runtime uses a single thread for non-spawned futures.
-/// 2. Even if the race occurs, `open_readonly` returns `Err` (TrackedEnv blocks it),
-///    and we return `None` — no crash, no corruption.
-pub(crate) fn live_chunk_count(db_path: &Path) -> Option<(usize, usize)> {
-    let (model_name, dims) = read_model_metadata(db_path);
-    if model_name == "unknown" {
-        return None;
-    }
-    match VectorStore::open_readonly(db_path, dims) {
-        Ok(store) => match store.stats() {
-            Ok(stats) if stats.total_chunks > 0 => Some((stats.total_chunks, stats.total_files)),
-            Ok(_) => None,
-            Err(e) => {
-                tracing::debug!(
-                    "live_chunk_count: stats() failed for {}: {}",
-                    db_path.display(),
-                    e
-                );
-                None
-            }
-        },
-        Err(e) => {
-            tracing::debug!(
-                "live_chunk_count: open_readonly failed for {}: {}",
-                db_path.display(),
-                e
-            );
-            None
-        }
-    }
 }
 
 /// RRF score threshold below which results are considered low-confidence.

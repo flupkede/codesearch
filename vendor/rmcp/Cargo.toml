@@ -1012,3 +1012,13 @@ version = "0.2"
 [lints.clippy]
 exhaustive_enums = "warn"
 exhaustive_structs = "warn"
+
+[[test]]
+name = "test_session_gone_404"
+path = "tests/test_session_gone_404.rs"
+required-features = [
+    "transport-streamable-http-server",
+]
+
+# Vendored copy: own workspace root so standalone cargo commands inside vendor/ do not attach to the parent workspace.
+[workspace]
