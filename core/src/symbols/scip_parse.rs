@@ -209,8 +209,46 @@ pub fn deserialize_refs(bytes: &[u8]) -> Result<Vec<StoredReference>> {
     .with_context(|| "bincode deserialize failed")
 }
 
-pub const KEYS_LIST_SCHEMA_VERSION: u8 = 1;
+/// Where a symbol's primary definition lives — the anchor for re-querying a
+/// live language server at. Lines/columns are 0-based (LSP `Position`
+/// semantics), unlike the 1-based `StoredReference` lines.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DefPosition {
+    pub file: PathBuf,
+    pub line: u32,
+    pub col: u32,
+}
 
+pub const DEF_POSITION_SCHEMA_VERSION: u8 = 1;
+
+pub fn serialize_def_position(pos: &DefPosition) -> Result<Vec<u8>> {
+    let payload = bincode::serde::encode_to_vec(pos, bincode::config::legacy())
+        .with_context(|| "bincode serialize failed")?;
+    let mut buf = Vec::with_capacity(1 + payload.len());
+    buf.push(DEF_POSITION_SCHEMA_VERSION);
+    buf.extend_from_slice(&payload);
+    Ok(buf)
+}
+
+pub fn deserialize_def_position(bytes: &[u8]) -> Result<DefPosition> {
+    if bytes.is_empty() {
+        anyhow::bail!("Empty stored value");
+    }
+    let version = bytes[0];
+    if version != DEF_POSITION_SCHEMA_VERSION {
+        anyhow::bail!(
+            "Unsupported stored def-position schema version {} (expected {}). \
+             Run `codesearch reindex --symbols` to rebuild.",
+            version,
+            DEF_POSITION_SCHEMA_VERSION
+        );
+    }
+    bincode::serde::decode_from_slice::<DefPosition, _>(&bytes[1..], bincode::config::legacy())
+        .map(|(pos, _)| pos)
+        .with_context(|| "bincode deserialize failed")
+}
+
+pub const KEYS_LIST_SCHEMA_VERSION: u8 = 1;
 pub fn serialize_keys_v1(keys: &[String]) -> Result<Vec<u8>> {
     let payload = bincode::serde::encode_to_vec(keys, bincode::config::legacy())
         .with_context(|| "bincode serialize keys failed")?;

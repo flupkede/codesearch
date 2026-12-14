@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use protobuf::Message;
 use scip::types::Index as ScipProtoIndex;
 
-use crate::symbols::scip_parse::{ScipIndex, ScipReference};
+use crate::symbols::scip_parse::{DefPosition, ScipIndex, ScipReference};
 
 /// Standard SCIP `SymbolRole` bitmask values (see `scip.proto`).
 ///
@@ -44,10 +44,21 @@ mod proto_roles {
 /// occurrences already carry the symbol string they reference, which is all
 /// the reference map keys on.
 pub fn parse_scip_protobuf(data: &[u8]) -> Result<ScipIndex> {
+    Ok(parse_scip_protobuf_parts(data)?.0)
+}
+
+/// [`parse_scip_protobuf`] plus the definition positions: for every symbol
+/// with at least one `definition` occurrence, the position of its FIRST
+/// definition — the anchor a caller needs to re-query a live language
+/// server at (LSP wants 0-based line + column, which the range carries but
+/// the 1-based `ScipReference` shape drops). Duplicate definitions (a known
+/// rust-analyzer output quirk) keep the first occurrence.
+pub fn parse_scip_protobuf_parts(data: &[u8]) -> Result<(ScipIndex, HashMap<String, DefPosition>)> {
     let index =
         ScipProtoIndex::parse_from_bytes(data).context("Failed to parse SCIP protobuf index")?;
 
     let mut result: ScipIndex = HashMap::new();
+    let mut def_positions: HashMap<String, DefPosition> = HashMap::new();
 
     for document in &index.documents {
         let rel_path = document.relative_path.as_str();
@@ -61,13 +72,27 @@ pub fn parse_scip_protobuf(data: &[u8]) -> Result<ScipIndex> {
                 continue;
             }
 
-            let Some((start_line, end_line)) = decode_range(&occurrence.range) else {
+            let Some((start_line, start_col, end_line, _end_col)) =
+                decode_range_full(&occurrence.range)
+            else {
                 // Newer producers MAY set `typed_range` instead of the deprecated
                 // `range` Vec; that path is not handled yet (TODO). Skip silently.
                 continue;
             };
 
             let kind = role_to_kind(occurrence.symbol_roles);
+
+            if kind == "definition" && !def_positions.contains_key(symbol) {
+                def_positions.insert(
+                    symbol.to_string(),
+                    DefPosition {
+                        file: PathBuf::from(rel_path),
+                        // 0-based: the LSP `textDocument/references` position.
+                        line: start_line - 1,
+                        col: start_col,
+                    },
+                );
+            }
 
             result
                 .entry(symbol.to_string())
@@ -81,30 +106,44 @@ pub fn parse_scip_protobuf(data: &[u8]) -> Result<ScipIndex> {
         }
     }
 
-    Ok(result)
+    Ok((result, def_positions))
 }
 
-/// Decode a SCIP compact range (`repeated int32`) into 1-based `(start_line, end_line)`.
+/// Decode a SCIP compact range (`repeated int32`) into
+/// `(start_line, start_col, end_line, end_col)` — lines 1-based, columns
+/// 0-based (the wire format is 0-based throughout; lines get +1 to match
+/// the rest of the pipeline, columns stay raw for LSP use).
 ///
 /// Encoding (0-based, half-open `[start, end)`):
 /// - 3 elements `[startLine, startChar, endChar]` → single line.
 /// - 4 elements `[startLine, startChar, endLine, endChar]` → possibly multi-line.
-fn decode_range(range: &[i32]) -> Option<(u32, u32)> {
+fn decode_range_full(range: &[i32]) -> Option<(u32, u32, u32, u32)> {
     match range.len() {
         3 => {
             let line = range[0];
-            if line < 0 {
+            let col = range[1];
+            if line < 0 || col < 0 {
                 return None;
             }
-            Some(((line + 1) as u32, (line + 1) as u32))
+            Some((
+                (line + 1) as u32,
+                col as u32,
+                (line + 1) as u32,
+                range[2] as u32,
+            ))
         }
         4 => {
             let start_line = range[0];
             let end_line = range[2];
-            if start_line < 0 || end_line < start_line {
+            if start_line < 0 || end_line < start_line || range[1] < 0 || range[3] < 0 {
                 return None;
             }
-            Some(((start_line + 1) as u32, (end_line + 1) as u32))
+            Some((
+                (start_line + 1) as u32,
+                range[1] as u32,
+                (end_line + 1) as u32,
+                range[3] as u32,
+            ))
         }
         _ => None,
     }
@@ -190,27 +229,61 @@ mod tests {
         let files: Vec<&str> = calls.iter().map(|r| r.file.to_str().unwrap()).collect();
         assert!(files.contains(&"src/consumer.ts"));
         assert!(files.contains(&"src/other.ts"));
+
+        let (_, defpos) = parse_scip_protobuf_parts(&bytes).expect("parse with positions");
+        let pos = defpos.get(sym).expect("definition position recorded");
+        assert_eq!(pos.file.to_str().unwrap(), "src/math.ts");
+        assert_eq!(pos.line, 3, "0-based, LSP-ready");
+        assert_eq!(pos.col, 0, "start column from the 4-element range");
+
+        // A symbol with NO definition occurrence gets no anchor.
+        assert!(!defpos.contains_key("typescript ts-sample nonexistent()."));
+    }
+
+    #[test]
+    fn test_parse_def_positions_first_definition_wins() {
+        let sym = "rust-analyzer cargo probe 0.1.0 dup().";
+        let mut doc = Document::new();
+        doc.relative_path = "src/lib.rs".to_string();
+        // Two definition occurrences (the known rust-analyzer duplicate
+        // quirk) plus a call: the FIRST definition is the anchor.
+        doc.occurrences
+            .push(occ(sym, vec![9, 4, 9, 7], proto_roles::DEFINITION));
+        doc.occurrences
+            .push(occ(sym, vec![20, 8, 20, 11], proto_roles::DEFINITION));
+        doc.occurrences
+            .push(occ(sym, vec![30, 0, 30, 3], proto_roles::READ_ACCESS));
+
+        let mut index = Index::new();
+        index.documents.push(doc);
+        let bytes = index.write_to_bytes().expect("serialize index");
+
+        let (_, defpos) = parse_scip_protobuf_parts(&bytes).expect("parse");
+        let pos = defpos.get(sym).expect("anchor present");
+        assert_eq!(pos.line, 9, "first definition wins");
+        assert_eq!(pos.col, 4);
     }
 
     #[test]
     fn test_decode_range_single_and_multi_line() {
-        // 3-element single-line: [line 2, .., ..] -> line 3.
-        assert_eq!(decode_range(&[2, 0, 5]), Some((3, 3)));
-        // 4-element multi-line: [line 2, .., line 4, ..] -> lines 3..5.
-        assert_eq!(decode_range(&[2, 0, 4, 9]), Some((3, 5)));
-        // 4-element same-line: [line 7, .., line 7, ..] -> line 8.
-        assert_eq!(decode_range(&[7, 0, 7, 9]), Some((8, 8)));
+        // 3-element single-line: [line 2, col 0, ..] -> line 3, col 0.
+        assert_eq!(decode_range_full(&[2, 0, 5]), Some((3, 0, 3, 5)));
+        // 4-element multi-line: [line 2, col 1, line 4, col 9] -> lines 3..5.
+        assert_eq!(decode_range_full(&[2, 1, 4, 9]), Some((3, 1, 5, 9)));
+        // 4-element same-line: [line 7, col 0, line 7, col 9] -> line 8.
+        assert_eq!(decode_range_full(&[7, 0, 7, 9]), Some((8, 0, 8, 9)));
     }
 
     #[test]
     fn test_decode_range_rejects_bad() {
-        assert_eq!(decode_range(&[]), None);
-        assert_eq!(decode_range(&[1]), None);
-        assert_eq!(decode_range(&[1, 2, 3, 4, 5]), None);
-        // Negative line.
-        assert_eq!(decode_range(&[-1, 0, 0]), None);
+        assert_eq!(decode_range_full(&[]), None);
+        assert_eq!(decode_range_full(&[1]), None);
+        assert_eq!(decode_range_full(&[1, 2, 3, 4, 5]), None);
+        // Negative line or column.
+        assert_eq!(decode_range_full(&[-1, 0, 0]), None);
+        assert_eq!(decode_range_full(&[1, -2, 3]), None);
         // end_line < start_line.
-        assert_eq!(decode_range(&[5, 0, 2, 9]), None);
+        assert_eq!(decode_range_full(&[5, 0, 2, 9]), None);
     }
 
     #[test]

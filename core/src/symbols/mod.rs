@@ -452,6 +452,10 @@ pub fn get_shared_scip_env(
                 env,
                 crate::constants::SCIP_FILES_DB_NAME,
             )?;
+            create_named_db::<heed::types::Str, heed::types::Bytes>(
+                env,
+                crate::constants::SCIP_DEF_POSITIONS_DB_NAME,
+            )?;
             Ok(())
         },
     )

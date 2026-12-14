@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use super::*;
 use crate::constants::SCIP_SCHEME_TYPESCRIPT;
 use crate::lmdb_registry::open_named_db;
-use crate::symbols::scip_parse::{serialize_keys_v1, serialize_refs, StoredReference};
+use crate::symbols::scip_parse::{serialize_keys_v1, serialize_refs, DefPosition, StoredReference};
 use heed::types::{Bytes, Str};
 
 /// Writes scip_symbols / scip_simple_names / scip_positions directly and
@@ -65,7 +65,49 @@ fn populate_ambiguity_fixture(db_path: &Path) -> (String, String, String) {
     }
     wtxn.commit().unwrap();
 
+    // Definition anchors (the stage-5 store): 0-based file/line/col per
+    // symbol, the shape `definition_position` reads back.
+    let defpos = open_named_db::<Str, Bytes>(&env, SCIP_DEF_POSITIONS_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    for (key, line, col) in [(&add1, 9u32, 6u32), (&add2, 14, 6), (&mul, 20, 6)] {
+        let bytes = crate::symbols::scip_parse::serialize_def_position(&DefPosition {
+            file: PathBuf::from("src/lib.rs"),
+            line,
+            col,
+        })
+        .unwrap();
+        defpos.put(&mut wtxn, key.as_str(), &bytes).unwrap();
+    }
+    wtxn.commit().unwrap();
+
     (add1, add2, mul)
+}
+
+#[test]
+fn definition_position_reads_the_stage5_store() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (a1, _a2, mul) = populate_ambiguity_fixture(&db);
+    let indexer = ScipCliIndexer::rust();
+
+    let pos = indexer
+        .definition_position(&db, &a1)
+        .expect("anchor recorded");
+    assert_eq!(pos.file.to_str().unwrap(), "src/lib.rs");
+    assert_eq!(pos.line, 9, "0-based, LSP-ready");
+    assert_eq!(pos.col, 6);
+
+    let pos = indexer
+        .definition_position(&db, &mul)
+        .expect("anchor recorded");
+    assert_eq!(pos.line, 20);
+
+    // A symbol the fixture never gave an anchor answers None, not an error.
+    assert!(indexer
+        .definition_position(&db, "rust-analyzer cargo probe 0.1.0 ghost().")
+        .is_none());
 }
 
 #[test]
@@ -339,6 +381,95 @@ fn rebuild_refuses_a_repo_above_the_source_file_ceiling() {
         err.to_string().contains("not indexed, too large"),
         "got: {err:#}"
     );
+}
+
+/// A successful rebuild through the fake-helper seam: the helper copies a
+/// real in-process-built `.scip` (scip protobuf) to the `--output` path
+/// (`%3` — the Rust command shape is `helper scip --output <out> <repo>`),
+/// and the rebuild must persist the definition anchors so
+/// `definition_position` reads back what the parse recorded — the
+/// rebuild→store seam no hand-populated fixture reaches.
+#[test]
+#[serial_test::serial]
+fn rebuild_persists_definition_positions_from_a_real_scip() {
+    use scip::types::{Document, Index, Occurrence};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Build a real .scip: `probe()` defined at src/lib.rs line 10 (0-based
+    // 9, col 6), called at line 20.
+    let sym = "rust-analyzer cargo probe 0.1.0 probe().";
+    let mut doc = Document::new();
+    doc.relative_path = "src/lib.rs".to_string();
+    let mut occ = |range: Vec<i32>, roles: i32| {
+        let mut o = Occurrence::new();
+        o.symbol = sym.to_string();
+        o.range = range;
+        o.symbol_roles = roles;
+        o
+    };
+    doc.occurrences.push(occ(
+        vec![9, 6, 9, 11],
+        scip::types::SymbolRole::Definition as i32,
+    ));
+    doc.occurrences.push(occ(vec![19, 4, 19, 9], 0));
+    let mut index = Index::new();
+    index.metadata = {
+        let mut m = scip::types::Metadata::new();
+        m.project_root = "file:///".to_string();
+        protobuf::MessageField::some(m)
+    };
+    index.documents.push(doc);
+    let preset = dir.path().join("preset.scip");
+    std::fs::write(&preset, protobuf::Message::write_to_bytes(&index).unwrap()).unwrap();
+
+    // The fake helper: copy the preset to the --output path.
+    #[cfg(windows)]
+    let helper = dir.path().join("fake-ra.cmd");
+    #[cfg(not(windows))]
+    let helper = dir.path().join("fake-ra");
+    #[cfg(windows)]
+    std::fs::write(
+        &helper,
+        format!(
+            "@echo off\r\ncopy /y \"{}\" \"%~3\" >nul\r\n",
+            preset.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ncp \"{}\" \"$3\"\n", preset.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        helper.to_str().unwrap(),
+    )]);
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn probe() {}\nprobe();\n").unwrap();
+
+    let db = root.join("db");
+    let summary = ScipCliIndexer::rust()
+        .rebuild(root, &db, RebuildScope::Full)
+        .expect("rebuild succeeds");
+    assert_eq!(summary.symbols_indexed, 1, "got: {summary:?}");
+
+    let indexer = ScipCliIndexer::rust();
+    let pos = indexer
+        .definition_position(&db, sym)
+        .expect("defpos persisted by the rebuild");
+    assert_eq!(pos.file.to_str().unwrap(), "src/lib.rs");
+    assert_eq!(pos.line, 9, "0-based, LSP-ready");
+    assert_eq!(pos.col, 6);
 }
 
 #[test]

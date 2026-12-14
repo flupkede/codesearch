@@ -1155,6 +1155,14 @@ pub const SCIP_PYTHON_SYMBOL_COUNT_KEY: &str = "symbol_count:python";
 /// prefix scans for per-language scoped deletes and per-file coverage answers.
 pub const SCIP_FILES_DB_NAME: &str = "scip_files";
 
+/// Named LMDB database mapping a canonical SCIP symbol to the 0-based
+/// file/line/column of its FIRST definition occurrence (LSP `Position`
+/// semantics). Written at every batch rebuild; the consumer is the
+/// rust-analyzer resident client, which must re-anchor a symbol key to a
+/// live `textDocument/references` query. Rust/Python only — C#/TS resolve
+/// through their own paths.
+pub const SCIP_DEF_POSITIONS_DB_NAME: &str = "scip_def_positions";
+
 /// Separator between a language's scheme token and the simple name inside a
 /// `scip_simple_names` key (`<scheme>|<name>`), so two languages that share a
 /// simple name never overwrite each other's candidate lists.

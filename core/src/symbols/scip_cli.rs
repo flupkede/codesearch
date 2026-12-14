@@ -23,11 +23,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::constants::{
-    SCIP_FILES_DB_NAME, SCIP_META_DB_NAME, SCIP_POSITION_DB_NAME, SCIP_PYTHON_HEAD_SHA_KEY,
-    SCIP_PYTHON_HELPER_ENV, SCIP_PYTHON_INDEX_WARNINGS_KEY, SCIP_PYTHON_REBUILD_TIMESTAMP_KEY,
-    SCIP_PYTHON_SYMBOL_COUNT_KEY, SCIP_RUST_HEAD_SHA_KEY, SCIP_RUST_HELPER_ENV,
-    SCIP_RUST_INDEX_WARNINGS_KEY, SCIP_RUST_REBUILD_TIMESTAMP_KEY, SCIP_RUST_SYMBOL_COUNT_KEY,
-    SCIP_SCHEME_PYTHON, SCIP_SCHEME_RUST, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
+    SCIP_DEF_POSITIONS_DB_NAME, SCIP_FILES_DB_NAME, SCIP_META_DB_NAME, SCIP_POSITION_DB_NAME,
+    SCIP_PYTHON_HEAD_SHA_KEY, SCIP_PYTHON_HELPER_ENV, SCIP_PYTHON_INDEX_WARNINGS_KEY,
+    SCIP_PYTHON_REBUILD_TIMESTAMP_KEY, SCIP_PYTHON_SYMBOL_COUNT_KEY, SCIP_RUST_HEAD_SHA_KEY,
+    SCIP_RUST_HELPER_ENV, SCIP_RUST_INDEX_WARNINGS_KEY, SCIP_RUST_REBUILD_TIMESTAMP_KEY,
+    SCIP_RUST_SYMBOL_COUNT_KEY, SCIP_SCHEME_PYTHON, SCIP_SCHEME_RUST, SCIP_SIMPLE_NAMES_DB_NAME,
+    SCIP_SYMBOLS_DB_NAME,
 };
 use crate::lmdb_registry::{create_named_db, open_named_db, TrackedEnv};
 use anyhow::{Context, Result};
@@ -35,10 +36,11 @@ use heed::types::{Bytes, Str};
 use heed::Database;
 
 use super::scip_parse::{
-    deserialize_keys_v1, extract_simple_name, fuzzy_symbol_match, serialize_keys_v1,
-    serialize_refs, simple_name_key, StoredReference,
+    deserialize_def_position, deserialize_keys_v1, extract_simple_name, fuzzy_symbol_match,
+    serialize_def_position, serialize_keys_v1, serialize_refs, simple_name_key, DefPosition,
+    StoredReference,
 };
-use super::scip_proto::parse_scip_protobuf;
+use super::scip_proto::parse_scip_protobuf_parts;
 use super::{
     current_git_head, delete_scip_file_positions, delete_scip_prefixed, exit_status_text,
     ImpactQuery, KeyMatch, RebuildScope, RebuildSummary, SymbolIndexer, SymbolReference,
@@ -393,6 +395,26 @@ impl ScipCliIndexer {
             _ => KeyMatch::Ambiguous(matches),
         })
     }
+
+    /// The 0-based file/line/column of `canonical`'s first definition, as
+    /// recorded by the last batch rebuild — the anchor the resident
+    /// rust-analyzer client re-queries a live server at. `None` when the
+    /// index predates the def-position store or the symbol has no
+    /// definition occurrence.
+    // Consumed by the resident find-refs wiring (stage 6, todo #339 Part 3).
+    #[allow(dead_code)]
+    pub(crate) fn definition_position(
+        &self,
+        db_path: &Path,
+        canonical: &str,
+    ) -> Option<DefPosition> {
+        let env = self.open_scip_env(db_path).ok()?;
+        let defpos_db: Database<'static, Str, Bytes> =
+            open_named_db::<Str, Bytes>(&env, SCIP_DEF_POSITIONS_DB_NAME).ok()??;
+        let rtxn = env.read_txn().ok()?;
+        let bytes = defpos_db.get(&rtxn, canonical).ok()??;
+        deserialize_def_position(bytes).ok()
+    }
 }
 
 // ── SymbolIndexer impl ────────────────────────────────────────────
@@ -470,7 +492,7 @@ impl SymbolIndexer for ScipCliIndexer {
 
         let index_data = std::fs::read(&output_path)
             .with_context(|| format!("Failed to read SCIP index at {}", output_path.display()))?;
-        let index = parse_scip_protobuf(&index_data)?;
+        let (index, def_positions) = parse_scip_protobuf_parts(&index_data)?;
 
         let env = self.open_scip_env(db_path)?;
 
@@ -481,6 +503,7 @@ impl SymbolIndexer for ScipCliIndexer {
         let positions_db = create_named_db::<Str, Bytes>(&env, SCIP_POS_DB_NAME)?;
         let names_db = create_named_db::<Str, Bytes>(&env, SCIP_SIMPLE_NAMES_DB_NAME)?;
         let files_db = create_named_db::<Str, Bytes>(&env, SCIP_FILES_DB_NAME)?;
+        let defpos_db = create_named_db::<Str, Bytes>(&env, SCIP_DEF_POSITIONS_DB_NAME)?;
 
         // The previously indexed files of THIS language, read before the
         // write txn: the position entries to delete are derived from them.
@@ -525,6 +548,9 @@ impl SymbolIndexer for ScipCliIndexer {
             delete_scip_file_positions(&positions_db, &mut wtxn, file)?;
         }
         delete_scip_prefixed(&files_db, &mut wtxn, &scheme_prefix)?;
+        // Definition anchors are keyed by canonical symbol (scheme-prefixed),
+        // so the scheme-scoped prefix delete covers this language's slice.
+        delete_scip_prefixed(&defpos_db, &mut wtxn, &scheme_prefix)?;
 
         let mut total_symbols = 0usize;
         let mut total_refs = 0usize;
@@ -543,6 +569,13 @@ impl SymbolIndexer for ScipCliIndexer {
             let value_bytes = serialize_refs(&stored)
                 .with_context(|| format!("Failed to serialize references for {}", symbol_name))?;
             symbols_db.put(&mut wtxn, symbol_name.as_str(), &value_bytes)?;
+
+            if let Some(pos) = def_positions.get(symbol_name) {
+                let pos_bytes = serialize_def_position(pos).with_context(|| {
+                    format!("Failed to serialize def position for {}", symbol_name)
+                })?;
+                defpos_db.put(&mut wtxn, symbol_name.as_str(), &pos_bytes)?;
+            }
 
             total_refs += stored.len();
             total_symbols += 1;
