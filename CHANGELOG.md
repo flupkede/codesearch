@@ -16,6 +16,8 @@ finalized in place with a date — no renaming/migration step needed.
 
 ## [2.0.0]
 
+Major bump for the companion `codesearch-server` stage (upstream #384 stage 2): a second, **optional** binary with its own PostgreSQL storage. The major version marks the new stage, not a breaking change — the local CLI keeps its storage format, commands and behavior, and nothing about it changes. Running the server is an opt-in scenario: it requires PostgreSQL with pgvector/pg_search, listens on loopback only, and existing local indexing and searching work exactly as before without it.
+
 ### Added
 
 - **Idle repos wake on a branch switch.** A registered repo only polled its git HEAD while open in `Write` state, so a switch while the repo sat Warm/evicted stayed invisible until the next MCP call cold-opened it — observed as a 33-minute embedding run starting the moment a status query arrived. The serve now runs a throttled wake sweep (`CODESEARCH_WAKE_POLL_SECS`, default 15 s, `CODESEARCH_WAKE_ENABLED` kill-switch) that spawn-free reads each unwatched repo's HEAD file (worktree-resolved, same resolution the file watcher uses); a detected switch waits out the same 60 s quiet window the branch flush uses — repeated switches coalesce into one reindex, with a 10-min staleness cap — then the hub opens the repo exactly like a first call, converging both indexes with the restore gate riding along. Same-branch commits deliberately do not wake (they need a git spawn per poll; the cold-open refresh heals them as before), and federated peers are never polled.
