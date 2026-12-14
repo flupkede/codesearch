@@ -254,8 +254,10 @@ fn fingerprint_fields_present_when_set_and_omitted_when_none() {
             index_age_seconds: 12,
             language: "csharp".to_string(),
             scope: "project:p".to_string(),
-            index_head_sha,
-            current_head_sha,
+            index_head_sha: index_head_sha.clone(),
+            current_head_sha: current_head_sha.clone(),
+            index_stale: matches!((&index_head_sha, &current_head_sha),
+                (Some(a), Some(b)) if a != b),
             symbol_index: Vec::new(),
         }
     };
@@ -271,6 +273,10 @@ fn fingerprint_fields_present_when_set_and_omitted_when_none() {
         all["resolved_symbol"], "csharp Ns . FieldDefinition#Validate().",
         "a resolved answer must name the selected canonical identity"
     );
+    assert_eq!(
+        all["index_stale"], true,
+        "differing known shas must label the answer stale"
+    );
 
     // None must OMIT the keys, not serialize null — old consumers see an
     // unchanged shape when the identity/fingerprint is unknown (ambiguous
@@ -285,6 +291,18 @@ fn fingerprint_fields_present_when_set_and_omitted_when_none() {
     assert!(!keys.contains(&"index_head_sha"), "keys: {keys:?}");
     assert!(!keys.contains(&"current_head_sha"), "keys: {keys:?}");
     assert!(!keys.contains(&"resolved_symbol"), "keys: {keys:?}");
+    assert!(
+        !keys.contains(&"index_stale"),
+        "a fresh answer must omit the stale label, keys: {keys:?}"
+    );
+
+    // Same known shas = fresh; the label must not appear.
+    let same: serde_json::Value =
+        serde_json::to_value(base(None, Some("a".repeat(40)), Some("a".repeat(40)))).unwrap();
+    assert!(
+        same.as_object().unwrap().get("index_stale").is_none(),
+        "equal shas are not stale, got: {same}"
+    );
 }
 
 #[test]
@@ -306,6 +324,7 @@ fn index_age_sentinel_serializes_as_null_and_real_ages_as_numbers() {
         scope: "project:p".to_string(),
         index_head_sha: None,
         current_head_sha: None,
+        index_stale: false,
         symbol_index: Vec::new(),
     };
 
@@ -1402,6 +1421,43 @@ fn batch_cli_adapters_never_auto_full_rebuild() {
         let indexer = registry.get(lang).expect(lang);
         assert!(indexer.auto_full_rebuild(), "{lang} stays watcher-wired");
     }
+}
+
+#[test]
+fn heal_decision_precedence_never_serves_an_on_demand_backend() {
+    use super::heal_decision;
+    let hint = "no entrypoint";
+    // On-demand backend: ExplicitOnly must win even in serve mode with an
+    // alias — the branch a reorder would silently break.
+    for serve in [true, false] {
+        for alias in [true, false] {
+            assert!(
+                matches!(
+                    heal_decision(true, hint, false, serve, alias),
+                    SymbolIndexHeal::ExplicitOnly
+                ),
+                "on-demand backend must never route to a background heal (serve={serve}, alias={alias})"
+            );
+        }
+    }
+    // Watcher-wired backend: serve mode + alias spawns, otherwise manual.
+    assert!(matches!(
+        heal_decision(true, hint, true, true, true),
+        SymbolIndexHeal::BackgroundStarted
+    ));
+    assert!(matches!(
+        heal_decision(true, hint, true, false, true),
+        SymbolIndexHeal::Manual
+    ));
+    assert!(matches!(
+        heal_decision(true, hint, true, true, false),
+        SymbolIndexHeal::Manual
+    ));
+    // Not applicable outranks everything and carries the hint.
+    assert!(matches!(
+        heal_decision(false, hint, false, true, true),
+        SymbolIndexHeal::NotApplicable(h) if h == hint
+    ));
 }
 
 /// A never-built index must not answer "no references" silently: the empty

@@ -301,3 +301,81 @@ fn applicability_probes_the_root_markers() {
     assert!(python.applies_to(&py));
     assert!(!rust.applies_to(&py));
 }
+
+// ── Size ceiling & helper timeout (todo #339 part 1) ──────────────
+
+#[test]
+fn count_source_files_matches_extensions_and_respects_gitignore() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.rs"), "").unwrap();
+    std::fs::write(root.join("notes.txt"), "").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "").unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("target/junk.rs"), "").unwrap();
+    // The ignore walker honours .gitignore only inside a git repo.
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+
+    assert_eq!(super::count_source_files(root, &["rs"]), 2);
+    assert_eq!(super::count_source_files(root, &["py"]), 0);
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_refuses_a_repo_above_the_source_file_ceiling() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_CLI_MAX_SOURCE_FILES_ENV, "1")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(dir.path().join("a.rs"), "").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "").unwrap();
+
+    let err = ScipCliIndexer::rust()
+        .rebuild(dir.path(), &dir.path().join("db"), RebuildScope::Full)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not indexed, too large"),
+        "got: {err:#}"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_kills_a_helper_that_overruns_the_wall_clock_budget() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+
+    #[cfg(windows)]
+    let helper = dir.path().join("slow-helper.cmd");
+    #[cfg(not(windows))]
+    let helper = dir.path().join("slow-helper");
+    #[cfg(windows)]
+    std::fs::write(&helper, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&helper, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let _env = crate::testing::EnvRestore::set(&[
+        (
+            crate::constants::SCIP_RUST_HELPER_ENV,
+            helper.to_str().unwrap(),
+        ),
+        (crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV, "1"),
+    ]);
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn main() {}\n").unwrap();
+
+    let err = ScipCliIndexer::rust()
+        .rebuild(root, &root.join("db"), RebuildScope::Full)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out after 1s"),
+        "got: {err:#}"
+    );
+}

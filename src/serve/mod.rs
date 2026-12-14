@@ -6805,6 +6805,22 @@ async fn maybe_rebuild_symbols(
 ) {
     let langs = state.symbol_registry.installed_languages();
     for lang in langs {
+        // The only non-force caller is the add-repo registration task — a
+        // side effect, not explicit demand. On-demand backends never get an
+        // automatic full pass here, same rule the phase-2 gate applies
+        // (todo #339); `force` (the explicit reindex tail) stays ungated.
+        if !force
+            && state
+                .symbol_registry
+                .get(&lang)
+                .is_some_and(|ix| !ix.auto_full_rebuild())
+        {
+            info!(
+                "symbols: skip '{}' ({}) — on-demand index, explicit refresh only",
+                alias, lang
+            );
+            continue;
+        }
         let decision = if force {
             RebuildDecision::ChangedSinceLastBuild
         } else {

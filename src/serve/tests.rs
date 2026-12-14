@@ -6135,6 +6135,55 @@ async fn run_phase_2_symbols_kill_switch_disables_the_pass() {
     );
 }
 
+/// Phase-2 must not run an on-demand backend's helper at startup: a serve
+/// restart would batch-run `rust-analyzer scip` over every registered repo —
+/// the compile-storm class card #291 fixed for C#, at Rust/Python prices
+/// (todo #339 part 1). The dummy helper writes a marker when invoked; the
+/// marker staying absent proves the helper never ran.
+#[tokio::test]
+#[serial]
+async fn run_phase_2_symbols_skips_on_demand_languages() {
+    let _age_off =
+        crate::testing::EnvRestore::set(&[(crate::constants::WARMUP_MAX_AGE_DAYS_ENV, "0")]);
+    let helper_root = tempfile::tempdir().unwrap();
+    let marker = helper_root.path().join("rust-helper-ran");
+    let marker_arg = marker.to_string_lossy().to_string();
+    #[cfg(windows)]
+    let helper = {
+        let script = helper_root.path().join("rust-analyzer.cmd");
+        std::fs::write(
+            &script,
+            format!("@echo off\r\n(echo ran) > \"{marker_arg}\"\r\n"),
+        )
+        .unwrap();
+        script
+    };
+    #[cfg(not(windows))]
+    let helper = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = helper_root.path().join("rust-analyzer");
+        std::fs::write(&script, format!("#!/bin/sh\necho ran > '{marker_arg}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        helper.to_string_lossy().as_ref(),
+    )]);
+
+    let (_tmp, repo_path, bare) = state_with_repo("phase2rust");
+    std::fs::write(repo_path.join("Cargo.toml"), b"[package]\n").unwrap();
+
+    let state = std::sync::Arc::new(bare);
+    state.run_phase_2_symbols().await;
+
+    assert!(
+        !marker.exists(),
+        "phase-2 must never invoke the on-demand rust helper — \
+         the marker proves it ran"
+    );
+}
+
 /// Two helper slots by default: the gate serialises per worktree root, so
 /// the second slot only serves a second worktree — it cannot run two
 /// compiles of one solution (card #291).

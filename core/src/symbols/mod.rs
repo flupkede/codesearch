@@ -106,6 +106,13 @@ pub struct FindImpactResult {
     /// never fail the response).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_head_sha: Option<String>,
+    /// Whether the tree has moved since the indexed HEAD: both shas are
+    /// known and differ. A stale answer's references reflect the OLD tree —
+    /// the explicit refresh brings the index back to HEAD. Unknown shas
+    /// leave this false (nothing to judge); the shas themselves stay on the
+    /// answer. Omitted when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub index_stale: bool,
     /// Per-language symbol-index status for the searched repo (applicable
     /// languages only) — lets a consumer judge `references: []` against the
     /// state of the index that produced it (`absent`/`stale`/
@@ -685,13 +692,13 @@ pub trait SymbolIndexer: Send + Sync {
         None
     }
 
-    /// Whether automatic triggers (serve phase-2 startup, find_impact
-    /// self-heal, the open-time drift check) may run a FULL rebuild pass for
-    /// this language. Default `true`. On-demand-only backends — a full helper
-    /// run costs minutes and is keyed to a fixed HEAD — override to `false`:
-    /// their drift and missing-index stay surfaced-with-label, and only an
-    /// explicit rebuild (CLI `index symbol`, REST reindex `?symbols=true`)
-    /// runs the pass.
+    /// Whether automatic triggers (serve phase-2 startup, add-repo
+    /// registration, find_impact self-heal, the open-time drift check) may
+    /// run a FULL rebuild pass for this language. Default `true`. On-demand-only
+    /// backends — a full helper run costs minutes and is keyed to a fixed
+    /// HEAD — override to `false`: their drift and missing-index stay
+    /// surfaced-with-label, and only an explicit rebuild (CLI `index symbol`,
+    /// REST reindex `?symbols=true`) runs the pass.
     fn auto_full_rebuild(&self) -> bool {
         true
     }

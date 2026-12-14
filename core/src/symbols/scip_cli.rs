@@ -12,14 +12,15 @@
 //! several languages can index one repo without wiping each other.
 //!
 //! `rust-analyzer scip` needs no extra install (it ships with rust-analyzer
-//! itself); `scip-python` is Sourcegraph's dotnet tool and must be on
-//! `$PATH` or named by its override env var. A missing helper is reported
-//! through `is_available()`/`applicability_hint()`, never a failed index.
+//! itself); `scip-python` is the npm package `@sourcegraph/scip-python` and
+//! must be on `$PATH` or named by its override env var. A missing helper is
+//! reported through `is_available()`/`applicability_hint()`, never a failed
+//! index.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::constants::{
     SCIP_FILES_DB_NAME, SCIP_META_DB_NAME, SCIP_POSITION_DB_NAME, SCIP_PYTHON_HEAD_SHA_KEY,
@@ -81,6 +82,14 @@ impl Lang {
         match self {
             Lang::Rust => "rust-analyzer",
             Lang::Python => "scip-python",
+        }
+    }
+
+    /// Source-file extensions the size ceiling counts for this language.
+    fn source_extensions(self) -> &'static [&'static str] {
+        match self {
+            Lang::Rust => &["rs"],
+            Lang::Python => &["py"],
         }
     }
 
@@ -239,6 +248,9 @@ impl ScipCliIndexer {
     /// non-zero exit is survived (partial output acceptable, mirroring the
     /// TypeScript adapter) but the warning travels to the caller, which
     /// persists it so the partial index can never pass for complete.
+    /// A run past the wall-clock budget is killed and errors out — a hung
+    /// helper must not block the rebuild forever, and a killed run has no
+    /// loadable `.scip` to survive on.
     fn invoke_index_helper(
         &self,
         invocation: &HelperInvocation,
@@ -255,7 +267,7 @@ impl ScipCliIndexer {
             cmd
         );
 
-        let output = cmd.output().with_context(|| {
+        let mut child = cmd.spawn().with_context(|| {
             format!(
                 "Failed to execute {} for {}",
                 self.lang.helper_name(),
@@ -263,22 +275,72 @@ impl ScipCliIndexer {
             )
         })?;
 
-        for line in String::from_utf8_lossy(&output.stderr).lines() {
+        // Drain both pipes on reader threads — `cmd.output()` used to do
+        // this implicitly; a manual wait loop must too, or a full OS pipe
+        // buffer deadlocks the helper while we wait on it.
+        let stdout_pipe = child.stdout.take().expect("stdout piped");
+        let stderr_pipe = child.stderr.take().expect("stderr piped");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut pipe = stdout_pipe;
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut pipe = stderr_pipe;
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        });
+
+        let timeout_secs = crate::constants::scip_helper_timeout_secs();
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break Some(status),
+                None if Instant::now() >= deadline => break None,
+                None => std::thread::sleep(Duration::from_millis(250)),
+            }
+        };
+
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr = stderr_reader.join().unwrap_or_default();
+            for line in String::from_utf8_lossy(&stderr).lines() {
+                if !line.is_empty() {
+                    tracing::info!("[{}] {}", self.lang.helper_name(), line);
+                }
+            }
+            anyhow::bail!(
+                "{} timed out after {}s for {} — killed, no index written \
+                 (raise {} to override)",
+                self.lang.helper_name(),
+                timeout_secs,
+                repo_path.display(),
+                crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
+            );
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+
+        for line in String::from_utf8_lossy(&stderr).lines() {
             if !line.is_empty() {
                 tracing::info!("[{}] {}", self.lang.helper_name(), line);
             }
         }
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for line in String::from_utf8_lossy(&stdout).lines() {
             if !line.is_empty() {
                 tracing::debug!("[{}] {}", self.lang.helper_name(), line);
             }
         }
 
-        if !output.status.success() {
+        if !status.success() {
             let warning = format!(
                 "{} exited with {} for {} — index may be incomplete",
                 self.lang.helper_name(),
-                exit_status_text(&output.status),
+                exit_status_text(&status),
                 repo_path.display()
             );
             tracing::warn!("{warning}");
@@ -368,6 +430,22 @@ impl SymbolIndexer for ScipCliIndexer {
             tracing::warn!(
                 "{} adapter: RebuildScope::Files requested, falling back to Full rebuild",
                 self.lang.language()
+            );
+        }
+
+        // Size ceiling before any helper run: a repo too big for the batch
+        // pass is refused up front with the reason, never half-indexed.
+        let max_files = crate::constants::scip_max_source_files();
+        let file_count = count_source_files(repo_path, self.lang.source_extensions());
+        if file_count > max_files {
+            anyhow::bail!(
+                "{} adapter: not indexed, too large — {} source files exceed the \
+                 ceiling of {} for {} (raise {} to override)",
+                self.lang.language(),
+                file_count,
+                max_files,
+                repo_path.display(),
+                crate::constants::SCIP_CLI_MAX_SOURCE_FILES_ENV
             );
         }
 
@@ -770,6 +848,28 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Count source files under `repo_path` matching `extensions`, walking
+/// gitignore-aware (target/, node_modules/, venvs are typically ignored —
+/// the same trees the helpers skip). Walk errors count nothing: the ceiling
+/// is a size proxy, not a census.
+fn count_source_files(repo_path: &Path, extensions: &[&str]) -> usize {
+    let mut count = 0usize;
+    for entry in ignore::WalkBuilder::new(repo_path).build() {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let is_source = entry
+            .path()
+            .extension()
+            .is_some_and(|ext| extensions.contains(&ext.to_string_lossy().as_ref()));
+        if is_source {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]

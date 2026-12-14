@@ -115,6 +115,32 @@ pub(crate) enum SymbolIndexHeal {
     NotApplicable(&'static str),
 }
 
+/// Which route a missing symbol index takes. Extracted as a pure decision
+/// so the precedence order (NotApplicable → ExplicitOnly → BackgroundStarted
+/// → Manual) is table-testable: a reorder that lets serve mode spawn a
+/// full-repo helper run for an on-demand backend must fail here first.
+pub(crate) fn heal_decision(
+    applies: bool,
+    hint: &'static str,
+    auto_full_rebuild: bool,
+    serve_mode: bool,
+    alias_present: bool,
+) -> SymbolIndexHeal {
+    if !applies {
+        return SymbolIndexHeal::NotApplicable(hint);
+    }
+    if !auto_full_rebuild {
+        // On-demand backend: a query side effect must never kick a
+        // full-repo helper run, serve mode or not (owner constraint,
+        // todo #339).
+        return SymbolIndexHeal::ExplicitOnly;
+    }
+    if serve_mode && alias_present {
+        return SymbolIndexHeal::BackgroundStarted;
+    }
+    SymbolIndexHeal::Manual
+}
+
 /// Caller-facing warning for a find_impact answer against a project whose
 /// symbol index was never built. The empty reference list such an answer
 /// carries means UNKNOWN — stamping this on the payload is what keeps it from
@@ -493,21 +519,15 @@ impl CodesearchService {
         // get a rebuilt index, so saying "a rebuild was started" there was a
         // promise nothing would fulfil.
         let index_missing = !indexer.has_index(&db_path);
-        let mut heal_spawned = false;
+        let heal = heal_decision(
+            indexer.applies_to(&project_root),
+            indexer.applicability_hint(),
+            indexer.auto_full_rebuild(),
+            self.serve_state.is_some(),
+            ctx.project_alias.is_some(),
+        );
+        let heal_spawned = index_missing && matches!(heal, SymbolIndexHeal::BackgroundStarted);
         let heal_warning: Vec<String> = if index_missing {
-            let heal = if !indexer.applies_to(&project_root) {
-                SymbolIndexHeal::NotApplicable(indexer.applicability_hint())
-            } else if !indexer.auto_full_rebuild() {
-                // On-demand backend: a query side effect must never kick a
-                // full-repo helper run, serve mode or not (owner constraint,
-                // todo #339).
-                SymbolIndexHeal::ExplicitOnly
-            } else if self.serve_state.is_some() && ctx.project_alias.is_some() {
-                heal_spawned = true;
-                SymbolIndexHeal::BackgroundStarted
-            } else {
-                SymbolIndexHeal::Manual
-            };
             vec![missing_index_warning(indexer.language(), heal)]
         } else {
             Vec::new()
@@ -628,6 +648,7 @@ impl CodesearchService {
                             resolved_symbol: Option<String>,
                             warnings: Vec<String>|
          -> crate::symbols::FindImpactResult {
+            let indexed_head = indexer.index_head_sha(&db_path);
             crate::symbols::FindImpactResult {
                 symbol: echo.clone(),
                 resolved_symbol,
@@ -639,8 +660,10 @@ impl CodesearchService {
                     .project_alias
                     .map(|a| format!("project:{}", a))
                     .unwrap_or_else(|| "local".to_string()),
-                index_head_sha: indexer.index_head_sha(&db_path),
+                index_head_sha: indexed_head.clone(),
                 current_head_sha: current_head_sha.clone(),
+                index_stale: matches!((&indexed_head, &current_head_sha),
+                    (Some(indexed), Some(current)) if indexed != current),
                 symbol_index: symbol_index_status.clone(),
             }
         };

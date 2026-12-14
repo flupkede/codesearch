@@ -302,10 +302,23 @@ fn incremental_group_cap_hit(group_count: usize) -> bool {
     group_count > CSHARP_MAX_INCREMENTAL_GROUPS
 }
 
+/// Split drifted languages into (auto-rebuildable, on-demand). The watcher
+/// queues a Branch full only when a watcher-wired language drifted —
+/// on-demand drift is left stale (surfaced by find_impact), never healed.
+fn partition_drifted(
+    drifted: Vec<String>,
+    registry: &SymbolIndexerRegistry,
+) -> (Vec<String>, Vec<String>) {
+    drifted
+        .into_iter()
+        .partition(|lang| registry.get(lang).is_some_and(|ix| ix.auto_full_rebuild()))
+}
+
 /// The FULL kind a pending full rebuild carries. `Branch` is the superset
-/// (rebuilds every applicable language); a restore-input change only
-/// invalidates C# restore state. Upgrades are monotone: a pending `Branch`
-/// absorbs a later restore-input full, never the reverse.
+/// (rebuilds C# and TypeScript, the watcher-wired languages); a
+/// restore-input change only invalidates C# restore state. Upgrades are
+/// monotone: a pending `Branch` absorbs a later restore-input full, never
+/// the reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingFullKind {
     CSharpRestore,
@@ -2320,12 +2333,8 @@ impl IndexManager {
                     // their drift is surfaced (find_impact labels it stale),
                     // not healed. And when ONLY they drifted, a Branch full
                     // has nothing to do — don't spend a C#/TS rebuild on it.
-                    let (auto_drifted, on_demand_drifted): (Vec<String>, Vec<String>) =
-                        drifted.into_iter().partition(|lang| {
-                            symbol_registry
-                                .get(lang)
-                                .is_some_and(|ix| ix.auto_full_rebuild())
-                        });
+                    let (auto_drifted, on_demand_drifted) =
+                        partition_drifted(drifted, &symbol_registry);
                     if !on_demand_drifted.is_empty() {
                         info!(
                             "🔀 [{}] {} symbol index built on another HEAD — left stale (on-demand refresh only)",
@@ -5181,6 +5190,30 @@ mod tests {
         assert_eq!(q.take_pass(), None);
         assert!(!q.runner_alive);
         assert!(q.ensure_runner(), "released slot → next flush spawns again");
+    }
+
+    /// The drift partition: watcher-wired languages queue a Branch full,
+    /// on-demand ones are left stale — inverting the partition re-spends
+    /// C#/TS rebuild passes on Rust-only drift (todo #339 part 1).
+    #[test]
+    fn partition_drifted_splits_watcher_wired_from_on_demand() {
+        let registry = SymbolIndexerRegistry::new();
+        let (auto, on_demand) = partition_drifted(
+            vec![
+                "csharp".to_string(),
+                "rust".to_string(),
+                "python".to_string(),
+            ],
+            &registry,
+        );
+        assert_eq!(auto, vec!["csharp".to_string()]);
+        assert_eq!(on_demand, vec!["rust".to_string(), "python".to_string()]);
+
+        // ONLY on-demand drift: nothing queues — a Branch full would have
+        // nothing to rebuild.
+        let (auto, on_demand) = partition_drifted(vec!["rust".to_string()], &registry);
+        assert!(auto.is_empty());
+        assert_eq!(on_demand, vec!["rust".to_string()]);
     }
 
     /// FULL precedence: a pending full absorbs the pending C# incrementals;

@@ -1065,6 +1065,48 @@ pub const SCIP_RUST_HELPER_ENV: &str = "CODESEARCH_SCIP_RUST_ANALYZER";
 /// When unset, the indexer looks for `scip-python` on `$PATH`.
 pub const SCIP_PYTHON_HELPER_ENV: &str = "CODESEARCH_SCIP_PYTHON";
 
+/// Wall-clock budget for one batch helper run (`rust-analyzer scip`,
+/// `scip-python index`): on overrun the child is killed and no index is
+/// written — a hung helper must not block a rebuild forever.
+pub const SCIP_CLI_HELPER_TIMEOUT_SECS_ENV: &str = "CODESEARCH_SCIP_HELPER_TIMEOUT_SECS";
+
+/// Default batch-helper wall-clock budget in seconds. Provisional until the
+/// todo #339 measurements land (codesearch ~250 files, zed ~3,200 files).
+pub const DEFAULT_SCIP_CLI_HELPER_TIMEOUT_SECS: u64 = 900;
+
+/// Above this many source files the batch adapters refuse the repo with
+/// "not indexed, too large" instead of running the helper.
+pub const SCIP_CLI_MAX_SOURCE_FILES_ENV: &str = "CODESEARCH_SCIP_MAX_SOURCE_FILES";
+
+/// Default source-file ceiling for the batch adapters. Provisional until the
+/// todo #339 measurements land; zed (~3,200 files) must stay under it.
+pub const DEFAULT_SCIP_CLI_MAX_SOURCE_FILES: usize = 20_000;
+
+/// Resolve an integer env override, falling back to the default on absence
+/// or an unparseable value (same semantics as the pool's private resolver).
+pub fn env_resolved<T: std::str::FromStr>(env: &str, default: T) -> T {
+    match std::env::var(env) {
+        Ok(raw) => raw.trim().parse().unwrap_or(default),
+        Err(_) => default,
+    }
+}
+
+/// Batch-helper wall-clock budget in seconds (env-overridable).
+pub fn scip_helper_timeout_secs() -> u64 {
+    env_resolved(
+        SCIP_CLI_HELPER_TIMEOUT_SECS_ENV,
+        DEFAULT_SCIP_CLI_HELPER_TIMEOUT_SECS,
+    )
+}
+
+/// Source-file ceiling for the batch adapters (env-overridable).
+pub fn scip_max_source_files() -> usize {
+    env_resolved(
+        SCIP_CLI_MAX_SOURCE_FILES_ENV,
+        DEFAULT_SCIP_CLI_MAX_SOURCE_FILES,
+    )
+}
+
 /// LMDB metadata key for the Rust indexer's last rebuild timestamp
 /// (shared `scip_meta` table, language-prefixed like every TS key).
 pub const SCIP_RUST_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:rust";
