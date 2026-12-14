@@ -540,46 +540,96 @@ pub fn render_header(
     f.render_widget(ratatui::widgets::Paragraph::new(title_line), centered[0]);
 }
 
-/// The C# alias-column indicator: `(glyph, style)` when the status carries
-/// one. Color belongs to the indicator only — degraded (warnings) reads as
-/// yellow ⚠, a general error as fully red `!` — so a table full of
-/// warnings-degraded repos does not read as half the fleet being down.
-pub fn csharp_indicator(status: &str, pulse: bool) -> Option<(&'static str, Style)> {
+/// Nerd Font devicons for the four SCIP languages (private-use area, the
+/// codepoints starship's nerd-font family uses). Rendered only in glyph
+/// mode — a terminal whose font lacks them shows tofu blocks.
+mod glyph {
+    pub const CSHARP: char = '\u{e7b2}';
+    pub const TYPESCRIPT: char = '\u{e628}';
+    pub const RUST: char = '\u{e7a8}';
+    pub const PYTHON: char = '\u{e73c}';
+}
+
+/// Glyph mode: Nerd Font icons by default; `CODESEARCH_TUI_ASCII_ICONS=1`
+/// falls back to the plain-text tags for fonts without the PUA codepoints.
+pub(crate) fn glyph_mode() -> bool {
+    !std::env::var(crate::constants::TUI_ASCII_ICONS_ENV)
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// The severity suffix shared by every language indicator: the language is
+/// named by the leading tag/icon, the severity by this char and its color —
+/// degraded (warnings) reads as yellow ⚠, a general error as fully red `!`,
+/// so a table full of warnings-degraded repos does not read as half the
+/// fleet being down.
+fn severity(status: &str) -> Option<(&'static str, Style)> {
     match status {
-        "ready" => Some((" C#·", Style::default().fg(Color::White))),
-        "partial" => Some((" C#⚠", Style::default().fg(Color::Yellow))),
+        "ready" => Some(("·", Style::default().fg(Color::White))),
+        "partial" => Some(("⚠", Style::default().fg(Color::Yellow))),
         "error" => Some((
-            " C#!",
+            "!",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )),
-        "indexing" => {
-            let style = if pulse {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            Some((" C#…", style))
-        }
+        "indexing" => Some(("…", Style::default().fg(Color::DarkGray))),
         _ => None,
     }
 }
 
-/// The TypeScript alias-column indicator — same severity language as the C#
-/// one (`ts_indicator("partial")` is yellow; TS has no live Partial source
-/// yet, but the shared vocabulary must already agree).
-pub fn ts_indicator(status: &str) -> Option<(&'static str, Style)> {
-    match status {
-        "ready" => Some((" TS·", Style::default().fg(Color::White))),
-        "partial" => Some((" TS⚠", Style::default().fg(Color::Yellow))),
-        "error" => Some((
-            " TS!",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )),
-        "indexing" => Some((" TS…", Style::default().fg(Color::DarkGray))),
-        _ => None,
+fn indexing_style(pulse: bool) -> Style {
+    if pulse {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
     }
+}
+
+/// One alias-column language indicator: `" C#·"` in ascii mode, `" ·"` in
+/// glyph mode. The C# indexing style takes the pulse (bright while a pass
+/// runs); the other languages never pulse.
+fn language_indicator(
+    tag: &str,
+    icon: char,
+    status: &str,
+    indexing: Style,
+) -> Option<(String, Style)> {
+    let (suffix, style) = match status {
+        // The indexing style is caller-supplied: only C# pulses.
+        "indexing" => ("…", indexing),
+        _ => severity(status)?,
+    };
+    let text = if glyph_mode() {
+        format!(" {icon}{suffix}")
+    } else {
+        format!(" {tag}{suffix}")
+    };
+    Some((text, style))
+}
+
+/// The C# alias-column indicator: `(text, style)` when the status carries
+/// one. Color belongs to the indicator only.
+pub fn csharp_indicator(status: &str, pulse: bool) -> Option<(String, Style)> {
+    language_indicator("C#", glyph::CSHARP, status, indexing_style(pulse))
+}
+
+/// The TypeScript alias-column indicator — same severity language as the C#
+/// one (TS has no live Partial source yet, but the shared vocabulary must
+/// already agree).
+pub fn ts_indicator(status: &str) -> Option<(String, Style)> {
+    language_indicator("TS", glyph::TYPESCRIPT, status, indexing_style(false))
+}
+
+/// The Rust alias-column indicator — the on-demand backend's view of the
+/// same severity language (Partial is its normal drifted state).
+pub fn rust_indicator(status: &str) -> Option<(String, Style)> {
+    language_indicator("RS", glyph::RUST, status, indexing_style(false))
+}
+
+/// The Python alias-column indicator — same vocabulary as Rust's.
+pub fn python_indicator(status: &str) -> Option<(String, Style)> {
+    language_indicator("PY", glyph::PYTHON, status, indexing_style(false))
 }
 
 /// The Worktree column's text: the note as-is, ellipsis-truncated at `cap`
@@ -662,7 +712,10 @@ pub fn render_table(
             // the alias budget past the terminal width (which made ratatui
             // clip every column from the left). Worktree rows budget the
             // `| ` tree indent too.
-            let extra = indicator_cols(&r.csharp_index) + indicator_cols(&r.typescript_index);
+            let extra = indicator_cols(&r.csharp_index)
+                + indicator_cols(&r.typescript_index)
+                + indicator_cols(&r.rust_index)
+                + indicator_cols(&r.python_index);
             r.alias.len() + if r.indent { 2 } else { 0 } + extra
         })
         .max()
@@ -731,7 +784,10 @@ pub fn render_table(
                 Style::default().fg(Color::White)
             };
             let prefix = if repo.indent { "| " } else { "" };
-            let extra = indicator_cols(&repo.csharp_index) + indicator_cols(&repo.typescript_index);
+            let extra = indicator_cols(&repo.csharp_index)
+                + indicator_cols(&repo.typescript_index)
+                + indicator_cols(&repo.rust_index)
+                + indicator_cols(&repo.python_index);
             let text_cap = alias_content_cap
                 .saturating_sub(prefix.len() + extra)
                 .max(4);
@@ -745,6 +801,12 @@ pub fn render_table(
                 alias_spans.push(Span::styled(glyph, style));
             }
             if let Some((glyph, style)) = ts_indicator(repo.typescript_index.as_str()) {
+                alias_spans.push(Span::styled(glyph, style));
+            }
+            if let Some((glyph, style)) = rust_indicator(repo.rust_index.as_str()) {
+                alias_spans.push(Span::styled(glyph, style));
+            }
+            if let Some((glyph, style)) = python_indicator(repo.python_index.as_str()) {
                 alias_spans.push(Span::styled(glyph, style));
             }
 
@@ -1001,6 +1063,16 @@ fn hint(before: &str, key: &str, after: &str, enabled: bool) -> Vec<Span<'static
 // Footer renders many independent display fields (hints, scroll, sessions, CPU,
 // C# indicator, transient flash); grouping them into a struct would add
 // ceremony without improving clarity.
+/// The CPU percentage right-aligned to a fixed 3-digit number column, so
+/// the footer stops jittering as the value crosses digit boundaries
+/// ("5%" → "  5%"); a non-numeric value (the "—" fallback) passes through.
+fn cpu_fixed_width(cpu: &str) -> String {
+    match cpu.strip_suffix('%') {
+        Some(num) => format!("{num:>3}%"),
+        None => cpu.to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_footer(
     f: &mut ratatui::Frame,
@@ -1011,6 +1083,8 @@ pub fn render_footer(
     cpu: &str,
     csharp_helper: bool,
     ts_helper: bool,
+    rust_helper: bool,
+    python_helper: bool,
     flash: Option<&str>,
 ) {
     let selected = table_state.selected().unwrap_or(0);
@@ -1021,9 +1095,33 @@ pub fn render_footer(
     };
 
     let sessions_str = format!("Sessions: {}", active);
-    let cpu_str = format!("CPU: {}", cpu);
+    let cpu_str = format!("CPU: {}", cpu_fixed_width(cpu));
 
-    let right_len = cpu_str.len() + sessions_str.len() + 3 + "C# │ ".len() + "TS │ ".len();
+    // The language segments (glyph mode: devicon + space) and the separator
+    // between CPU and Sessions; byte .len() over-budgets the right-aligned
+    // block for PUA icons, which is safe for a Length constraint.
+    let (csharp_seg, ts_seg, rust_seg, python_seg) = if glyph_mode() {
+        (
+            format!("{} │ ", glyph::CSHARP),
+            format!("{} │ ", glyph::TYPESCRIPT),
+            format!("{} │ ", glyph::RUST),
+            format!("{} │ ", glyph::PYTHON),
+        )
+    } else {
+        (
+            "C# │ ".to_string(),
+            "TS │ ".to_string(),
+            "RS │ ".to_string(),
+            "PY │ ".to_string(),
+        )
+    };
+    let right_len = cpu_str.len()
+        + sessions_str.len()
+        + 3
+        + csharp_seg.len()
+        + ts_seg.len()
+        + rust_seg.len()
+        + python_seg.len();
 
     let footer_inner = area.inner(Margin {
         vertical: 0,
@@ -1074,20 +1172,34 @@ pub fn render_footer(
     };
 
     let csharp_indicator = if csharp_helper {
-        Span::styled("C# │ ", Style::default().fg(Color::Green))
+        Span::styled(csharp_seg.clone(), Style::default().fg(Color::Green))
     } else {
-        Span::styled("C# │ ", Style::default().fg(Color::DarkGray))
+        Span::styled(csharp_seg.clone(), Style::default().fg(Color::DarkGray))
     };
 
     let ts_indicator = if ts_helper {
-        Span::styled("TS │ ", Style::default().fg(Color::Green))
+        Span::styled(ts_seg.clone(), Style::default().fg(Color::Green))
     } else {
-        Span::styled("TS │ ", Style::default().fg(Color::DarkGray))
+        Span::styled(ts_seg.clone(), Style::default().fg(Color::DarkGray))
+    };
+
+    let rust_indicator_span = if rust_helper {
+        Span::styled(rust_seg.clone(), Style::default().fg(Color::Green))
+    } else {
+        Span::styled(rust_seg.clone(), Style::default().fg(Color::DarkGray))
+    };
+
+    let python_indicator = if python_helper {
+        Span::styled(python_seg, Style::default().fg(Color::Green))
+    } else {
+        Span::styled(python_seg, Style::default().fg(Color::DarkGray))
     };
 
     let right_line = Line::from(vec![
         csharp_indicator,
         ts_indicator,
+        rust_indicator_span,
+        python_indicator,
         Span::styled(cpu_str, Style::default().fg(Color::Green)),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
         Span::styled(sessions_str, Style::default().fg(Color::Cyan)),
@@ -1923,9 +2035,12 @@ fn detail_status_style(status: &str, csharp: &str) -> (String, Color) {
 /// The partial glyph ⚠ is double-width (unicode-width EAW=W), so that
 /// variant budgets 6 display cols; the 1-col glyphs budget 4.
 fn indicator_cols(status: &str) -> usize {
+    // Glyph mode: " ·" = 3 display cols (PUA icon is single-width); ascii
+    // mode: " C#·" = 4. ⚠ is double-width (EAW=W) in both.
+    let base = if glyph_mode() { 3 } else { 4 };
     match status {
-        "ready" | "error" | "indexing" => 4,
-        "partial" => 6,
+        "ready" | "error" | "indexing" => base,
+        "partial" => base + if glyph_mode() { 1 } else { 2 },
         _ => 0,
     }
 }
@@ -2030,8 +2145,15 @@ mod tests {
 
     /// Alias-column indicators: the alias text is styled by the caller and
     /// stays neutral; degraded reads yellow, only a general error is red.
+    /// Pinned in ascii mode (the text-tag shape); the glyph variants are
+    /// pinned separately below.
     #[test]
+    #[serial_test::serial]
     fn alias_indicators_use_yellow_for_degraded_and_red_only_for_errors() {
+        let _ascii = codesearch_core::testing::EnvRestore::set(&[(
+            codesearch_core::constants::TUI_ASCII_ICONS_ENV,
+            "1",
+        )]);
         let (glyph, style) = csharp_indicator("partial", false).unwrap();
         assert_eq!(glyph, " C#⚠");
         assert_eq!(style, Style::default().fg(Color::Yellow));
@@ -2053,14 +2175,56 @@ mod tests {
         assert_eq!(style, Style::default().fg(Color::DarkGray));
         let (_, style) = ts_indicator("indexing").unwrap();
         assert_eq!(style, Style::default().fg(Color::DarkGray));
+
+        // The two on-demand languages speak the same text-tag shape in
+        // ascii mode — a wrong tag constant would only surface on a
+        // terminal without the PUA font.
+        let (glyph, _) = rust_indicator("ready").unwrap();
+        assert_eq!(glyph, " RS·");
+        let (glyph, _) = python_indicator("partial").unwrap();
+        assert_eq!(glyph, " PY⚠");
     }
 
-    /// The alias-column width budget must cover the actually rendered
-    /// suffixes: the partial glyph ⚠ is double-width (EAW=W), so " C#⚠" is
-    /// 5 display cols — budgeting it at 4 (the 1-col glyph family) would
-    /// clip the ⚠ exactly when a partial row defines the widest alias.
+    /// Glyph mode (the default): every language renders its Nerd Font
+    /// devicon + the shared severity suffix, and the Rust/Python indicators
+    /// speak the same severity language as C#/TS.
     #[test]
-    fn indicator_cols_budgets_double_width_partial_glyph() {
+    #[serial_test::serial]
+    fn glyph_mode_renders_devicons_with_the_shared_severity_suffix() {
+        let _glyphs = codesearch_core::testing::EnvRestore::set(&[(
+            codesearch_core::constants::TUI_ASCII_ICONS_ENV,
+            "0",
+        )]);
+        assert!(glyph_mode(), "=0 leaves glyph mode on");
+        let (text, _) = rust_indicator("ready").unwrap();
+        assert_eq!(text, format!(" \u{e7a8}·"));
+        let (text, _) = python_indicator("partial").unwrap();
+        assert_eq!(text, format!(" \u{e73c}⚠"));
+        let (text, style) = python_indicator("error").unwrap();
+        assert_eq!(text, format!(" \u{e73c}!"));
+        assert_eq!(
+            style,
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        );
+        let (text, _) = csharp_indicator("indexing", false).unwrap();
+        assert_eq!(text, format!(" \u{e7b2}…"));
+        let (text, _) = ts_indicator("ready").unwrap();
+        assert_eq!(text, format!(" \u{e628}·"));
+        // Unknown statuses render nothing, as before.
+        assert!(rust_indicator("none").is_none());
+        assert!(python_indicator("").is_none());
+    }
+
+    /// The width budget must match the actually rendered suffixes in both
+    /// modes: glyph mode is one col narrower per indicator, ⚠ stays
+    /// double-width.
+    #[test]
+    #[serial_test::serial]
+    fn indicator_cols_tracks_the_render_mode() {
+        let _ascii = codesearch_core::testing::EnvRestore::set(&[(
+            codesearch_core::constants::TUI_ASCII_ICONS_ENV,
+            "1",
+        )]);
         assert_eq!(indicator_cols("ready"), 4);
         assert_eq!(indicator_cols("error"), 4);
         assert_eq!(indicator_cols("indexing"), 4);
@@ -2070,6 +2234,26 @@ mod tests {
             "double-width glyph needs more than the 4-col family budget"
         );
         assert_eq!(indicator_cols("none"), 0);
+
+        let _glyphs = codesearch_core::testing::EnvRestore::set(&[(
+            codesearch_core::constants::TUI_ASCII_ICONS_ENV,
+            "0",
+        )]);
+        assert_eq!(indicator_cols("ready"), 3);
+        assert_eq!(indicator_cols("partial"), 4, "⚠ still costs 2");
+        assert_eq!(indicator_cols("none"), 0);
+    }
+
+    /// The CPU number column is right-aligned to 3 digits so the footer
+    /// stops jittering as the value crosses digit boundaries; the "—"
+    /// fallback passes through untouched.
+    #[test]
+    fn cpu_fixed_width_pads_the_number_column() {
+        assert_eq!(cpu_fixed_width("5%"), "  5%");
+        assert_eq!(cpu_fixed_width("12%"), " 12%");
+        assert_eq!(cpu_fixed_width("100%"), "100%");
+        assert_eq!(cpu_fixed_width("0%"), "  0%");
+        assert_eq!(cpu_fixed_width("—"), "—");
     }
 
     #[test]

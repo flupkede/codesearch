@@ -204,6 +204,8 @@ async fn run_remote_tui_loop(
         let cpu = data.as_ref().map(|d| d.cpu_percent.as_str()).unwrap_or("—");
         let csharp_helper = data.as_ref().map(|d| d.csharp_helper).unwrap_or(false);
         let ts_helper = data.as_ref().map(|d| d.ts_helper).unwrap_or(false);
+        let rust_helper = data.as_ref().map(|d| d.rust_helper).unwrap_or(false);
+        let python_helper = data.as_ref().map(|d| d.python_helper).unwrap_or(false);
         let uptime_str = data
             .as_ref()
             .map(|d| tui_common::format_uptime_secs(d.uptime_secs))
@@ -236,6 +238,8 @@ async fn run_remote_tui_loop(
                     cpu,
                     csharp_helper,
                     ts_helper,
+                    rust_helper,
+                    python_helper,
                     None,
                 );
             } else {
@@ -259,6 +263,8 @@ async fn run_remote_tui_loop(
                     &table_state,
                     0,
                     "—",
+                    false,
+                    false,
                     false,
                     false,
                     None,

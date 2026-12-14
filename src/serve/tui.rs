@@ -23,7 +23,7 @@ use super::tui_common::{
 };
 use super::{IndexTask, IndexingOwner, ServeState};
 use crate::cli::doctor;
-use crate::constants::{DB_DIR_NAME, LANG_CSHARP, LANG_TYPESCRIPT};
+use crate::constants::{DB_DIR_NAME, LANG_CSHARP, LANG_PYTHON, LANG_RUST, LANG_TYPESCRIPT};
 use crate::index::IndexManager;
 use codesearch_core::mcp::status_snapshot::CSharpIndexStatus;
 
@@ -263,6 +263,18 @@ async fn run_tui_loop(
             .map(|i| i.is_available())
             .unwrap_or(false);
 
+        let rust_helper = state
+            .symbol_registry
+            .get(LANG_RUST)
+            .map(|i| i.is_available())
+            .unwrap_or(false);
+
+        let python_helper = state
+            .symbol_registry
+            .get(LANG_PYTHON)
+            .map(|i| i.is_available())
+            .unwrap_or(false);
+
         // Expire a stale flash, then borrow the live message (if any) for render.
         if flash
             .as_ref()
@@ -298,6 +310,8 @@ async fn run_tui_loop(
                 &cpu,
                 csharp_helper,
                 ts_helper,
+                rust_helper,
+                python_helper,
                 flash_msg,
             );
 
