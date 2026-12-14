@@ -130,7 +130,6 @@ impl Lang {
     fn command(self, helper: &HelperInvocation, repo_path: &Path, output_path: &Path) -> Command {
         let mut cmd = match helper {
             HelperInvocation::Direct(path) => Command::new(path),
-            HelperInvocation::OnPath => Command::new(self.helper_name()),
         };
         match self {
             Lang::Rust => {
@@ -185,7 +184,6 @@ impl Lang {
 #[derive(Debug, Clone)]
 enum HelperInvocation {
     Direct(PathBuf),
-    OnPath,
 }
 
 // ── ScipCliIndexer ────────────────────────────────────────────────
@@ -236,7 +234,7 @@ impl ScipCliIndexer {
                 let path = PathBuf::from(trimmed);
                 return path.is_file().then_some(HelperInvocation::Direct(path));
             }
-            find_on_path(self.lang.helper_name()).map(|_| HelperInvocation::OnPath)
+            find_on_path(self.lang.helper_name()).map(HelperInvocation::Direct)
         })();
         *lock = Some(detected.clone());
         detected
@@ -442,8 +440,7 @@ impl ScipCliIndexer {
         };
         let repo_root = db_path.parent().unwrap_or(db_path).to_path_buf();
         let helper_path = match invocation {
-            HelperInvocation::Direct(path) => path,
-            HelperInvocation::OnPath => PathBuf::from(self.lang.helper_name()),
+            HelperInvocation::Direct(path) => path.clone(),
         };
         // The defpos path is repo-relative (scip relative_path, separators
         // as the helper wrote them); join is separator-tolerant on Windows.
@@ -978,18 +975,30 @@ impl SymbolIndexer for ScipCliIndexer {
 /// Look for `name` on `$PATH` (`.exe` appended on Windows), returning the
 /// first existing file. The path is unused for invocation (the helper is
 /// called by name) — presence is what availability means.
+/// Resolve `name` against `$PATH` to a SPAWNABLE path. On Windows the bare
+/// name is checked LAST and the resolved path is always returned: npm
+/// global installs ship `scip-python.cmd` (a shell shim), `std::process::
+/// Command` does not consult `PATHEXT`, and the extensionless file npm also
+/// lays down is a POSIX-sh shim that Windows cannot execute — spawning the
+/// bare name or returning "found" for it would both fail. `.exe` wins over
+/// `.cmd` (a real binary beats a shim); on Unix the bare name is the real
+/// entry (shebang) and no extension probing happens.
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let direct = dir.join(name);
-        if direct.is_file() {
-            return Some(direct);
-        }
         if cfg!(windows) {
             let exe = dir.join(format!("{name}.exe"));
             if exe.is_file() {
                 return Some(exe);
             }
+            let cmd_shim = dir.join(format!("{name}.cmd"));
+            if cmd_shim.is_file() {
+                return Some(cmd_shim);
+            }
+        }
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
         }
     }
     None

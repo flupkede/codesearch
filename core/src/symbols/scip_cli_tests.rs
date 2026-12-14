@@ -618,3 +618,65 @@ fn watcher_flush_ignores_non_rust_repos() {
     let warnings = ScipCliIndexer::rust().lookup_warnings(&db, "any");
     assert!(warnings.is_empty(), "got: {warnings:?}");
 }
+
+/// `find_on_path` resolves npm-style installs: `.exe` beats `.cmd`, the
+/// `.cmd` shim beats the extensionless sh shim, and the RESOLVED path comes
+/// back (spawning the bare name fails on Windows — std does not consult
+/// PATHEXT). The bare name alone still resolves on Unix-shaped layouts.
+#[test]
+#[serial_test::serial]
+fn find_on_path_prefers_exe_then_cmd_over_the_shim() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("helper"), "#!/bin/sh\n").unwrap();
+    std::fs::write(dir.path().join("helper.cmd"), "@echo off\r\n").unwrap();
+    let _env = crate::testing::EnvRestore::set(&[("PATH", dir.path().to_string_lossy().as_ref())]);
+    let found = super::find_on_path("helper").expect("cmd shim resolved");
+    assert_eq!(
+        found.extension().and_then(|e| e.to_str()),
+        Some("cmd"),
+        "the .cmd shim wins over the extensionless sh shim, got: {found:?}"
+    );
+
+    std::fs::write(dir.path().join("helper.exe"), b"MZ").unwrap();
+    let found = super::find_on_path("helper").expect("exe resolved");
+    assert_eq!(
+        found.extension().and_then(|e| e.to_str()),
+        Some("exe"),
+        "a real binary beats the shim, got: {found:?}"
+    );
+}
+
+/// One-shot measurement driver for the todo #339 Python batch path: run the
+/// REAL `scip-python` adapter against a REAL repo (its project db, not a
+/// temp dir) and print the wall time + summary. Never runs in CI:
+///
+/// ```text
+/// CODESEARCH_MEASURE_PYTHON_REPO=C:/path/to/repo \
+///   cargo test -p codesearch-core --lib -- --ignored measure_python_batch
+/// ```
+///
+/// The env var is REQUIRED (unset → hard failure, never a silent green):
+/// this test exists to produce a measurement, not to pass vacuously.
+#[test]
+#[ignore = "measurement driver — needs CODESEARCH_MEASURE_PYTHON_REPO"]
+#[serial_test::serial]
+fn measure_python_batch_rebuild() {
+    let repo = std::env::var("CODESEARCH_MEASURE_PYTHON_REPO")
+        .expect("set CODESEARCH_MEASURE_PYTHON_REPO=<repo path>");
+    let repo = PathBuf::from(repo);
+    assert!(
+        repo.join("pyproject.toml").is_file() || repo.join("setup.py").is_file(),
+        "{} is not a Python project root",
+        repo.display()
+    );
+    let db = repo.join(crate::constants::DB_DIR_NAME);
+    let start = std::time::Instant::now();
+    let summary = ScipCliIndexer::python()
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("batch rebuild");
+    let wall = start.elapsed();
+    println!(
+        "MEASURE python batch: wall={wall:?} symbols={} refs={} warnings={:?}",
+        summary.symbols_indexed, summary.references_stored, summary.index_warnings
+    );
+}

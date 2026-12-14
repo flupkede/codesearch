@@ -469,6 +469,69 @@ fn populate_overload_fixture(db_path: &std::path::Path) {
     wtxn.commit().unwrap();
 }
 
+/// One `make_key` definition + one call site in scip_symbols, the
+/// scheme-namespaced simple name, and the meta rebuild timestamp that
+/// `has_index` keys on — the minimal readable Python index.
+fn populate_python_fixture(db_path: &std::path::Path) {
+    let env = crate::symbols::get_shared_scip_env(db_path).expect("shared env");
+    let key = "scip-python bynder_mcp . cache . make_key().".to_string();
+    let symbols = crate::lmdb_registry::open_named_db::<heed::types::Str, heed::types::Bytes>(
+        &env,
+        crate::constants::SCIP_SYMBOLS_DB_NAME,
+    )
+    .unwrap()
+    .unwrap();
+    let names = crate::lmdb_registry::open_named_db::<heed::types::Str, heed::types::Bytes>(
+        &env,
+        crate::constants::SCIP_SIMPLE_NAMES_DB_NAME,
+    )
+    .unwrap()
+    .unwrap();
+    let meta = crate::lmdb_registry::open_named_db::<heed::types::Str, heed::types::Str>(
+        &env,
+        crate::constants::SCIP_META_DB_NAME,
+    )
+    .unwrap()
+    .unwrap();
+    let refs = crate::symbols::scip_parse::serialize_refs(&[
+        crate::symbols::scip_parse::StoredReference {
+            file: std::path::PathBuf::from("bynder_mcp/cache.py"),
+            start_line: 23,
+            end_line: 23,
+            kind: "definition".to_string(),
+        },
+        crate::symbols::scip_parse::StoredReference {
+            file: std::path::PathBuf::from("bynder_mcp/tools.py"),
+            start_line: 101,
+            end_line: 101,
+            kind: "call".to_string(),
+        },
+    ])
+    .unwrap();
+    let mut wtxn = env.write_txn().expect("wtxn");
+    symbols.put(&mut wtxn, key.as_str(), &refs).unwrap();
+    let names_payload =
+        crate::symbols::scip_parse::serialize_keys_v1(std::slice::from_ref(&key)).unwrap();
+    let name_key = crate::symbols::scip_parse::simple_name_key(
+        crate::constants::SCIP_SCHEME_PYTHON,
+        "make_key",
+    );
+    names
+        .put(&mut wtxn, name_key.as_str(), &names_payload)
+        .unwrap();
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_PYTHON_REBUILD_TIMESTAMP_KEY,
+        &std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string(),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+}
+
 /// The C# indexer must pass the `is_available` gate deterministically:
 /// a dummy file with the expected helper filename, wired via the env
 /// override (serialised — env mutation, per the repo rule).
@@ -582,6 +645,103 @@ async fn ambiguous_name_answers_with_the_typed_candidates_envelope() {
     assert!(
         candidates[0].as_str().unwrap() <= candidates[1].as_str().unwrap(),
         "candidates must be sorted: {v}"
+    );
+}
+
+/// A stored, readable Python index answers even though the helper probe
+/// fails — the todo #339 Part 2 bug (impact `unknown` off a readable index
+/// because the gate only tested for the binary). The helper is a BUILD
+/// dependency, never a read dependency.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_stored_python_index_answers_without_the_helper() {
+    // Hermetic probe failure: the override points at a path that is not a
+    // file — detect_helper returns None without consulting PATH.
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_PYTHON_HELPER_ENV,
+        "Z:/codesearch-tests/no-such-scip-python.exe",
+    )]);
+    let (service, project) = build_service();
+    std::fs::write(project.path().join("pyproject.toml"), b"[project]\n")
+        .expect("applicability marker");
+    populate_python_fixture(&project.path().join(".codesearch.db"));
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            symbol_name: Some("make_key".to_string()),
+            language: Some("python".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v.get("error").is_none(),
+        "a readable index must answer without the helper, got: {out}"
+    );
+    let refs = v["references"].as_array().expect("references array");
+    assert_eq!(refs.len(), 2, "definition + call site: {v}");
+}
+
+/// One-shot end-to-end driver for todo #339 Part 2 / ai-tools #338: run the
+/// REAL find_impact read path against a REAL indexed Python repo (bynder-mcp)
+/// and print the answer summary. Never runs in CI:
+///
+/// ```text
+/// CODESEARCH_MEASURE_PYTHON_REPO=C:/path/to/repo \
+///   cargo test -p codesearch-core --lib -- --ignored measure_find_impact_real_python
+/// ```
+///
+/// Proves the todo's acceptance: `find_impact` returns callers for a known
+/// function (`make_key`, bynder_mcp/cache.py) from the stored index — the
+/// helper binary is NOT required on the read path.
+#[tokio::test]
+#[ignore = "end-to-end driver — needs CODESEARCH_MEASURE_PYTHON_REPO"]
+#[serial_test::serial]
+async fn measure_find_impact_on_real_python_repo() {
+    let repo = std::env::var("CODESEARCH_MEASURE_PYTHON_REPO")
+        .expect("set CODESEARCH_MEASURE_PYTHON_REPO=<repo path>");
+    let root = std::path::PathBuf::from(repo);
+    let db = root.join(crate::constants::DB_DIR_NAME);
+    // Real dimensions, read from the index the serve wrote — a wrong dim
+    // count would fail store open, not answer.
+    let meta = std::fs::read_to_string(db.join("metadata.json")).expect("metadata.json");
+    let dims: usize = serde_json::from_str::<serde_json::Value>(&meta).expect("metadata json")
+        ["dimensions"]
+        .as_u64()
+        .expect("dimensions") as usize;
+    let stores = std::sync::Arc::new(
+        // The running serve holds the write env on a live index — read-only
+        // is both sufficient (find_impact only reads) and the only mode
+        // that can open alongside it.
+        crate::index::SharedStores::new_readonly(&db, dims).expect("shared stores"),
+    );
+    let service = crate::mcp::CodesearchService::new_with_stores(Some(root.clone()), Some(stores))
+        .expect("service");
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            symbol_name: Some("make_key".to_string()),
+            language: Some("python".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json answer");
+    let refs = v["references"].as_array().expect("references array");
+    assert!(
+        !refs.is_empty(),
+        "find_impact must return callers for make_key from the real index, got: {out}"
+    );
+    println!(
+        "MEASURE find_impact real repo: symbol={} resolved={} refs={} warnings={:?} stale={}",
+        v["symbol"],
+        v["resolved_symbol"],
+        refs.len(),
+        v["warnings"],
+        v["index_stale"],
     );
 }
 
@@ -986,9 +1146,12 @@ async fn without_language_a_name_not_decided_by_the_indexes_returns_retry_entrie
     let _csharp = make_helper_available(&csharp_root);
     let _ts = make_ts_helper_available(&ts_root);
     // The Rust/Python adapters must not leak into this answer's language
-    // list: pin them unavailable (empty override = not found) so the
-    // assertion stays deterministic on a machine that has rust-analyzer.
+    // list: pin them unavailable (empty override = not found, checked
+    // before PATH) so the assertion stays deterministic on a machine that
+    // has rust-analyzer or scip-python installed.
     let _no_rust = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_HELPER_ENV, "")]);
+    let _no_python =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_PYTHON_HELPER_ENV, "")]);
     let (service, project) = build_service();
     populate_polyglot_fixture(&project.path().join(".codesearch.db"));
 

@@ -490,8 +490,15 @@ impl CodesearchService {
             }
         };
 
-        // Check if the helper is available
-        if !indexer.is_available() {
+        // A stored index answers WITHOUT the helper: it may have been built
+        // elsewhere or the helper uninstalled since, and every read path
+        // (LMDB lookups, the resident merge) is helper-free (todo #339
+        // Part 2 — the audit read impact `unknown` off a readable index
+        // because this probe only tested for the binary). The helper is
+        // needed to BUILD, so missing-index + missing-helper stays the one
+        // hard error: nothing can recover that combination.
+        let index_missing = !indexer.has_index(&db_path);
+        if index_missing && !indexer.is_available() {
             let error = crate::symbols::SymbolIndexError {
                 error: format!(
                     "Symbol indexer for '{}' is not available. The helper binary is not installed.",
@@ -524,7 +531,6 @@ impl CodesearchService {
         // does not apply to (no top-level tsconfig.json / no .sln) can never
         // get a rebuilt index, so saying "a rebuild was started" there was a
         // promise nothing would fulfil.
-        let index_missing = !indexer.has_index(&db_path);
         let heal = heal_decision(
             indexer.applies_to(&project_root),
             indexer.applicability_hint(),
