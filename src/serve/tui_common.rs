@@ -2199,19 +2199,19 @@ mod tests {
         )]);
         assert!(glyph_mode(), "=0 leaves glyph mode on");
         let (text, _) = rust_indicator("ready").unwrap();
-        assert_eq!(text, format!(" \u{e7a8}·"));
+        assert_eq!(text, " \u{e7a8}·");
         let (text, _) = python_indicator("partial").unwrap();
-        assert_eq!(text, format!(" \u{e73c}⚠"));
+        assert_eq!(text, " \u{e73c}⚠");
         let (text, style) = python_indicator("error").unwrap();
-        assert_eq!(text, format!(" \u{e73c}!"));
+        assert_eq!(text, " \u{e73c}!");
         assert_eq!(
             style,
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
         );
         let (text, _) = csharp_indicator("indexing", false).unwrap();
-        assert_eq!(text, format!(" \u{e7b2}…"));
+        assert_eq!(text, " \u{e7b2}…");
         let (text, _) = ts_indicator("ready").unwrap();
-        assert_eq!(text, format!(" \u{e628}·"));
+        assert_eq!(text, " \u{e628}·");
         // Unknown statuses render nothing, as before.
         assert!(rust_indicator("none").is_none());
         assert!(python_indicator("").is_none());
