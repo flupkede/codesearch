@@ -540,12 +540,13 @@ pub fn render_header(
     f.render_widget(ratatui::widgets::Paragraph::new(title_line), centered[0]);
 }
 
-/// Language icons for the alias column: Rust and Python use the starship
-/// default emoji (render everywhere via font fallback — no nerd font
-/// needed); C# and TypeScript have no good emoji and keep their text tags.
+/// Language icons for the alias column: Rust, Python and TypeScript use
+/// emoji (render everywhere via font fallback — no nerd font needed); C#
+/// has no good emoji and keeps its text tag.
 mod icon {
     pub const RUST: char = '\u{1f980}'; // 🦀
     pub const PYTHON: char = '\u{1f40d}'; // 🐍
+    pub const TYPESCRIPT: char = '\u{1f7e9}'; // blue square, the TS logo color
 }
 
 /// Icon mode: emoji + text tags by default; `CODESEARCH_TUI_ASCII_ICONS=1`
@@ -618,7 +619,7 @@ pub fn csharp_indicator(status: &str, pulse: bool) -> Option<(String, Style)> {
 /// one (TS has no live Partial source yet, but the shared vocabulary must
 /// already agree).
 pub fn ts_indicator(status: &str) -> Option<(String, Style)> {
-    language_indicator("TS", None, status, indexing_style(false))
+    language_indicator("TS", Some(icon::TYPESCRIPT), status, indexing_style(false))
 }
 
 /// The Rust alias-column indicator — the on-demand backend's view of the
@@ -713,7 +714,7 @@ pub fn render_table(
             // clip every column from the left). Worktree rows budget the
             // `| ` tree indent too.
             let extra = indicator_cols(&r.csharp_index, false)
-                + indicator_cols(&r.typescript_index, false)
+                + indicator_cols(&r.typescript_index, true)
                 + indicator_cols(&r.rust_index, true)
                 + indicator_cols(&r.python_index, true);
             r.alias.len() + if r.indent { 2 } else { 0 } + extra
@@ -785,7 +786,7 @@ pub fn render_table(
             };
             let prefix = if repo.indent { "| " } else { "" };
             let extra = indicator_cols(&repo.csharp_index, false)
-                + indicator_cols(&repo.typescript_index, false)
+                + indicator_cols(&repo.typescript_index, true)
                 + indicator_cols(&repo.rust_index, true)
                 + indicator_cols(&repo.python_index, true);
             let text_cap = alias_content_cap
@@ -1104,7 +1105,7 @@ pub fn render_footer(
     let (csharp_seg, ts_seg, rust_seg, python_seg) = if glyph_mode() {
         (
             "C# │ ".to_string(),
-            "TS │ ".to_string(),
+            format!("{} │ ", icon::TYPESCRIPT),
             format!("{} │ ", icon::RUST),
             format!("{} │ ", icon::PYTHON),
         )
@@ -2187,8 +2188,8 @@ mod tests {
         assert_eq!(glyph, " PY⚠");
     }
 
-    /// Icon mode (the default): Rust and Python render their starship
-    /// emoji + the shared severity suffix, C#/TS keep their text tags, and
+    /// Icon mode (the default): Rust, Python and TypeScript render their
+    /// emoji + the shared severity suffix, C# keeps its text tag, and
     /// all four speak the same severity language.
     #[test]
     #[serial_test::serial]
@@ -2211,7 +2212,7 @@ mod tests {
         let (text, _) = csharp_indicator("indexing", false).unwrap();
         assert_eq!(text, " C#…");
         let (text, _) = ts_indicator("ready").unwrap();
-        assert_eq!(text, " TS·");
+        assert_eq!(text, " \u{1f7e9}·");
         // Unknown statuses render nothing, as before.
         assert!(rust_indicator("none").is_none());
         assert!(python_indicator("").is_none());

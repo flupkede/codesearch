@@ -7840,6 +7840,124 @@ fn render_table_caps_long_alias_and_keeps_columns_on_narrow_terminal() {
     );
 }
 
+/// The composed surfaces must render what the unit tests pin in isolation:
+/// a row with live TS/Rust statuses shows the emoji in the alias column
+/// (the width budget must fit them, not clip), and the footer's language
+/// segments switch between the emoji (icon mode) and the text tags (ascii
+/// mode).
+#[test]
+#[serial]
+fn render_table_and_footer_compose_the_language_icons() {
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::TableState;
+    use ratatui::Terminal;
+
+    let row = |alias: &str, ts: &str, rs: &str| crate::serve::tui_common::RepoRow {
+        alias: alias.to_string(),
+        display_name: None,
+        status: "warm".to_string(),
+        csharp_index: "none".to_string(),
+        csharp_error: None,
+        typescript_index: ts.to_string(),
+        rust_index: rs.to_string(),
+        python_index: "none".to_string(),
+        changes: 0,
+        tool_call_count: 0,
+        last_tool_call: None,
+        lock_mode: String::new(),
+        path: String::new(),
+        is_remote: false,
+        activity_stale: false,
+        family_note: None,
+        indent: false,
+        group_header: false,
+    };
+    let repos = vec![row("app", "ready", "ready")];
+
+    let draw = |render: &dyn Fn(&mut ratatui::Frame)| {
+        let mut terminal = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        terminal.draw(render).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut rendered = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                rendered.push_str(buffer[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        rendered
+    };
+
+    // Icon mode (the default): the emoji reach the alias column and the
+    // footer segments.
+    let _icons = codesearch_core::testing::EnvRestore::set(&[(
+        codesearch_core::constants::TUI_ASCII_ICONS_ENV,
+        "0",
+    )]);
+    let table = draw(&|f| {
+        let mut ts = TableState::default();
+        crate::serve::tui_common::render_table(f, f.area(), &repos, &mut ts);
+    });
+    assert!(
+        table.contains('\u{1f7e9}') && table.contains('\u{1f980}'),
+        "TS blue square and Rust crab must render in the alias column, got:\n{table}"
+    );
+    let footer = draw(&|f| {
+        crate::serve::tui_common::render_footer(
+            f,
+            f.area(),
+            &repos,
+            &TableState::default(),
+            0,
+            "  5%",
+            true,
+            true,
+            true,
+            true,
+            None,
+        );
+    });
+    assert!(
+        footer.contains('\u{1f7e9}')
+            && footer.contains('\u{1f980}')
+            && footer.contains('\u{1f40d}'),
+        "the footer segments must carry the emoji in icon mode, got:\n{footer}"
+    );
+
+    // Ascii mode: the text tags everywhere.
+    let _ascii = codesearch_core::testing::EnvRestore::set(&[(
+        codesearch_core::constants::TUI_ASCII_ICONS_ENV,
+        "1",
+    )]);
+    let footer = draw(&|f| {
+        crate::serve::tui_common::render_footer(
+            f,
+            f.area(),
+            &repos,
+            &TableState::default(),
+            0,
+            "  5%",
+            true,
+            true,
+            true,
+            true,
+            None,
+        );
+    });
+    assert!(
+        footer.contains("TS │ ") && footer.contains("RS │ "),
+        "the footer segments must fall back to text tags, got:\n{footer}"
+    );
+    let table = draw(&|f| {
+        let mut ts = TableState::default();
+        crate::serve::tui_common::render_table(f, f.area(), &repos, &mut ts);
+    });
+    assert!(
+        table.contains(" TS·") && !table.contains('\u{1f7e9}'),
+        "ascii mode must render text tags in the alias column, got:\n{table}"
+    );
+}
+
 /// The serve-mode find_impact self-heal spawn must reach
 /// `trigger_symbol_rebuild` for a registered, applicable repo: after the
 /// warned empty answer, the C# status eventually flips to Error (dummy
