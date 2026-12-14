@@ -2316,29 +2316,48 @@ impl IndexManager {
                     Vec::new()
                 });
                 if !drifted.is_empty() {
-                    info!(
-                        "🔀 [{}] symbol index built on another HEAD ({}), queueing full rebuild",
-                        repo_label,
-                        drifted.join(", ")
-                    );
-                    let mut queue = symbol_rebuild_queue
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    queue.enqueue_full(PendingFullKind::Branch);
-                    if queue.ensure_runner() {
-                        drop(Self::spawn_symbol_rebuild_runner(
-                            symbol_registry.clone(),
-                            path.clone(),
-                            db_path.clone(),
-                            repo_label.clone(),
-                            csharp_notifier.clone(),
-                            indexing_cb.clone(),
-                            cancel_token.clone(),
-                            symbol_rebuild_guard.clone(),
-                            symbol_rebuild_queue.clone(),
-                        ));
+                    // On-demand backends never get an automatic full pass;
+                    // their drift is surfaced (find_impact labels it stale),
+                    // not healed. And when ONLY they drifted, a Branch full
+                    // has nothing to do — don't spend a C#/TS rebuild on it.
+                    let (auto_drifted, on_demand_drifted): (Vec<String>, Vec<String>) =
+                        drifted.into_iter().partition(|lang| {
+                            symbol_registry
+                                .get(lang)
+                                .is_some_and(|ix| ix.auto_full_rebuild())
+                        });
+                    if !on_demand_drifted.is_empty() {
+                        info!(
+                            "🔀 [{}] {} symbol index built on another HEAD — left stale (on-demand refresh only)",
+                            repo_label,
+                            on_demand_drifted.join(", ")
+                        );
                     }
-                    drop(queue);
+                    if !auto_drifted.is_empty() {
+                        info!(
+                            "🔀 [{}] symbol index built on another HEAD ({}), queueing full rebuild",
+                            repo_label,
+                            auto_drifted.join(", ")
+                        );
+                        let mut queue = symbol_rebuild_queue
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        queue.enqueue_full(PendingFullKind::Branch);
+                        if queue.ensure_runner() {
+                            drop(Self::spawn_symbol_rebuild_runner(
+                                symbol_registry.clone(),
+                                path.clone(),
+                                db_path.clone(),
+                                repo_label.clone(),
+                                csharp_notifier.clone(),
+                                indexing_cb.clone(),
+                                cancel_token.clone(),
+                                symbol_rebuild_guard.clone(),
+                                symbol_rebuild_queue.clone(),
+                            ));
+                        }
+                        drop(queue);
+                    }
                 }
             }
 

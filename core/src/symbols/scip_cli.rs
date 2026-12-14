@@ -156,10 +156,14 @@ impl Lang {
 
     fn applicability_hint(self) -> &'static str {
         match self {
-            Lang::Rust => "the rust-analyzer adapter requires a root Cargo.toml",
+            Lang::Rust => {
+                "the rust-analyzer adapter requires a root Cargo.toml — a crate \
+                           in a subdirectory must be registered as its own project"
+            }
             Lang::Python => {
                 "the scip-python adapter requires a root pyproject.toml, setup.py, \
-                 setup.cfg or requirements.txt"
+                 setup.cfg or requirements.txt — a package in a subdirectory must be \
+                 registered as its own project"
             }
         }
     }
@@ -734,6 +738,13 @@ impl SymbolIndexer for ScipCliIndexer {
 
     fn applicability_hint(&self) -> &'static str {
         self.lang.applicability_hint()
+    }
+
+    fn auto_full_rebuild(&self) -> bool {
+        // Both helpers here run one full-repo pass per invocation — exactly
+        // the cost the owner constraint refuses during coding, so the batch
+        // adapters answer only to explicit demand.
+        false
     }
 
     fn owns_symbol_key(&self, key: &str) -> bool {

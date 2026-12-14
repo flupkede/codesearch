@@ -2398,6 +2398,22 @@ impl ServeState {
             };
             let db_path = path.join(DB_DIR_NAME);
             for lang in &langs {
+                // On-demand backends (auto_full_rebuild == false) never get a
+                // startup rebuild: a serve restart would batch-run the helper
+                // over every registered repo — the exact cost the owner
+                // constraint refuses. Drift and missing index stay visible in
+                // find_impact answers; the explicit refresh does the work.
+                if self
+                    .symbol_registry
+                    .get(lang)
+                    .is_some_and(|ix| !ix.auto_full_rebuild())
+                {
+                    info!(
+                        "phase-2: skip '{}' ({}) — on-demand index, explicit refresh only",
+                        alias, lang
+                    );
+                    continue;
+                }
                 // evaluate_symbol_rebuild may spawn a git subprocess and walk
                 // the filesystem — offload to the blocking pool so the async
                 // runtime stays responsive while processing all candidates.

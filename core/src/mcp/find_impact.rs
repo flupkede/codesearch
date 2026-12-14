@@ -106,6 +106,10 @@ pub(crate) enum SymbolIndexHeal {
     /// No serve / no routed alias: nothing runs automatically; the caller
     /// must build the index explicitly.
     Manual,
+    /// The backend is on-demand-only (`auto_full_rebuild() == false`): a full
+    /// helper run over the whole repo is never started as a side effect of a
+    /// query, even in serve mode — the caller refreshes explicitly.
+    ExplicitOnly,
     /// The indexer does not apply to this repository (e.g. no top-level
     /// tsconfig.json for TypeScript) — no rebuild can ever start here.
     NotApplicable(&'static str),
@@ -122,6 +126,9 @@ pub(crate) fn missing_index_warning(lang: &str, heal: SymbolIndexHeal) -> String
         ),
         SymbolIndexHeal::Manual => format!(
             "No {lang} symbol index exists for this project — an empty reference list means UNKNOWN, not 'no references'. Background rebuilds only run in serve mode; build it with `codesearch index symbol <alias>` and retry."
+        ),
+        SymbolIndexHeal::ExplicitOnly => format!(
+            "No {lang} symbol index exists for this project — an empty reference list means UNKNOWN, not 'no references'. The {lang} helper indexes the whole repo per run, so an index is only built on explicit demand: run `codesearch index symbol <alias>` and retry."
         ),
         SymbolIndexHeal::NotApplicable(reason) => format!(
             "No {lang} symbol index exists for this project and none can be built automatically ({reason}) — an empty reference list means UNKNOWN, not 'no references'."
@@ -490,6 +497,11 @@ impl CodesearchService {
         let heal_warning: Vec<String> = if index_missing {
             let heal = if !indexer.applies_to(&project_root) {
                 SymbolIndexHeal::NotApplicable(indexer.applicability_hint())
+            } else if !indexer.auto_full_rebuild() {
+                // On-demand backend: a query side effect must never kick a
+                // full-repo helper run, serve mode or not (owner constraint,
+                // todo #339).
+                SymbolIndexHeal::ExplicitOnly
             } else if self.serve_state.is_some() && ctx.project_alias.is_some() {
                 heal_spawned = true;
                 SymbolIndexHeal::BackgroundStarted

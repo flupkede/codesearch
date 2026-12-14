@@ -12,7 +12,7 @@ use super::{
     retain_owned_keys, ImpactLookupOutcome, SymbolIndexHeal,
 };
 use crate::constants::{DEFAULT_FIND_IMPACT_BUDGET_SECS, FIND_IMPACT_BUDGET_SECS_ENV};
-use crate::symbols::{SymbolLookupBusy, SymbolReference};
+use crate::symbols::{SymbolIndexerRegistry, SymbolLookupBusy, SymbolReference};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -1367,6 +1367,41 @@ fn missing_index_warning_not_applicable_explains_why_and_promises_nothing() {
         !warning.contains("rebuild was started"),
         "a non-applicable repo can never be rebuilt here — must not claim a rebuild, got: {warning}"
     );
+}
+
+#[test]
+fn missing_index_warning_explicit_only_promises_no_background_rebuild() {
+    let warning = missing_index_warning("rust", SymbolIndexHeal::ExplicitOnly);
+    assert!(warning.contains("rust"), "got: {warning}");
+    assert!(warning.contains("UNKNOWN"), "got: {warning}");
+    assert!(
+        warning.contains("codesearch index symbol"),
+        "must point at the explicit build command, got: {warning}"
+    );
+    assert!(
+        warning.contains("explicit demand"),
+        "must say why nothing runs automatically, got: {warning}"
+    );
+    assert!(
+        !warning.contains("rebuild was started"),
+        "nothing was started — must not claim it, got: {warning}"
+    );
+}
+
+#[test]
+fn batch_cli_adapters_never_auto_full_rebuild() {
+    let registry = SymbolIndexerRegistry::new();
+    for lang in ["rust", "python"] {
+        let indexer = registry.get(lang).expect(lang);
+        assert!(
+            !indexer.auto_full_rebuild(),
+            "{lang} must be on-demand-only: no watcher/self-heal full pass"
+        );
+    }
+    for lang in ["csharp", "typescript"] {
+        let indexer = registry.get(lang).expect(lang);
+        assert!(indexer.auto_full_rebuild(), "{lang} stays watcher-wired");
+    }
 }
 
 /// A never-built index must not answer "no references" silently: the empty

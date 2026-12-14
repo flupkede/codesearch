@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "codesearch"
-version = "1.9.14"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

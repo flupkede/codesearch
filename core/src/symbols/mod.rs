@@ -685,6 +685,17 @@ pub trait SymbolIndexer: Send + Sync {
         None
     }
 
+    /// Whether automatic triggers (serve phase-2 startup, find_impact
+    /// self-heal, the open-time drift check) may run a FULL rebuild pass for
+    /// this language. Default `true`. On-demand-only backends — a full helper
+    /// run costs minutes and is keyed to a fixed HEAD — override to `false`:
+    /// their drift and missing-index stay surfaced-with-label, and only an
+    /// explicit rebuild (CLI `index symbol`, REST reindex `?symbols=true`)
+    /// runs the pass.
+    fn auto_full_rebuild(&self) -> bool {
+        true
+    }
+
     /// Whether the helper binary for this language is available.
     fn is_available(&self) -> bool;
 
