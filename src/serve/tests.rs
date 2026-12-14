@@ -6629,6 +6629,96 @@ fn repo_statuses_lightweight_carries_partial_with_detail() {
     );
 }
 
+/// The on-demand (Rust/Python) classify ladder → wire-vocabulary mapping:
+/// Stale/Degraded read as Partial (the ⚠ is the "answers may lag" caution),
+/// RestorePending as Indexing, everything else as None.
+#[test]
+fn on_demand_index_status_mapping_table() {
+    use codesearch_core::symbols::SymbolIndexState;
+    let f = super::ServeState::on_demand_index_status;
+    assert_eq!(f(Some(SymbolIndexState::Ready)), CSharpIndexStatus::Ready);
+    assert_eq!(f(Some(SymbolIndexState::Stale)), CSharpIndexStatus::Partial);
+    assert_eq!(
+        f(Some(SymbolIndexState::Degraded)),
+        CSharpIndexStatus::Partial
+    );
+    assert_eq!(
+        f(Some(SymbolIndexState::RestorePending)),
+        CSharpIndexStatus::Indexing
+    );
+    for absent in [
+        SymbolIndexState::NotApplicable,
+        SymbolIndexState::InstallPending,
+        SymbolIndexState::Absent,
+    ] {
+        assert_eq!(f(Some(absent)), CSharpIndexStatus::None);
+    }
+    assert_eq!(f(None), CSharpIndexStatus::None);
+}
+
+/// A live (fresh) rebuild claim overrides the classify ladder to Indexing;
+/// a claim leaked past the takeover timeout does NOT — the row must not
+/// say "indexing" forever after a crashed rebuild task.
+#[test]
+fn on_demand_in_flight_override_respects_the_freshness_bound() {
+    let (_tmp, _path, bare) = state_with_repo("ondemand");
+    let state = std::sync::Arc::new(bare);
+    state
+        .symbol_rebuild_in_flight
+        .insert("rust:ondemand".to_string(), std::time::Instant::now());
+    let (_, info) = state
+        .repo_statuses_lightweight()
+        .into_iter()
+        .find(|(a, _)| a == "ondemand")
+        .expect("row");
+    assert_eq!(info.rust_index, CSharpIndexStatus::Indexing);
+    assert_eq!(
+        info.python_index,
+        CSharpIndexStatus::None,
+        "only the claimed language reads Indexing"
+    );
+
+    // The same claim, aged past the takeover timeout: not running.
+    let leaked =
+        std::time::Instant::now() - state.indexing_timeout() - std::time::Duration::from_secs(1);
+    state
+        .symbol_rebuild_in_flight
+        .insert("rust:ondemand".to_string(), leaked);
+    let (_, info) = state
+        .repo_statuses_lightweight()
+        .into_iter()
+        .find(|(a, _)| a == "ondemand")
+        .expect("row");
+    assert_eq!(
+        info.rust_index,
+        CSharpIndexStatus::None,
+        "a leaked claim must not pin the row on Indexing"
+    );
+}
+
+/// An older peer's /status payload (no rust/python keys) still
+/// deserializes — the serde defaults the remote TUI relies on.
+#[test]
+fn status_response_without_new_keys_still_deserializes() {
+    let older = serde_json::json!({
+        "version": "1.0.0",
+        "repos": [{
+            "alias": "a", "status": "open", "lock_mode": "write",
+            "changes": 0, "tool_call_count": 0,
+            "csharp_index": "ready", "typescript_index": "none"
+        }],
+        "active_sessions": 1,
+        "cpu_percent": "5%",
+        "csharp_helper": true
+    });
+    let response: super::tui_remote::StatusResponse =
+        serde_json::from_value(older).expect("older payload deserializes");
+    // Missing keys default to the empty string: the renderer treats "" as
+    // "no indicator", which is the honest rendering of an unknown state.
+    assert_eq!(response.repos[0].rust_index, "");
+    assert!(!response.rust_helper);
+}
+
 /// Tripwire (todo #317): recorded find_impact latency, cold-open counts and
 /// the graph-dirty sample must surface in the lightweight status pass —
 /// these are the fields `/status` renders, so a starvation regression is
@@ -7245,6 +7335,8 @@ fn build_info_overlay_renders_snapshot_lock_state_for_unopened_store() {
         cpu_percent: "0".to_string(),
         csharp_helper: false,
         ts_helper: false,
+        rust_helper: false,
+        python_helper: false,
         generated_at: std::time::Instant::now(),
     };
 
@@ -7686,6 +7778,8 @@ fn render_table_caps_long_alias_and_keeps_columns_on_narrow_terminal() {
         csharp_index: "none".to_string(),
         csharp_error: None,
         typescript_index: "none".to_string(),
+        rust_index: "none".to_string(),
+        python_index: "none".to_string(),
         changes: 0,
         tool_call_count: 0,
         last_tool_call: None,
@@ -9498,6 +9592,8 @@ fn status_snapshot_handle_starts_empty_and_roundtrips() {
         cpu_percent: "0%".to_string(),
         csharp_helper: false,
         ts_helper: false,
+        rust_helper: false,
+        python_helper: false,
         generated_at: std::time::Instant::now(),
     };
     handle.store(snap);
@@ -9764,6 +9860,8 @@ async fn mcp_status_single_project_answers_starting_without_a_measured_snapshot(
             cpu_percent: "0".to_string(),
             csharp_helper: false,
             ts_helper: false,
+            rust_helper: false,
+            python_helper: false,
             generated_at: std::time::Instant::now(),
         });
     let res = service
@@ -10124,6 +10222,8 @@ async fn status_annotates_worktree_of_from_family_identity() {
             cpu_percent: "0%".to_string(),
             csharp_helper: false,
             ts_helper: false,
+            rust_helper: false,
+            python_helper: false,
             generated_at: std::time::Instant::now(),
         });
 

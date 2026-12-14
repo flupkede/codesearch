@@ -66,6 +66,10 @@ pub struct RepoRow {
     pub csharp_error: Option<String>,
     /// TypeScript index status: same vocabulary as `csharp_index`.
     pub typescript_index: String,
+    /// Rust index status: same vocabulary (`none`/`ready`/`partial`/`indexing`).
+    pub rust_index: String,
+    /// Python index status: same vocabulary.
+    pub python_index: String,
     /// Pending file changes detected by file watcher
     pub changes: u64,
     /// Total MCP tool calls since serve start

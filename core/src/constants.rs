@@ -1133,6 +1133,11 @@ pub fn symbol_refresh_timeout_secs() -> u64 {
 /// (shared `scip_meta` table, language-prefixed like every TS key).
 pub const SCIP_RUST_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:rust";
 
+/// Set to `1` to render the TUI's language indicators as the plain-text
+/// tags (`C#·`) instead of Nerd Font glyphs — for terminals whose font
+/// cannot show the private-use-area codepoints (tofu blocks).
+pub const TUI_ASCII_ICONS_ENV: &str = "CODESEARCH_TUI_ASCII_ICONS";
+
 /// LMDB metadata key for the Python indexer's last rebuild timestamp.
 pub const SCIP_PYTHON_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:python";
 

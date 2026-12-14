@@ -27,33 +27,41 @@ use super::tui_common::{self, KeyAction, OverlayKeyAction, OverlayState, RepoRow
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
-struct StatusResponse {
-    version: String,
-    repos: Vec<RepoInfo>,
-    active_sessions: u64,
-    cpu_percent: String,
-    csharp_helper: bool,
+pub(crate) struct StatusResponse {
+    pub version: String,
+    pub repos: Vec<RepoInfo>,
+    pub active_sessions: u64,
+    pub cpu_percent: String,
+    pub csharp_helper: bool,
     #[serde(default)]
-    ts_helper: bool,
+    pub ts_helper: bool,
     #[serde(default)]
-    uptime_secs: u64,
+    pub rust_helper: bool,
+    #[serde(default)]
+    pub python_helper: bool,
+    #[serde(default)]
+    pub uptime_secs: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct RepoInfo {
-    alias: String,
-    status: String,
-    lock_mode: String,
-    changes: u64,
-    last_tool_call: Option<String>,
-    tool_call_count: u64,
-    csharp_index: String,
+pub(crate) struct RepoInfo {
+    pub alias: String,
+    pub status: String,
+    pub lock_mode: String,
+    pub changes: u64,
+    pub last_tool_call: Option<String>,
+    pub tool_call_count: u64,
+    pub csharp_index: String,
     #[serde(default)]
-    csharp_error: Option<String>,
+    pub csharp_error: Option<String>,
     #[serde(default)]
-    typescript_index: String,
+    pub typescript_index: String,
     #[serde(default)]
-    path: String,
+    pub rust_index: String,
+    #[serde(default)]
+    pub python_index: String,
+    #[serde(default)]
+    pub path: String,
 }
 
 impl RepoInfo {
@@ -65,6 +73,8 @@ impl RepoInfo {
             csharp_index: self.csharp_index.clone(),
             csharp_error: self.csharp_error.clone(),
             typescript_index: self.typescript_index.clone(),
+            rust_index: self.rust_index.clone(),
+            python_index: self.python_index.clone(),
             changes: self.changes,
             tool_call_count: self.tool_call_count,
             last_tool_call: self.last_tool_call.clone(),
@@ -546,7 +556,7 @@ struct InfoResponse {
     /// so a client talking to an older serve that doesn't send this key yet still
     /// deserializes instead of failing with "missing field" — it just renders empty.
     #[serde(default)]
-    path: String,
+    pub path: String,
     chunks: usize,
     files: usize,
     max_chunk_id: u32,

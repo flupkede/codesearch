@@ -49,11 +49,11 @@ use crate::cache::safe_canonicalize;
 use crate::constants::{
     ALLOWED_HOSTS_ENV, ALLOWED_ROOTS_ENV, CHUNK_PATH, DB_DIR_NAME, DEFAULT_SERVE_PORT,
     DISABLE_HOST_VALIDATION_ENV, EXPLORE_PATH, FIND_IMPACT_PATH, FIND_PATH, HEALTHZ_PATH,
-    HEALTH_PATH, INDEXING_MARKER_HEARTBEAT_SECS, INDEXING_PATH, LANG_CSHARP, LANG_TYPESCRIPT,
-    MAX_INDEXING_SECS, MAX_INDEXING_SECS_ENV, MAX_INDEXING_WAIT_SECS, MCP_ENDPOINT_PATH,
-    MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS, REAPER_INTERVAL_SECS, REMOTES_PATH,
-    REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH, SERVE_API_KEY_ENV, SERVE_PORT_ENV,
-    STATUS_PATH,
+    HEALTH_PATH, INDEXING_MARKER_HEARTBEAT_SECS, INDEXING_PATH, LANG_CSHARP, LANG_PYTHON,
+    LANG_RUST, LANG_TYPESCRIPT, MAX_INDEXING_SECS, MAX_INDEXING_SECS_ENV, MAX_INDEXING_WAIT_SECS,
+    MCP_ENDPOINT_PATH, MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS, REAPER_INTERVAL_SECS,
+    REMOTES_PATH, REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH, SERVE_API_KEY_ENV,
+    SERVE_PORT_ENV, STATUS_PATH,
 };
 use crate::db_discovery::repos::{
     config_dir, git_common_dir_for, list_worktree_paths, ReposConfig,
@@ -5309,6 +5309,18 @@ impl ServeState {
             .map(|i| i.is_available())
             .unwrap_or(false);
 
+        let rust_helper = self
+            .symbol_registry
+            .get(LANG_RUST)
+            .map(|i| i.is_available())
+            .unwrap_or(false);
+
+        let python_helper = self
+            .symbol_registry
+            .get(LANG_PYTHON)
+            .map(|i| i.is_available())
+            .unwrap_or(false);
+
         let (snapshot_projects, snapshot_projects_warnings) =
             crate::mcp::compute_projects_snapshot(self);
 
@@ -5320,6 +5332,8 @@ impl ServeState {
             cpu_percent: cpu,
             csharp_helper,
             ts_helper,
+            rust_helper,
+            python_helper,
             generated_at: std::time::Instant::now(),
         }
     }
@@ -5347,6 +5361,21 @@ impl ServeState {
 
     /// Get lightweight repo statuses WITHOUT opening any databases.
     /// Returns a list of (alias, status_info) where status is derived from DashMap state only.
+    /// The classify ladder → wire-vocabulary mapping for the on-demand
+    /// backends (Rust/Python). Pure so the decision table is unit-testable
+    /// without an LMDB fixture; the in-flight override lives in the caller.
+    fn on_demand_index_status(
+        state: Option<crate::symbols::SymbolIndexState>,
+    ) -> CSharpIndexStatus {
+        match state {
+            Some(crate::symbols::SymbolIndexState::Ready) => CSharpIndexStatus::Ready,
+            Some(crate::symbols::SymbolIndexState::Stale)
+            | Some(crate::symbols::SymbolIndexState::Degraded) => CSharpIndexStatus::Partial,
+            Some(crate::symbols::SymbolIndexState::RestorePending) => CSharpIndexStatus::Indexing,
+            _ => CSharpIndexStatus::None,
+        }
+    }
+
     pub(crate) fn repo_statuses_lightweight(&self) -> Vec<(String, RepoStatusInfo)> {
         let config = match self.config.read() {
             Ok(c) => c,
@@ -5458,6 +5487,24 @@ impl ServeState {
                 }
             };
 
+            // Rust/Python read the trait's classify ladder (the one truth the
+            // trait doc mandates — no copy of the TS has_index probe). The
+            // on-demand backends have no live status cache: classify is all
+            // local LMDB reads, no git. Stale/Degraded render as Partial —
+            // the ⚠ is exactly the "answers may lag" caution an on-demand
+            // index owes its reader.
+            let on_demand_status = |lang: &str| -> CSharpIndexStatus {
+                // symbol_rebuild_running applies the takeover rule's freshness
+                // bound — a claim leaked by a crashed rebuild task must read
+                // as NOT running, or the row says "indexing" forever.
+                if self.symbol_rebuild_running(alias, lang) {
+                    return CSharpIndexStatus::Indexing;
+                }
+                Self::on_demand_index_status(registry.get(lang).map(|i| i.classify(path, &db_path)))
+            };
+            let rust_index = on_demand_status(LANG_RUST);
+            let python_index = on_demand_status(LANG_PYTHON);
+
             // Only TEXT-indexing flows light the general label. A queued or
             // running symbol rebuild (phase-2 pre-mark, watcher SCIP pass)
             // shows in the C#/TS columns only — a pure SCIP pass never made
@@ -5494,6 +5541,8 @@ impl ServeState {
                     csharp_index,
                     csharp_error,
                     typescript_index,
+                    rust_index,
+                    python_index,
                     find_impact: self.find_impact_latency.get(alias).map(|e| {
                         let f = e.value();
                         status_snapshot::FindImpactLatencyInfo {
@@ -6265,20 +6314,10 @@ async fn status_handler(
                 RepoStateLabel::Warm | RepoStateLabel::Readonly => "read",
                 _ => "—",
             };
-            let csharp_str = match info.csharp_index {
-                CSharpIndexStatus::None => "none",
-                CSharpIndexStatus::Ready => "ready",
-                CSharpIndexStatus::Partial => "partial",
-                CSharpIndexStatus::Error => "error",
-                CSharpIndexStatus::Indexing => "indexing",
-            };
-            let ts_str = match info.typescript_index {
-                CSharpIndexStatus::None => "none",
-                CSharpIndexStatus::Ready => "ready",
-                CSharpIndexStatus::Partial => "partial",
-                CSharpIndexStatus::Error => "error",
-                CSharpIndexStatus::Indexing => "indexing",
-            };
+            let csharp_str = CSharpIndexStatus::as_str(&info.csharp_index);
+            let ts_str = CSharpIndexStatus::as_str(&info.typescript_index);
+            let rs_str = CSharpIndexStatus::as_str(&info.rust_index);
+            let py_str = CSharpIndexStatus::as_str(&info.python_index);
             let mut entry = json!({
                 "alias": alias,
                 "status": status_str,
@@ -6289,6 +6328,8 @@ async fn status_handler(
                 "csharp_index": csharp_str,
                 "csharp_error": info.csharp_error,
                 "typescript_index": ts_str,
+                "rust_index": rs_str,
+                "python_index": py_str,
                 "cold_opens": info.cold_opens,
             });
             // Tripwire fields (todo #317): omitted (not null) until there is
@@ -6333,6 +6374,8 @@ async fn status_handler(
         .filter(|(_, i)| {
             matches!(i.csharp_index, CSharpIndexStatus::Indexing)
                 || matches!(i.typescript_index, CSharpIndexStatus::Indexing)
+                || matches!(i.rust_index, CSharpIndexStatus::Indexing)
+                || matches!(i.python_index, CSharpIndexStatus::Indexing)
         })
         .count();
     let errored = snap
@@ -6349,6 +6392,8 @@ async fn status_handler(
         "cpu_percent": snap.cpu_percent,
         "csharp_helper": snap.csharp_helper,
         "ts_helper": snap.ts_helper,
+        "rust_helper": snap.rust_helper,
+        "python_helper": snap.python_helper,
         "uptime_secs": uptime_secs,
         "snapshot_age_secs": snap.age_secs(),
         "load": {

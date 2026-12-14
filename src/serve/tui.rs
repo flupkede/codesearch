@@ -25,6 +25,7 @@ use super::{IndexTask, IndexingOwner, ServeState};
 use crate::cli::doctor;
 use crate::constants::{DB_DIR_NAME, LANG_CSHARP, LANG_TYPESCRIPT};
 use crate::index::IndexManager;
+use codesearch_core::mcp::status_snapshot::CSharpIndexStatus;
 
 /// Footer flash shown when a local-index action key (doctor / reindex / remove)
 /// is pressed while a mounted remote project is selected. Those actions operate
@@ -681,23 +682,11 @@ fn map_repo_rows(
                 .map(|p| p.phase);
             let status_str = status_cell_label(&status_str, live_phase.as_deref()).to_string();
 
-            let csharp_str = match info.csharp_index {
-                super::CSharpIndexStatus::Ready => "ready",
-                super::CSharpIndexStatus::Partial => "partial",
-                super::CSharpIndexStatus::Indexing => "indexing",
-                super::CSharpIndexStatus::Error => "error",
-                super::CSharpIndexStatus::None => "none",
-            }
-            .to_string();
+            let csharp_str = CSharpIndexStatus::as_str(&info.csharp_index).to_string();
 
-            let ts_str = match info.typescript_index {
-                super::CSharpIndexStatus::Ready => "ready",
-                super::CSharpIndexStatus::Partial => "partial",
-                super::CSharpIndexStatus::Indexing => "indexing",
-                super::CSharpIndexStatus::Error => "error",
-                super::CSharpIndexStatus::None => "none",
-            }
-            .to_string();
+            let ts_str = CSharpIndexStatus::as_str(&info.typescript_index).to_string();
+            let rs_str = CSharpIndexStatus::as_str(&info.rust_index).to_string();
+            let py_str = CSharpIndexStatus::as_str(&info.python_index).to_string();
 
             let lock_mode = match info.status {
                 super::RepoStateLabel::Open | super::RepoStateLabel::Indexing => "write",
@@ -718,6 +707,8 @@ fn map_repo_rows(
                 csharp_index: csharp_str,
                 csharp_error: info.csharp_error.clone(),
                 typescript_index: ts_str,
+                rust_index: rs_str,
+                python_index: py_str,
                 changes: info.changes,
                 tool_call_count: info.tool_call_count,
                 last_tool_call: info.last_tool_call.clone(),
@@ -1092,6 +1083,8 @@ fn build_remote_rows(
                 csharp_index: "none".to_string(),
                 csharp_error: None,
                 typescript_index: "none".to_string(),
+                rust_index: "none".to_string(),
+                python_index: "none".to_string(),
                 changes: st.map(|s| s.changes).unwrap_or(0),
                 tool_call_count: st.and_then(|s| s.tool_call_count).unwrap_or(0),
                 last_tool_call: st.and_then(|s| s.last_tool_call.clone()),
@@ -1979,6 +1972,8 @@ mod family_note_tests {
             csharp_index: "none".to_string(),
             csharp_error: None,
             typescript_index: "none".to_string(),
+            rust_index: "none".to_string(),
+            python_index: "none".to_string(),
             changes: 0,
             tool_call_count: 0,
             last_tool_call: None,
@@ -2094,6 +2089,8 @@ mod collapse_tests {
             csharp_index: "none".to_string(),
             csharp_error: None,
             typescript_index: "none".to_string(),
+            rust_index: "none".to_string(),
+            python_index: "none".to_string(),
             changes: 0,
             tool_call_count: 0,
             last_tool_call: None,

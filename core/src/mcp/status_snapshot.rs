@@ -45,6 +45,20 @@ pub enum CSharpIndexStatus {
     Indexing,
 }
 
+impl CSharpIndexStatus {
+    /// The wire/TUI vocabulary shared by every index-status consumer
+    /// (`/status` JSON, the local snapshot row, the remote TUI row).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ready => "ready",
+            Self::Partial => "partial",
+            Self::Error => "error",
+            Self::Indexing => "indexing",
+        }
+    }
+}
+
 impl RepoStateLabel {
     pub fn colored(&self) -> colored::ColoredString {
         match self {
@@ -93,6 +107,12 @@ pub struct RepoStatusInfo {
     pub csharp_index: CSharpIndexStatus,
     pub csharp_error: Option<String>,
     pub typescript_index: CSharpIndexStatus,
+    /// Rust (rust-analyzer scip) index status — the on-demand backends read
+    /// the trait's classify ladder (Stale/Degraded read as Partial: the ⚠
+    /// signals "answers may lag", the exact caution an on-demand index needs).
+    pub rust_index: CSharpIndexStatus,
+    /// Python (scip-python) index status — same vocabulary as `rust_index`.
+    pub python_index: CSharpIndexStatus,
     /// find_impact tripwire: `None` until the first recorded call for this
     /// alias — the key is omitted (not null) in status answers.
     pub find_impact: Option<FindImpactLatencyInfo>,
@@ -115,6 +135,8 @@ impl Default for RepoStatusInfo {
             csharp_index: CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: CSharpIndexStatus::None,
+            rust_index: CSharpIndexStatus::None,
+            python_index: CSharpIndexStatus::None,
             find_impact: None,
             cold_opens: 0,
             graph_needs_build: None,
@@ -137,6 +159,10 @@ pub struct StatusSnapshot {
     pub cpu_percent: String,
     pub csharp_helper: bool,
     pub ts_helper: bool,
+    /// On-demand backend helper availability — the footer's "scip vindbaar"
+    /// language row (green = the helper is on this machine).
+    pub rust_helper: bool,
+    pub python_helper: bool,
     pub generated_at: std::time::Instant,
 }
 
