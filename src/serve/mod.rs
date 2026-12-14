@@ -5359,8 +5359,6 @@ impl ServeState {
         }
     }
 
-    /// Get lightweight repo statuses WITHOUT opening any databases.
-    /// Returns a list of (alias, status_info) where status is derived from DashMap state only.
     /// The classify ladder → wire-vocabulary mapping for the on-demand
     /// backends (Rust/Python). Pure so the decision table is unit-testable
     /// without an LMDB fixture; the in-flight override lives in the caller.
@@ -5376,6 +5374,11 @@ impl ServeState {
         }
     }
 
+    /// Get lightweight repo statuses: DashMap state plus the on-demand
+    /// backends' classify ladders — no git subprocess anywhere, and the
+    /// LMDB reads go through the shared-env registry (memory-mapped,
+    /// bounded: N repos × 2 ladders). The C# column may probe a live
+    /// index when no cached status exists.
     pub(crate) fn repo_statuses_lightweight(&self) -> Vec<(String, RepoStatusInfo)> {
         let config = match self.config.read() {
             Ok(c) => c,

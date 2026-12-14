@@ -595,10 +595,12 @@ fn language_indicator(
     status: &str,
     indexing: Style,
 ) -> Option<(String, Style)> {
-    let (suffix, style) = match status {
-        // The indexing style is caller-supplied: only C# pulses.
-        "indexing" => ("…", indexing),
-        _ => severity(status)?,
+    let (suffix, style) = severity(status)?;
+    // The indexing style is caller-supplied: only C# pulses.
+    let style = if status == "indexing" {
+        indexing
+    } else {
+        style
     };
     let text = if glyph_mode() {
         format!(" {icon}{suffix}")

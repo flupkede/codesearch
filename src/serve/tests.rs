@@ -9671,6 +9671,67 @@ async fn status_handler_answers_starting_then_snapshot_with_load() {
     assert!(v["uptime_secs"].is_u64());
 }
 
+/// The /status wire contract for the on-demand language keys: the producer
+/// must emit the exact key names and wire strings the remote TUI's
+/// serde-default consumer reads — a key-name typo or value drift would
+/// silently blank the RS/PY columns (the defaults tolerate it, so only a
+/// producer-side assertion can catch it).
+#[tokio::test]
+async fn status_handler_emits_the_on_demand_language_wire_keys() {
+    let (_tmp, _path, bare) = state_with_repo("wirekeys");
+    let state = Arc::new(bare);
+    state
+        .symbol_rebuild_in_flight
+        .insert("rust:wirekeys".to_string(), std::time::Instant::now());
+    state.status_snapshot.store(state.compute_status_snapshot());
+    let res = status_handler(axum::extract::State(state.clone())).await;
+    let repo = res.0["repos"]
+        .as_array()
+        .expect("repos array")
+        .iter()
+        .find(|r| r["alias"] == "wirekeys")
+        .expect("wirekeys row")
+        .clone();
+    assert_eq!(
+        repo["rust_index"], "indexing",
+        "a fresh rebuild claim reads Indexing on the wire"
+    );
+    assert_eq!(repo["python_index"], "none");
+    // The helper flags' VALUES are machine-dependent (this machine may have
+    // the helpers); the contract is the key name and the bool type.
+    assert!(
+        res.0["rust_helper"].is_boolean(),
+        "rust_helper must be a wire bool, got: {}",
+        res.0["rust_helper"]
+    );
+    assert!(
+        res.0["python_helper"].is_boolean(),
+        "python_helper must be a wire bool, got: {}",
+        res.0["python_helper"]
+    );
+
+    // The claim aged out: the wire value falls back to the classify ladder
+    // (no rust project here → none), never stays "indexing".
+    let leaked =
+        std::time::Instant::now() - state.indexing_timeout() - std::time::Duration::from_secs(1);
+    state
+        .symbol_rebuild_in_flight
+        .insert("rust:wirekeys".to_string(), leaked);
+    state.status_snapshot.store(state.compute_status_snapshot());
+    let res = status_handler(axum::extract::State(state)).await;
+    let repo = res.0["repos"]
+        .as_array()
+        .expect("repos array")
+        .iter()
+        .find(|r| r["alias"] == "wirekeys")
+        .expect("wirekeys row")
+        .clone();
+    assert_eq!(
+        repo["rust_index"], "none",
+        "a leaked claim must not pin the wire value on Indexing"
+    );
+}
+
 #[tokio::test]
 async fn mcp_status_and_projects_answer_starting_pre_first_pass() {
     let state = Arc::new(ServeState::new(ReposConfig::default(), None));
