@@ -29,7 +29,7 @@ use colored::Colorize;
 
 use async_trait::async_trait;
 
-use crate::mcp::ServeHandle;
+use crate::mcp::{ServeHandle, SymbolRefreshOutcome};
 
 // Status types live in core (the MCP `status` tool reads them); serve keeps
 // computing and rendering them, so re-export under the old paths.
@@ -1859,6 +1859,146 @@ impl ServeState {
     fn end_symbol_rebuild(&self, alias: &str, lang: &str) {
         self.symbol_rebuild_in_flight
             .remove(&format!("{lang}:{alias}"));
+    }
+
+    /// Whether an `(alias, language)` symbol rebuild is genuinely running —
+    /// a fresh slot claim, the inverse of `begin`'s takeover rule.
+    fn symbol_rebuild_running(&self, alias: &str, lang: &str) -> bool {
+        self.symbol_rebuild_in_flight
+            .get(&format!("{lang}:{alias}"))
+            .is_some_and(|ts| ts.value().elapsed() < self.indexing_timeout())
+    }
+
+    /// Blocking single-language refresh behind the `refresh_symbol_index`
+    /// MCP tool. The alias is re-resolved from config like the self-heal —
+    /// remote-mounted projects are never refreshed locally. Fresh is a
+    /// no-op (checked BEFORE helper availability: a current index needs no
+    /// helper). The rebuild runs in a detached task so a timeout leaves its
+    /// marker + in-flight slot held by the still-running pass; an immediate
+    /// retry sees `Busy` instead of interleaving LMDB writes.
+    pub(crate) async fn refresh_symbol_index(
+        self: &Arc<Self>,
+        alias: &str,
+        lang: &str,
+        timeout_secs: u64,
+    ) -> SymbolRefreshOutcome {
+        let Some(path) = self.config.read().ok().and_then(|c| c.resolve(alias)) else {
+            return SymbolRefreshOutcome::Failed {
+                error: format!("Unknown alias '{alias}'"),
+            };
+        };
+        if !path.exists() {
+            return SymbolRefreshOutcome::Failed {
+                error: format!(
+                    "Project path for '{alias}' does not exist: {}",
+                    path.display()
+                ),
+            };
+        }
+        let db_path = path.join(DB_DIR_NAME);
+        let Some(indexer) = self.symbol_registry.get(lang) else {
+            return SymbolRefreshOutcome::Failed {
+                error: format!("No symbol indexer registered for '{lang}'"),
+            };
+        };
+        if !indexer.applies_to(&path) {
+            return SymbolRefreshOutcome::NotApplicable {
+                hint: indexer.applicability_hint().to_string(),
+            };
+        }
+
+        // Fresh check — meta and git reads are blocking, off the runtime.
+        // The closure owns a registry clone: `Registry::get` returns a
+        // borrowed `&dyn SymbolIndexer`, and `spawn_blocking` demands
+        // 'static.
+        let (head, indexed, has_idx) = {
+            let reg = self.symbol_registry.clone();
+            let l = lang.to_string();
+            let p = path.clone();
+            let d = db_path.clone();
+            tokio::task::spawn_blocking(move || match reg.get(&l) {
+                Some(ix) => (
+                    crate::symbols::current_git_head(&p),
+                    ix.index_head_sha(&d),
+                    ix.has_index(&d),
+                ),
+                None => (None, None, false),
+            })
+            .await
+            .unwrap_or((None, None, false))
+        };
+        if has_idx && indexed.is_some() && indexed == head {
+            if let Some(sha) = indexed {
+                return SymbolRefreshOutcome::Fresh {
+                    index_head_sha: sha,
+                };
+            }
+        }
+        if !indexer.is_available() {
+            return SymbolRefreshOutcome::HelperMissing {
+                hint: indexer.applicability_hint().to_string(),
+            };
+        }
+        if self.symbol_rebuild_running(alias, lang) {
+            return SymbolRefreshOutcome::Busy;
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let st = Arc::clone(self);
+        let a = alias.to_string();
+        let l = lang.to_string();
+        let p = path.clone();
+        let d = db_path.clone();
+        tokio::spawn(async move {
+            trigger_symbol_rebuild(&a, &p, &d, &st, &l).await;
+            let _ = tx.send(());
+        });
+        let started = std::time::Instant::now();
+        let wait = async {
+            let _ = rx.await;
+        };
+        if timeout_secs == 0 {
+            wait.await;
+        } else if tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), wait)
+            .await
+            .is_err()
+        {
+            return SymbolRefreshOutcome::TimedOut { timeout_secs };
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        // The pass is fire-and-forget by design; the truth lives in the
+        // index. Success means the recorded sha now equals HEAD — anything
+        // else is a failed/skipped pass and says so instead of posing as a
+        // refresh.
+        let (new_sha, warnings) = {
+            let reg = self.symbol_registry.clone();
+            let l = lang.to_string();
+            let d = db_path.clone();
+            tokio::task::spawn_blocking(move || match reg.get(&l) {
+                Some(ix) => (ix.index_head_sha(&d), ix.index_warnings(&d)),
+                None => (None, Vec::new()),
+            })
+            .await
+            .unwrap_or((None, Vec::new()))
+        };
+        match (new_sha, head) {
+            (Some(sha), Some(head)) if sha == head => SymbolRefreshOutcome::Rebuilt {
+                index_head_sha: sha,
+                duration_ms,
+                warnings,
+            },
+            (Some(sha), head) => SymbolRefreshOutcome::Failed {
+                error: format!(
+                    "rebuild finished but the index is at '{sha}', HEAD is {} — the helper \
+                     likely failed; see serve logs",
+                    head.as_deref().unwrap_or("<unknown>")
+                ),
+            },
+            (None, _) => SymbolRefreshOutcome::Failed {
+                error: "rebuild finished but recorded no head sha — see serve logs".to_string(),
+            },
+        }
     }
 
     /// Generic per-language rebuild gate. C# keeps its dedicated evaluator
@@ -6805,10 +6945,11 @@ async fn maybe_rebuild_symbols(
 ) {
     let langs = state.symbol_registry.installed_languages();
     for lang in langs {
-        // The only non-force caller is the add-repo registration task — a
-        // side effect, not explicit demand. On-demand backends never get an
-        // automatic full pass here, same rule the phase-2 gate applies
-        // (todo #339); `force` (the explicit reindex tail) stays ungated.
+        // Non-force callers (add-repo registration, plain reindex without
+        // `?symbols=true`) are side effects, not explicit demand. On-demand
+        // backends never get an automatic full pass here, same rule the
+        // phase-2 gate applies (todo #339); `force` (the explicit reindex
+        // tail) stays ungated.
         if !force
             && state
                 .symbol_registry
@@ -9736,6 +9877,15 @@ impl ServeHandle for ServeState {
 
     async fn heal_missing_symbol_index(self: Arc<Self>, alias: &str, lang: &str) {
         heal_missing_symbol_index(&self, alias, lang).await
+    }
+
+    async fn refresh_symbol_index(
+        self: Arc<Self>,
+        alias: &str,
+        lang: &str,
+        timeout_secs: u64,
+    ) -> SymbolRefreshOutcome {
+        ServeState::refresh_symbol_index(&self, alias, lang, timeout_secs).await
     }
 }
 

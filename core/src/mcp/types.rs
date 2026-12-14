@@ -218,6 +218,37 @@ pub struct FindImpactRequest {
     pub cwd: Option<String>,
 }
 
+/// Request for the `refresh_symbol_index` tool: bring one or every
+/// applicable language's symbol index up to date with the repo's current
+/// HEAD, blocking until done or the caller-given timeout.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct RefreshSymbolsRequest {
+    /// Restrict the refresh to one language (e.g. `"rust"`). Omitted = every
+    /// registered language whose entrypoint marker applies to the repo root.
+    #[serde(default)]
+    pub language: Option<String>,
+
+    /// Per-language wait budget in seconds; `0` waits indefinitely. Omitted
+    /// = `CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS` (default 900). On timeout
+    /// the rebuild keeps running in the background.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+
+    /// Route to a specific project (requires `codesearch serve`).
+    #[serde(default)]
+    pub project: Option<String>,
+
+    /// Route to all projects in a group (requires `codesearch serve`).
+    #[serde(default)]
+    pub group: Option<String>,
+
+    /// Absolute working directory of the agent's session (worktree-safe
+    /// scoping). With no `project`/`group` and no MCP roots, scopes to the
+    /// registered project whose `project_path` equals this directory.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // Internal parameter types (used by consolidated tools to dispatch to implementations)
 // ═══════════════════════════════════════════════════════════════════

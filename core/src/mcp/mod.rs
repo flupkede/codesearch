@@ -16,6 +16,7 @@ mod tests;
 
 pub mod serve_handle;
 pub use serve_handle::ServeHandle;
+pub use serve_handle::SymbolRefreshOutcome;
 pub mod status_snapshot;
 
 pub mod types;
@@ -244,6 +245,7 @@ mod helpers;
 mod instructions;
 mod literal_search;
 pub mod proxy;
+mod refresh_symbols;
 mod responses;
 mod search;
 mod status;
@@ -2404,6 +2406,7 @@ impl CodesearchService {
         router.merge(Self::explore_router());
         router.merge(Self::status_router());
         router.merge(Self::get_chunk_router());
+        router.merge(Self::refresh_symbols_router());
         router
     }
 }

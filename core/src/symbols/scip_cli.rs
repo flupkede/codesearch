@@ -798,6 +798,22 @@ impl SymbolIndexer for ScipCliIndexer {
         now.saturating_sub(ts)
     }
 
+    /// The git HEAD sha this index was built for, read back from the same
+    /// meta key the rebuild writes (`head_sha:<lang>`). Without this
+    /// override the trait default answers `None` for every Rust/Python
+    /// index — the stale label could never fire (caught by the stage-4
+    /// refresh tests, todo #339).
+    fn index_head_sha(&self, db_path: &Path) -> Option<String> {
+        let env = self.open_scip_env(db_path).ok()?;
+        let meta_db: Database<'static, Str, Str> =
+            open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME).ok()??;
+        let rtxn = env.read_txn().ok()?;
+        meta_db
+            .get(&rtxn, self.lang.meta_head_sha())
+            .ok()?
+            .map(str::to_string)
+    }
+
     fn has_index(&self, db_path: &Path) -> bool {
         let scip_dir = db_path.join("scip");
         if !scip_dir.exists() {

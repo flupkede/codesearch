@@ -408,7 +408,7 @@ fn find_impact_request() -> FindImpactRequest {
 }
 
 /// A service whose db is a valid-but-empty index at `<root>/.codesearch.db`.
-fn build_service() -> (CodesearchService, tempfile::TempDir) {
+pub(crate) fn build_service() -> (CodesearchService, tempfile::TempDir) {
     let root = tempfile::tempdir().expect("tempdir");
     let db = root.path().join(".codesearch.db");
     std::fs::create_dir_all(&db).expect("db dir");

@@ -962,7 +962,7 @@ impl CodesearchService {
 
 #[cfg(test)]
 #[path = "find_impact_tests.rs"]
-mod find_impact_tests;
+pub(crate) mod find_impact_tests;
 
 // `#[path]` is load-bearing: a plain `mod` from find_impact.rs would resolve
 // under src/mcp/find_impact/, and the file stays at src/mcp/.

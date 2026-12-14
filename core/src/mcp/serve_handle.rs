@@ -58,4 +58,42 @@ pub trait ServeHandle: Send + Sync {
     /// Fire-and-forget rebuild of a stale symbol index; `Arc<Self>` because
     /// the implementation spawns blocking work that must outlive the call.
     async fn heal_missing_symbol_index(self: Arc<Self>, alias: &str, lang: &str);
+
+    /// Blocking refresh of ONE language's symbol index to the repo's
+    /// current HEAD. A fresh index (stored sha == HEAD) is a no-op. On
+    /// timeout the rebuild keeps running detached — its in-flight slot
+    /// stays held, so an immediate retry reports `Busy` instead of
+    /// interleaving LMDB passes. `timeout_secs == 0` waits indefinitely.
+    async fn refresh_symbol_index(
+        self: Arc<Self>,
+        alias: &str,
+        lang: &str,
+        timeout_secs: u64,
+    ) -> SymbolRefreshOutcome;
+}
+
+/// One language's outcome of a `refresh_symbol_index` call, serialized
+/// verbatim into the tool answer — the caller reads `action` first.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SymbolRefreshOutcome {
+    /// Stored sha equals HEAD and an index exists — nothing ran.
+    Fresh { index_head_sha: String },
+    /// The rebuild ran to completion within the budget.
+    Rebuilt {
+        index_head_sha: String,
+        duration_ms: u64,
+        warnings: Vec<String>,
+    },
+    /// The budget elapsed; the rebuild keeps running in the background.
+    TimedOut { timeout_secs: u64 },
+    /// A rebuild for this (alias, language) is already running.
+    Busy,
+    /// The rebuild ran and did not bring the index to HEAD; the previous
+    /// index (if any) stays live.
+    Failed { error: String },
+    /// No helper for this language on this machine.
+    HelperMissing { hint: String },
+    /// The language's entrypoint marker is absent at this root.
+    NotApplicable { hint: String },
 }

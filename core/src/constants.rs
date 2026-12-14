@@ -1099,11 +1099,26 @@ pub fn scip_helper_timeout_secs() -> u64 {
     )
 }
 
-/// Source-file ceiling for the batch adapters (env-overridable).
+/// Batch-helper source-file ceiling for the batch adapters (env-overridable).
 pub fn scip_max_source_files() -> usize {
     env_resolved(
         SCIP_CLI_MAX_SOURCE_FILES_ENV,
         DEFAULT_SCIP_CLI_MAX_SOURCE_FILES,
+    )
+}
+
+/// Env override for the `refresh_symbol_index` tool's default wait budget.
+pub const SYMBOL_REFRESH_TIMEOUT_SECS_ENV: &str = "CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS";
+
+/// Default wait budget (seconds) for a `refresh_symbol_index` call, per
+/// language. Sized to one batch-helper budget; `0` waits indefinitely.
+pub const DEFAULT_SYMBOL_REFRESH_TIMEOUT_SECS: u64 = 900;
+
+/// Refresh-tool wait budget in seconds (env-overridable; `0` = no timeout).
+pub fn symbol_refresh_timeout_secs() -> u64 {
+    env_resolved(
+        SYMBOL_REFRESH_TIMEOUT_SECS_ENV,
+        DEFAULT_SYMBOL_REFRESH_TIMEOUT_SECS,
     )
 }
 

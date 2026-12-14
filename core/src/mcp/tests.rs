@@ -71,10 +71,10 @@ fn test_mcp_no_raw_stdout_calls() {
 // block the `#[tool_router]` macro does not scan is SILENTLY not registered.
 // This asserts on the exact router the service wires up (`merged_tool_router`,
 // the same expression both ctors and `#[tool_handler]` use) so every
-// extraction stage must keep the 6-tool surface intact.
+// extraction stage must keep the 7-tool surface intact.
 
 #[test]
-fn test_tool_registration_exposes_exactly_the_six_tools() {
+fn test_tool_registration_exposes_exactly_the_seven_tools() {
     let router = super::CodesearchService::merged_tool_router();
     let mut names: Vec<String> = router
         .list_all()
@@ -87,16 +87,22 @@ fn test_tool_registration_exposes_exactly_the_six_tools() {
         "find",
         "find_impact",
         "get_chunk",
+        "refresh_symbol_index",
         "search",
         "status",
     ];
     assert_eq!(
         names, expected,
-        "tools/list must expose exactly the consolidated 6-tool surface"
+        "tools/list must expose exactly the consolidated 7-tool surface"
     );
     // Issue #339: every tool is a read-only index query — the declared
     // readOnlyHint is what lets Claude Code plan mode auto-allow the call.
+    // Exception: refresh_symbol_index REBUILDS indexes (a minutes-long
+    // helper pass) — auto-allowing it in plan mode would be wrong.
     for tool in router.list_all() {
+        if tool.name == "refresh_symbol_index" {
+            continue;
+        }
         let read_only = tool
             .annotations
             .as_ref()
