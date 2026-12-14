@@ -19,7 +19,7 @@ use crate::cache::normalize_path_str;
 use crate::constants::{
     CSHARP_MAX_INCREMENTAL_GROUPS, DB_DIR_NAME, DEFAULT_FSW_DEBOUNCE_MS, FILE_META_DB_NAME,
     LANG_CSHARP, LANG_TYPESCRIPT, SCIP_BRANCH_DEBOUNCE_MAX_MS, SCIP_CSHARP_DEBOUNCE_MS,
-    SCIP_TYPESCRIPT_DEBOUNCE_MS,
+    SCIP_RUST_DEBOUNCE_MS, SCIP_TYPESCRIPT_DEBOUNCE_MS,
 };
 use crate::embed::{EmbeddingModel, EmbeddingServicePool};
 use crate::symbols::{RebuildScope, SymbolIndexer, SymbolIndexerRegistry};
@@ -188,6 +188,14 @@ enum SymbolRebuildTrigger {
     CSharpRestoreInput,
     /// Full TypeScript rebuild (single tsconfig).
     TypeScript,
+    /// Forward-to-resident flush for `.rs` changes (todo #339): no batch
+    /// rebuild exists for Rust — the flush updates a resident rust-analyzer
+    /// or records index staleness.
+    RustIncremental,
+    /// A Cargo.toml/Cargo.lock change: the workspace graph itself changed.
+    /// Evicts a resident server and records staleness, like the restore
+    /// input invalidates C# restore state.
+    RustReloadInput,
     /// Text-index only.
     None,
 }
@@ -199,9 +207,23 @@ fn classify_symbol_rebuild_event(path: &Path) -> SymbolRebuildTrigger {
         SymbolRebuildTrigger::CSharpRestoreInput
     } else if is_ts_extension(path) {
         SymbolRebuildTrigger::TypeScript
+    } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        SymbolRebuildTrigger::RustIncremental
+    } else if is_rust_reload_input(path) {
+        SymbolRebuildTrigger::RustReloadInput
     } else {
         SymbolRebuildTrigger::None
     }
+}
+
+/// Cargo.toml and Cargo.lock define the workspace graph a resident
+/// rust-analyzer loads; a change to either invalidates every live answer
+/// the way a restore input invalidates C# restore state.
+fn is_rust_reload_input(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml") | Some("Cargo.lock")
+    )
 }
 
 /// A git replacement (delete+create of one path) can split across two raw
@@ -234,6 +256,11 @@ fn requeue_recreated_removals(
     ts_last_event_time: &mut Option<std::time::Instant>,
     restore_inputs_changed: &mut bool,
     restore_input_last_event_time: &mut Option<std::time::Instant>,
+    rs_files_modified: &mut HashSet<PathBuf>,
+    rs_files_deleted: &mut HashSet<PathBuf>,
+    rs_last_event_time: &mut Option<std::time::Instant>,
+    rust_reload_inputs_changed: &mut bool,
+    rust_reload_last_event_time: &mut Option<std::time::Instant>,
 ) -> usize {
     let mut requeued = 0;
     for path in removed {
@@ -261,6 +288,15 @@ fn requeue_recreated_removals(
                 ts_files_deleted.remove(path);
                 ts_files_modified.insert(path.clone());
                 *ts_last_event_time = Some(now);
+            }
+            SymbolRebuildTrigger::RustIncremental => {
+                rs_files_deleted.remove(path);
+                rs_files_modified.insert(path.clone());
+                *rs_last_event_time = Some(now);
+            }
+            SymbolRebuildTrigger::RustReloadInput => {
+                *rust_reload_inputs_changed = true;
+                *rust_reload_last_event_time = Some(now);
             }
             SymbolRebuildTrigger::None => {}
         }
@@ -340,6 +376,9 @@ enum RebuildPass {
         cs_deleted: Vec<PathBuf>,
         ts_modified: Vec<PathBuf>,
         ts_deleted: Vec<PathBuf>,
+        rs_modified: Vec<PathBuf>,
+        rs_deleted: Vec<PathBuf>,
+        rs_reload: bool,
     },
 }
 
@@ -358,6 +397,11 @@ struct SymbolRebuildQueue {
     cs_deleted: HashSet<PathBuf>,
     ts_modified: HashSet<PathBuf>,
     ts_deleted: HashSet<PathBuf>,
+    rs_modified: HashSet<PathBuf>,
+    rs_deleted: HashSet<PathBuf>,
+    /// A Cargo.toml/Cargo.lock event: evict the resident rust-analyzer and
+    /// record staleness (no batch rebuild — see the Incremental arm).
+    rs_reload: bool,
     full: Option<PendingFullKind>,
     /// At most one runner task per repo. Mutated only under the queue lock
     /// (by [`Self::ensure_runner`] and the empty branch of
@@ -375,6 +419,15 @@ impl SymbolRebuildQueue {
     fn enqueue_typescript(&mut self, modified: Vec<PathBuf>, deleted: Vec<PathBuf>) {
         self.ts_modified.extend(modified);
         self.ts_deleted.extend(deleted);
+    }
+
+    fn enqueue_rust(&mut self, modified: Vec<PathBuf>, deleted: Vec<PathBuf>) {
+        self.rs_modified.extend(modified);
+        self.rs_deleted.extend(deleted);
+    }
+
+    fn enqueue_rust_reload(&mut self) {
+        self.rs_reload = true;
     }
 
     fn enqueue_full(&mut self, kind: PendingFullKind) {
@@ -401,7 +454,11 @@ impl SymbolRebuildQueue {
             // FULL absorbs pending C# incrementals. Only the branch full
             // re-derives TypeScript too; a restore full rebuilds C# only, so
             // clearing the TS sets here would silently drop them — they stay
-            // pending and the loop's next take_pass rebuilds them.
+            // pending and the loop's next take_pass rebuilds them. The Rust
+            // sets are flush-to-resident work, not batch-rebuild work: a
+            // batch FULL does not carry them (the resident update they
+            // describe is orthogonal to the on-disk index), so they stay
+            // pending like the restore-full's TS sets.
             self.cs_modified.clear();
             self.cs_deleted.clear();
             if kind == PendingFullKind::Branch {
@@ -416,6 +473,9 @@ impl SymbolRebuildQueue {
             && self.cs_deleted.is_empty()
             && self.ts_modified.is_empty()
             && self.ts_deleted.is_empty()
+            && self.rs_modified.is_empty()
+            && self.rs_deleted.is_empty()
+            && !self.rs_reload
         {
             self.runner_alive = false;
             return None;
@@ -425,6 +485,9 @@ impl SymbolRebuildQueue {
             cs_deleted: self.cs_deleted.drain().collect(),
             ts_modified: self.ts_modified.drain().collect(),
             ts_deleted: self.ts_deleted.drain().collect(),
+            rs_modified: self.rs_modified.drain().collect(),
+            rs_deleted: self.rs_deleted.drain().collect(),
+            rs_reload: std::mem::take(&mut self.rs_reload),
         })
     }
 
@@ -434,6 +497,9 @@ impl SymbolRebuildQueue {
             && self.cs_deleted.is_empty()
             && self.ts_modified.is_empty()
             && self.ts_deleted.is_empty()
+            && self.rs_modified.is_empty()
+            && self.rs_deleted.is_empty()
+            && !self.rs_reload
     }
 }
 
@@ -1828,6 +1894,9 @@ impl IndexManager {
                 cs_deleted,
                 ts_modified,
                 ts_deleted,
+                rs_modified,
+                rs_deleted,
+                rs_reload,
             } => {
                 // C# per-.csproj incremental (moved verbatim from the former
                 // per-flush task).
@@ -2075,6 +2144,21 @@ impl IndexManager {
                         }
                     }
                 }
+
+                // Rust flush-to-resident (todo #339): NO batch rebuild —
+                // Rust has no incremental batch and the on-demand policy
+                // keeps automatic batch work out of the watcher. Forward
+                // the buffered changes to a resident rust-analyzer
+                // (didChangeWatchedFiles) or record index staleness.
+                if !rs_modified.is_empty() || !rs_deleted.is_empty() || *rs_reload {
+                    crate::symbols::rust_lsp::watcher_flush(
+                        repo_path,
+                        db_path,
+                        rs_modified,
+                        rs_deleted,
+                        *rs_reload,
+                    );
+                }
             }
         }
     }
@@ -2296,6 +2380,19 @@ impl IndexManager {
             let mut ts_last_event_time: Option<std::time::Instant> = None;
             let ts_debounce = std::time::Duration::from_millis(SCIP_TYPESCRIPT_DEBOUNCE_MS);
 
+            // Symbol watcher leg for Rust (todo #339): .rs files and the
+            // workspace inputs (Cargo.toml/Cargo.lock) are buffered
+            // separately and flushed after SCIP_RUST_DEBOUNCE_MS of quiet
+            // time. The flush NEVER runs a batch rebuild — Rust has no
+            // incremental batch — it forwards to a resident rust-analyzer
+            // or records index staleness (see watcher_flush).
+            let mut rs_files_modified: HashSet<PathBuf> = HashSet::new();
+            let mut rs_files_deleted: HashSet<PathBuf> = HashSet::new();
+            let mut rs_last_event_time: Option<std::time::Instant> = None;
+            let rs_debounce = std::time::Duration::from_millis(SCIP_RUST_DEBOUNCE_MS);
+            let mut rust_reload_inputs_changed = false;
+            let mut rust_reload_last_event_time: Option<std::time::Instant> = None;
+
             // Git HEAD-move debounce: a detected move only records pending
             // state — the text refresh is NOT run inline (it once blocked
             // this loop for 10 minutes). `branch_first_move` feeds the
@@ -2441,6 +2538,15 @@ impl IndexManager {
                                         ts_files_modified.insert(p);
                                         ts_last_event_time = Some(now);
                                     }
+                                    SymbolRebuildTrigger::RustIncremental => {
+                                        rs_files_deleted.remove(&p);
+                                        rs_files_modified.insert(p);
+                                        rs_last_event_time = Some(now);
+                                    }
+                                    SymbolRebuildTrigger::RustReloadInput => {
+                                        rust_reload_inputs_changed = true;
+                                        rust_reload_last_event_time = Some(now);
+                                    }
                                     SymbolRebuildTrigger::None => {}
                                 }
                             }
@@ -2468,6 +2574,15 @@ impl IndexManager {
                                         ts_files_modified.remove(&p);
                                         ts_files_deleted.insert(p);
                                         ts_last_event_time = Some(now);
+                                    }
+                                    SymbolRebuildTrigger::RustIncremental => {
+                                        rs_files_modified.remove(&p);
+                                        rs_files_deleted.insert(p);
+                                        rs_last_event_time = Some(now);
+                                    }
+                                    SymbolRebuildTrigger::RustReloadInput => {
+                                        rust_reload_inputs_changed = true;
+                                        rust_reload_last_event_time = Some(now);
                                     }
                                     SymbolRebuildTrigger::None => {}
                                 }
@@ -2497,6 +2612,15 @@ impl IndexManager {
                                         ts_files_deleted.insert(old_p);
                                         ts_last_event_time = Some(now);
                                     }
+                                    SymbolRebuildTrigger::RustIncremental => {
+                                        rs_files_modified.remove(&old_p);
+                                        rs_files_deleted.insert(old_p);
+                                        rs_last_event_time = Some(now);
+                                    }
+                                    SymbolRebuildTrigger::RustReloadInput => {
+                                        rust_reload_inputs_changed = true;
+                                        rust_reload_last_event_time = Some(now);
+                                    }
                                     SymbolRebuildTrigger::None => {}
                                 }
                                 match classify_symbol_rebuild_event(&new_p) {
@@ -2513,6 +2637,15 @@ impl IndexManager {
                                         ts_files_deleted.remove(&new_p);
                                         ts_files_modified.insert(new_p);
                                         ts_last_event_time = Some(now);
+                                    }
+                                    SymbolRebuildTrigger::RustIncremental => {
+                                        rs_files_deleted.remove(&new_p);
+                                        rs_files_modified.insert(new_p);
+                                        rs_last_event_time = Some(now);
+                                    }
+                                    SymbolRebuildTrigger::RustReloadInput => {
+                                        rust_reload_inputs_changed = true;
+                                        rust_reload_last_event_time = Some(now);
                                     }
                                     SymbolRebuildTrigger::None => {}
                                 }
@@ -2585,6 +2718,11 @@ impl IndexManager {
                             &mut ts_last_event_time,
                             &mut restore_inputs_changed,
                             &mut restore_input_last_event_time,
+                            &mut rs_files_modified,
+                            &mut rs_files_deleted,
+                            &mut rs_last_event_time,
+                            &mut rust_reload_inputs_changed,
+                            &mut rust_reload_last_event_time,
                         )
                     };
                     if requeued > 0 {
@@ -2739,6 +2877,65 @@ impl IndexManager {
                     }
                 }
 
+                // Flush the Rust watcher debounce (todo #339): .rs changes
+                // and Cargo.toml/Cargo.lock reload inputs. Same quiet-gate
+                // shape as the C#/TS debounces; the flush forwards to a
+                // resident rust-analyzer or records staleness — never a
+                // batch rebuild (Rust has no incremental batch).
+                let has_rs_changes = !rs_files_modified.is_empty()
+                    || !rs_files_deleted.is_empty()
+                    || rust_reload_inputs_changed;
+                if has_rs_changes {
+                    if let Some(rs_last) = rs_last_event_time.or(rust_reload_last_event_time) {
+                        let elapsed = now.duration_since(rs_last);
+                        if elapsed >= rs_debounce {
+                            let modified_count = rs_files_modified.len();
+                            let deleted_count = rs_files_deleted.len();
+                            let rs_modified: Vec<PathBuf> = rs_files_modified.drain().collect();
+                            let rs_deleted: Vec<PathBuf> = rs_files_deleted.drain().collect();
+                            let rs_reload = rust_reload_inputs_changed;
+                            rust_reload_inputs_changed = false;
+                            rs_last_event_time = None;
+                            rust_reload_last_event_time = None;
+
+                            info!(
+                                "🔬 [{}] {} modified + {} deleted .rs file(s) (reload inputs: {}), \
+                                 forwarding to the resident rust-analyzer after {}s quiet",
+                                repo_label,
+                                modified_count,
+                                deleted_count,
+                                rs_reload,
+                                rs_debounce.as_secs()
+                            );
+
+                            // Same pending queue as the C#/TS paths — the
+                            // flush serializes with batch rebuilds on the
+                            // same LMDB env through the shared runner.
+                            let mut queue = symbol_rebuild_queue
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            queue.enqueue_rust(rs_modified, rs_deleted);
+                            if rs_reload {
+                                queue.enqueue_rust_reload();
+                            }
+                            if queue.ensure_runner() {
+                                drop(Self::spawn_symbol_rebuild_runner(
+                                    symbol_registry.clone(),
+                                    path.clone(),
+                                    db_path.clone(),
+                                    repo_label.clone(),
+                                    csharp_notifier.clone(),
+                                    indexing_cb.clone(),
+                                    cancel_token.clone(),
+                                    symbol_rebuild_guard.clone(),
+                                    symbol_rebuild_queue.clone(),
+                                ));
+                            }
+                            drop(queue);
+                        }
+                    }
+                }
+
                 // Flush the Git HEAD-move debounce: refresh the text index
                 // DETACHED so this loop keeps polling (a big diff can run
                 // for many minutes), then queue the full symbol rebuild
@@ -2802,6 +2999,11 @@ impl IndexManager {
                     ts_files_modified.clear();
                     ts_files_deleted.clear();
                     ts_last_event_time = None;
+                    rs_files_modified.clear();
+                    rs_files_deleted.clear();
+                    rs_last_event_time = None;
+                    rust_reload_inputs_changed = false;
+                    rust_reload_last_event_time = None;
 
                     // A branch switch can change arbitrary source files, so
                     // the symbol index is now stale — but no incremental
@@ -3574,8 +3776,10 @@ mod tests {
             ("src/app.ts", TypeScript),
             ("src/app.tsx", TypeScript),
             ("src/app.mts", TypeScript),
+            ("src/main.rs", RustIncremental),
+            ("Cargo.toml", RustReloadInput),
+            ("Cargo.lock", RustReloadInput),
             ("README.md", None),
-            ("Cargo.toml", None),
             ("Directory.Packages.props.bak", None),
         ];
         for (path, expected) in cases {
@@ -3659,6 +3863,11 @@ mod tests {
         let mut ts_last_event_time = None;
         let mut restore_inputs_changed = false;
         let mut restore_input_last_event_time = None;
+        let mut rs_modified = HashSet::new();
+        let mut rs_deleted = HashSet::new();
+        let mut rs_last_event_time = None;
+        let mut rust_reload_inputs_changed = false;
+        let mut rust_reload_last_event_time = None;
 
         let now = std::time::Instant::now();
         let requeued = requeue_recreated_removals(
@@ -3675,6 +3884,11 @@ mod tests {
             &mut ts_last_event_time,
             &mut restore_inputs_changed,
             &mut restore_input_last_event_time,
+            &mut rs_modified,
+            &mut rs_deleted,
+            &mut rs_last_event_time,
+            &mut rust_reload_inputs_changed,
+            &mut rust_reload_last_event_time,
         );
 
         assert_eq!(requeued, 1);
@@ -3716,6 +3930,11 @@ mod tests {
         let mut ts_last_event_time = None;
         let mut restore_inputs_changed = false;
         let mut restore_input_last_event_time = None;
+        let mut rs_modified = HashSet::new();
+        let mut rs_deleted = HashSet::new();
+        let mut rs_last_event_time = None;
+        let mut rust_reload_inputs_changed = false;
+        let mut rust_reload_last_event_time = None;
 
         let now = std::time::Instant::now();
         let requeued = requeue_recreated_removals(
@@ -3732,6 +3951,11 @@ mod tests {
             &mut ts_last_event_time,
             &mut restore_inputs_changed,
             &mut restore_input_last_event_time,
+            &mut rs_modified,
+            &mut rs_deleted,
+            &mut rs_last_event_time,
+            &mut rust_reload_inputs_changed,
+            &mut rust_reload_last_event_time,
         );
 
         assert_eq!(requeued, 2);
@@ -3777,6 +4001,11 @@ mod tests {
         let mut ts_last_event_time = None;
         let mut restore_inputs_changed = false;
         let mut restore_input_last_event_time = None;
+        let mut rs_modified = HashSet::new();
+        let mut rs_deleted = HashSet::new();
+        let mut rs_last_event_time = None;
+        let mut rust_reload_inputs_changed = false;
+        let mut rust_reload_last_event_time = None;
 
         let now = std::time::Instant::now();
         let requeued = requeue_recreated_removals(
@@ -3793,6 +4022,11 @@ mod tests {
             &mut ts_last_event_time,
             &mut restore_inputs_changed,
             &mut restore_input_last_event_time,
+            &mut rs_modified,
+            &mut rs_deleted,
+            &mut rs_last_event_time,
+            &mut rust_reload_inputs_changed,
+            &mut rust_reload_last_event_time,
         );
 
         assert_eq!(requeued, 1);
@@ -5167,6 +5401,7 @@ mod tests {
             cs_deleted,
             ts_modified,
             ts_deleted,
+            ..
         }) = q.take_pass()
         else {
             panic!("a queued pass must be waiting");
@@ -5264,10 +5499,46 @@ mod tests {
                 cs_deleted: vec![],
                 ts_modified: vec![PathBuf::from("a.ts")],
                 ts_deleted: vec![PathBuf::from("b.ts")],
+                rs_modified: vec![],
+                rs_deleted: vec![],
+                rs_reload: false,
             }),
             "the next pass must rebuild the still-pending TS sets"
         );
         assert_eq!(q.take_pass(), None, "queue drained after the TS pass");
+
+        // A batch FULL must not absorb the Rust sets either — they are
+        // flush-to-resident work, orthogonal to the on-disk index the full
+        // rebuild rewrites. Clearing them here would silently drop buffered
+        // .rs changes (the divergence from the cs clears above, which ARE
+        // correct for a batch rebuild).
+        let mut q = SymbolRebuildQueue::default();
+        q.enqueue_rust(vec![PathBuf::from("a.rs")], vec![PathBuf::from("b.rs")]);
+        q.enqueue_rust_reload();
+        q.enqueue_full(PendingFullKind::CSharpRestore);
+        assert_eq!(
+            q.take_pass(),
+            Some(RebuildPass::Full { branch: false }),
+            "the restore full still runs before the queued Rust flush"
+        );
+        assert!(
+            !q.is_empty(),
+            "the restore full must leave the Rust sets pending"
+        );
+        assert_eq!(
+            q.take_pass(),
+            Some(RebuildPass::Incremental {
+                cs_modified: vec![],
+                cs_deleted: vec![],
+                ts_modified: vec![],
+                ts_deleted: vec![],
+                rs_modified: vec![PathBuf::from("a.rs")],
+                rs_deleted: vec![PathBuf::from("b.rs")],
+                rs_reload: true,
+            }),
+            "the next pass must carry the still-pending Rust flush"
+        );
+        assert_eq!(q.take_pass(), None, "queue drained after the Rust pass");
 
         // A branch full re-derives both languages, so it absorbs TS sets too.
         let mut q = SymbolRebuildQueue::default();

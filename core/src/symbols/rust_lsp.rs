@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 use super::resident::{
     env_resolved, ClientLike, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool,
 };
+use crate::lmdb_registry::open_named_db;
 use crate::symbols::SymbolReference;
+use heed::types::Str;
 
 /// Poll interval while waiting for the server to report quiescent.
 const QUIESCENT_POLL: Duration = Duration::from_millis(250);
@@ -584,6 +586,16 @@ pub(crate) static RUST_WORKSPACE_POOL: std::sync::LazyLock<WorkspacePool> =
         )
     });
 
+/// The Rust resident layer's kill switch: only an exact `0` turns it off
+/// (the `prewarm_enabled` convention — `bool::from_str` rejects `0`, so
+/// `env_resolved` cannot carry this knob).
+fn rust_resident_enabled() -> bool {
+    match std::env::var(crate::constants::SCIP_RUST_RESIDENT_ENV) {
+        Ok(raw) => raw != "0",
+        Err(_) => crate::constants::DEFAULT_SCIP_RUST_RESIDENT,
+    }
+}
+
 /// Kick a background resident load for `workspace` — the lazy-spawn leg of
 /// the Rust query path. Fire-and-forget: the caller's query answers from
 /// the stored index immediately, later queries hit the live server. The
@@ -592,10 +604,7 @@ pub(crate) static RUST_WORKSPACE_POOL: std::sync::LazyLock<WorkspacePool> =
 /// `CODESEARCH_SCIP_RUST_RESIDENT` (default on) so tests and exotic
 /// deployments can switch the whole resident layer off.
 pub(crate) fn maybe_spawn_resident(workspace: &Path, helper: &Path) {
-    if !env_resolved(
-        crate::constants::SCIP_RUST_RESIDENT_ENV,
-        crate::constants::DEFAULT_SCIP_RUST_RESIDENT,
-    ) {
+    if !rust_resident_enabled() {
         return;
     }
     let pool = &RUST_WORKSPACE_POOL;
@@ -615,6 +624,135 @@ pub(crate) fn maybe_spawn_resident(workspace: &Path, helper: &Path) {
             workspace.display()
         );
     }
+}
+
+/// Caller-facing warning recorded in the index meta when `.rs` changes
+/// could not be forwarded to a resident server: the stored batch index no
+/// longer reflects the working tree. The next successful batch rebuild
+/// rewrites the whole warnings array (clearing this); a forwarded flush
+/// clears it too — the live server is current again.
+pub const RUST_WATCHER_STALE_WARNING: &str =
+    "working tree changed while no resident rust-analyzer was loaded — \
+     index may lag uncommitted changes; run `codesearch index reindex --symbols` \
+     to refresh";
+
+/// The watcher leg (todo #339 Part 3): forward buffered `.rs` changes to a
+/// resident rust-analyzer, or record index staleness when none is loaded.
+/// NEVER runs a batch rebuild — Rust has no incremental batch, and the
+/// on-demand policy keeps automatic batch work out of the watcher (the
+/// stage-2 gate); the batch path stays the explicit refresh/reindex
+/// commands.
+///
+/// `reload` (a Cargo.toml/Cargo.lock event) means the workspace graph
+/// itself changed: a resident server is evicted (its answers would come
+/// from a stale crate graph) and the staleness is recorded the same way.
+pub fn watcher_flush(
+    repo_path: &Path,
+    db_path: &Path,
+    changed: &[PathBuf],
+    deleted: &[PathBuf],
+    reload: bool,
+) {
+    // Layer switched off: the user opted out of resident mode entirely, so
+    // no flush bookkeeping — staleness stays surfaced by the head-sha
+    // drift check instead of a warning on every edit.
+    if !rust_resident_enabled() {
+        return;
+    }
+    // Only meaningful for a Rust repo; other languages' watchers must not
+    // touch the Rust meta.
+    if !super::scip_cli::rust_applies_to(repo_path) {
+        return;
+    }
+    let outcome = if reload {
+        // Workspace structure changed — a resident's crate graph is stale
+        // by definition.
+        RUST_WORKSPACE_POOL.evict(repo_path);
+        Err(anyhow!("workspace inputs changed (Cargo.toml/Cargo.lock)"))
+    } else {
+        RUST_WORKSPACE_POOL.update(
+            repo_path,
+            changed,
+            deleted,
+            Duration::from_secs(crate::constants::SCIP_RESIDENT_UPDATE_TIMEOUT_SECS),
+        )
+    };
+    match outcome {
+        Ok(UpdateOutcome::Applied(_)) => {
+            // The resident now reflects the working tree; a previous
+            // staleness note no longer describes the merged answers.
+            set_rust_index_warning(db_path, None);
+            tracing::debug!(
+                "forwarded {} change(s) to the resident rust-analyzer",
+                changed.len() + deleted.len()
+            );
+        }
+        Ok(UpdateOutcome::NotResident) => {
+            set_rust_index_warning(db_path, Some(RUST_WATCHER_STALE_WARNING));
+        }
+        Ok(UpdateOutcome::NeedsReload(reason)) => {
+            // Stale workspace graph: evict so the next query respawns
+            // fresh, and keep the staleness honest.
+            RUST_WORKSPACE_POOL.evict(repo_path);
+            set_rust_index_warning(
+                db_path,
+                Some(&format!(
+                    "{RUST_WATCHER_STALE_WARNING} (last flush: {reason})"
+                )),
+            );
+            tracing::warn!("rust watcher flush fell back to staleness: {reason}");
+        }
+        Err(reason) => {
+            // Dead server: evict so the next query respawns fresh, and
+            // keep the staleness honest.
+            RUST_WORKSPACE_POOL.evict(repo_path);
+            set_rust_index_warning(
+                db_path,
+                Some(&format!(
+                    "{RUST_WATCHER_STALE_WARNING} (last flush: {reason:#})"
+                )),
+            );
+            tracing::warn!("rust watcher flush fell back to staleness: {reason:#}");
+        }
+    }
+}
+
+/// Set or clear the Rust per-index warning in the shared meta. Read-
+/// modify-write on the JSON array so a burst of flushes cannot stack
+/// duplicates; `None` clears. Best-effort: a warning that cannot be
+/// persisted must not fail the flush that produced it.
+fn set_rust_index_warning(db_path: &Path, warning: Option<&str>) {
+    let Ok(env) = crate::symbols::get_shared_scip_env(db_path) else {
+        return;
+    };
+    let Ok(Some(meta_db)) = open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME)
+    else {
+        return;
+    };
+    let Ok(mut wtxn) = env.write_txn() else {
+        return;
+    };
+    let key = crate::constants::SCIP_RUST_INDEX_WARNINGS_KEY;
+    if let Some(text) = warning {
+        let mut list: Vec<String> = meta_db
+            .get(&wtxn, key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let text = text.to_string();
+        if !list.contains(&text) {
+            list.push(text);
+        }
+        if let Ok(json) = serde_json::to_string(&list) {
+            let _ = meta_db.put(&mut wtxn, key, json.as_str());
+        }
+    } else {
+        // Clearing: an EMPTY array, not a delete — the rebuild always
+        // writes the key, and readers treat absence and [] alike.
+        let _ = meta_db.put(&mut wtxn, key, "[]");
+    }
+    let _ = wtxn.commit();
 }
 
 #[cfg(test)]

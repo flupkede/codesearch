@@ -1017,6 +1017,12 @@ fn count_source_files(repo_path: &Path, extensions: &[&str]) -> usize {
     count
 }
 
+/// Whether `repo_path` is a Rust workspace — the watcher flush's gate.
+/// Free fn because `Lang` itself is private.
+pub fn rust_applies_to(repo_path: &Path) -> bool {
+    Lang::Rust.applies_to(repo_path)
+}
+
 /// Union of the live (working-tree) and stored (indexed-commit) reference
 /// sets, deduped on `(file, start, end, kind)` with separators normalized
 /// — the live server and the batch helper disagree on path separators.

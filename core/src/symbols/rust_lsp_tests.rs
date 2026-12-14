@@ -94,6 +94,38 @@ fn connected_client_with(report_quiescent: bool) -> RustAnalyzerClient {
     client
 }
 
+/// Client wired to a socket whose server side the TEST drives directly —
+/// a background thread accepts and hands the server-side stream back
+/// through a channel, then drains reads so test writes never block. For
+/// tests that need frame-exact control over what the "server" sends.
+fn connected_with_test_driven_server() -> (RustAnalyzerClient, std::net::TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<std::net::TcpStream>();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        // Signal the server side first, then drain: frames the test writes
+        // before draining starts are still buffered by the kernel.
+        let _ = tx.send(stream);
+        while read_frame(&mut reader).is_some() {}
+    });
+    // Connect BEFORE waiting on the channel: accept() blocks until a
+    // connection arrives, and the kernel backlog holds it between connect
+    // and accept, so this order cannot deadlock.
+    let client_side = std::net::TcpStream::connect(addr).unwrap();
+    let server_side = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("mock server accepts");
+    let read_half = Box::new(client_side.try_clone().unwrap());
+    let write_half = Box::new(client_side);
+    // No initialize() here: the test drives every server frame itself,
+    // including the quiescent flag the query path waits on.
+    let client =
+        RustAnalyzerClient::over(read_half, write_half, None, 0, PathBuf::from(r"C:\repo"));
+    (client, server_side)
+}
+
 #[test]
 fn framing_roundtrip() {
     let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "x"});
@@ -170,5 +202,75 @@ fn find_refs_at_gives_up_when_indexing_never_finishes() {
         err.to_string().contains("still indexing after 1s"),
         "got: {err:#}"
     );
+    client.kill();
+}
+
+/// A server→client REQUEST (method + id) colliding with the pending
+/// request's id must never be delivered as the answer: the real response
+/// that follows is. Regression pin for the reader's method-bearing skip —
+/// without it the bogus frame answers with Null and the query reads as an
+/// empty-but-complete reference set.
+#[test]
+fn server_request_with_colliding_id_is_not_delivered_as_a_response() {
+    let (client, mut server) = connected_with_test_driven_server();
+    // Quiescent so the query proceeds, then let the request arrive.
+    let _ = server.write_all(&frame(&json!({
+        "jsonrpc": "2.0",
+        "method": "experimental/serverStatus",
+        "params": { "quiescent": true }
+    })));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // The client's first request carries id 1 (initialize was skipped, so
+    // the counter starts fresh). A spec-legal server request reusing id 1
+    // must be skipped; the real response behind it delivered.
+    let _ = server.write_all(&frame(&json!({
+        "jsonrpc": "2.0", "id": 1,
+        "method": "workspace/applyEdit",
+        "params": { "label": "bogus" }
+    })));
+    let _ = server.write_all(&frame(&json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": [{
+            "uri": "file:///C:/repo/src/lib.rs",
+            "range": { "start": { "line": 0, "character": 0 },
+                       "end": { "line": 0, "character": 3 } }
+        }]
+    })));
+    let refs = client
+        .find_refs_at(&PathBuf::from(r"C:\repo\src\lib.rs"), 0, 0)
+        .expect("the real response answers the pending request");
+    assert_eq!(refs.references.len(), 1, "got: {:?}", refs.references);
+    client.kill();
+}
+
+/// The quiescent flag must store BOTH directions: after `true` unblocked a
+/// query, a `false` (fresh re-indexing triggered by an update) must re-arm
+/// the wait. Regression pin for the one-directional `if q { store(true) }`.
+#[test]
+fn quiescent_flag_stores_false_after_true() {
+    use std::sync::atomic::Ordering;
+    let (client, mut server) = connected_with_test_driven_server();
+    let send_status = |server: &mut std::net::TcpStream, q: bool| {
+        let _ = server.write_all(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "experimental/serverStatus",
+            "params": { "quiescent": q }
+        })));
+    };
+    let wait_flag = |client: &RustAnalyzerClient, expected: bool| {
+        for _ in 0..40 {
+            if client.quiescent.load(Ordering::SeqCst) == expected {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("quiescent flag never reached {expected}");
+    };
+    send_status(&mut server, true);
+    wait_flag(&client, true);
+    send_status(&mut server, false);
+    wait_flag(&client, false);
+    send_status(&mut server, true);
+    wait_flag(&client, true);
     client.kill();
 }

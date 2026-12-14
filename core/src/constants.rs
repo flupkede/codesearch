@@ -1043,6 +1043,13 @@ pub const SCIP_TYPESCRIPT_INSTALL_STATE_KEY: &str = "install_state:typescript";
 /// spawning `scip-typescript` once per saved file during a burst of edits.
 pub const SCIP_TYPESCRIPT_DEBOUNCE_MS: u64 = 60_000; // 60 seconds
 
+/// Debounce window (ms) for the Rust file-watcher leg (todo #339 Part 3).
+/// Same quiet-gate shape as the C#/TS debounces; the flush forwards the
+/// buffered `.rs` changes to a resident rust-analyzer (`didChangeWatched
+/// Files`) or records index staleness when nothing is resident — it never
+/// runs a batch rebuild (Rust has no incremental batch).
+pub const SCIP_RUST_DEBOUNCE_MS: u64 = 60_000; // 60 seconds
+
 /// Language identifier for the Rust symbol indexer (`rust-analyzer scip`).
 pub const LANG_RUST: &str = "rust";
 

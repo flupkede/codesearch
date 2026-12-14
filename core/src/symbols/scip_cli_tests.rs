@@ -559,3 +559,62 @@ fn merge_live_and_stored_dedups_on_normalized_paths() {
     assert_eq!(merged[0].file.to_str().unwrap(), "src/lib.rs");
     assert_eq!(merged[1].file.to_str().unwrap(), r"vendor\x\y.rs");
 }
+
+/// The watcher flush with nothing resident records the staleness warning in
+/// the index meta, and `lookup_warnings` surfaces it — the honesty channel
+/// find_impact reads. A second flush must not stack a duplicate.
+#[test]
+#[serial_test::serial]
+fn watcher_flush_records_staleness_when_nothing_is_resident() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_RESIDENT_ENV, "1")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let db = root.join("db");
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+
+    crate::symbols::rust_lsp::watcher_flush(root, &db, &[root.join("src/lib.rs")], &[], false);
+    let indexer = ScipCliIndexer::rust();
+    let warnings = indexer.lookup_warnings(&db, "rust-analyzer cargo probe 0.1.0 probe().");
+    assert_eq!(warnings.len(), 1, "staleness recorded, got: {warnings:?}");
+    assert!(warnings[0].contains("no resident rust-analyzer"));
+
+    // A burst of flushes must not stack duplicates.
+    crate::symbols::rust_lsp::watcher_flush(root, &db, &[root.join("src/main.rs")], &[], false);
+    let warnings = indexer.lookup_warnings(&db, "rust-analyzer cargo probe 0.1.0 probe().");
+    assert_eq!(warnings.len(), 1, "deduped, got: {warnings:?}");
+}
+
+/// With the resident layer switched off the flush does nothing at all — a
+/// user who opted out must not get a staleness warning on every edit.
+#[test]
+#[serial_test::serial]
+fn watcher_flush_is_a_noop_when_the_resident_layer_is_off() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_RESIDENT_ENV, "0")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let db = root.join("db");
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+
+    crate::symbols::rust_lsp::watcher_flush(root, &db, &[root.join("src/lib.rs")], &[], false);
+    let warnings = ScipCliIndexer::rust().lookup_warnings(&db, "any");
+    assert!(warnings.is_empty(), "got: {warnings:?}");
+}
+
+/// A non-Rust repo never gets Rust meta written, even with the layer on.
+#[test]
+#[serial_test::serial]
+fn watcher_flush_ignores_non_rust_repos() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_RESIDENT_ENV, "1")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let db = root.join("db");
+    // Python markers only — not a Rust workspace.
+    std::fs::write(root.join("pyproject.toml"), "").unwrap();
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+
+    crate::symbols::rust_lsp::watcher_flush(root, &db, &[root.join("a.py")], &[], false);
+    let warnings = ScipCliIndexer::rust().lookup_warnings(&db, "any");
+    assert!(warnings.is_empty(), "got: {warnings:?}");
+}
