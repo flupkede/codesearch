@@ -2999,6 +2999,16 @@ impl IndexManager {
                     ts_files_modified.clear();
                     ts_files_deleted.clear();
                     ts_last_event_time = None;
+                    // Buffered .rs events are subsumed by the branch switch,
+                    // but a resident rust-analyzer must be TOLD the workspace
+                    // graph changed: enqueue a reload through the same queue
+                    // (the C# Branch full evicts its resident the same way).
+                    // The reload rides the next runner pass — a batch FULL
+                    // never absorbs the Rust sets — and watcher_flush's
+                    // reload arm evicts + records staleness. Silently
+                    // dropping the events here instead would let a loaded
+                    // server keep answering from the previous branch's tree
+                    // even after refresh_symbol_index.
                     rs_files_modified.clear();
                     rs_files_deleted.clear();
                     rs_last_event_time = None;
@@ -3017,6 +3027,7 @@ impl IndexManager {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     queue.enqueue_full(PendingFullKind::Branch);
+                    queue.enqueue_rust_reload();
                     if queue.ensure_runner() {
                         drop(Self::spawn_symbol_rebuild_runner(
                             symbol_registry.clone(),

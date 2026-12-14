@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::resident::{
-    env_resolved, ClientLike, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool,
-};
+use super::resident::{ClientLike, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool};
+use crate::constants::env_resolved;
 use crate::lmdb_registry::open_named_db;
 use crate::symbols::SymbolReference;
 use heed::types::Str;

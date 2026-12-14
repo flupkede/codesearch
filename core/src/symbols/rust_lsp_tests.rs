@@ -126,6 +126,59 @@ fn connected_with_test_driven_server() -> (RustAnalyzerClient, std::net::TcpStre
     (client, server_side)
 }
 
+/// Client wired to a mock server that ANSWERS the references request
+/// itself: on receiving `textDocument/references` it first sends a
+/// server→client REQUEST reusing that id, then the real response. The id
+/// is parsed from the received frame. Deterministic where the
+/// write-both-then-query shape was not: `request` registers its pending
+/// slot BEFORE sending, so anything the server writes after receiving the
+/// frame can never arrive to an empty pending map — the race that made
+/// the old variant time out under full-suite load.
+fn connected_with_responding_server() -> RustAnalyzerClient {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        // Quiescent immediately: the query path's wait ends as soon as the
+        // client's reader processes this.
+        let _ = writer.write_all(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "experimental/serverStatus",
+            "params": { "quiescent": true }
+        })));
+        while let Some(body) = read_frame(&mut reader) {
+            let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            if msg.get("method").and_then(Value::as_str) != Some("textDocument/references") {
+                continue;
+            }
+            let id = msg.get("id").cloned().unwrap_or(json!(1));
+            // A spec-legal server→client REQUEST colliding with the pending
+            // id, then the real answer behind it.
+            let _ = writer.write_all(&frame(&json!({
+                "jsonrpc": "2.0", "id": id,
+                "method": "workspace/applyEdit",
+                "params": { "label": "bogus" }
+            })));
+            let _ = writer.write_all(&frame(&json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": [{
+                    "uri": "file:///C:/repo/src/lib.rs",
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 3 } }
+                }]
+            })));
+        }
+    });
+    let client_side = std::net::TcpStream::connect(addr).unwrap();
+    let read_half = Box::new(client_side.try_clone().unwrap());
+    let write_half = Box::new(client_side);
+    RustAnalyzerClient::over(read_half, write_half, None, 0, PathBuf::from(r"C:\repo"))
+}
+
 #[test]
 fn framing_roundtrip() {
     let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "x"});
@@ -209,33 +262,12 @@ fn find_refs_at_gives_up_when_indexing_never_finishes() {
 /// request's id must never be delivered as the answer: the real response
 /// that follows is. Regression pin for the reader's method-bearing skip —
 /// without it the bogus frame answers with Null and the query reads as an
-/// empty-but-complete reference set.
+/// empty-but-complete reference set. The mock responds to the client's
+/// request (id parsed from it), so the collision + answer are written only
+/// once the pending slot exists — deterministic under any load.
 #[test]
 fn server_request_with_colliding_id_is_not_delivered_as_a_response() {
-    let (client, mut server) = connected_with_test_driven_server();
-    // Quiescent so the query proceeds, then let the request arrive.
-    let _ = server.write_all(&frame(&json!({
-        "jsonrpc": "2.0",
-        "method": "experimental/serverStatus",
-        "params": { "quiescent": true }
-    })));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    // The client's first request carries id 1 (initialize was skipped, so
-    // the counter starts fresh). A spec-legal server request reusing id 1
-    // must be skipped; the real response behind it delivered.
-    let _ = server.write_all(&frame(&json!({
-        "jsonrpc": "2.0", "id": 1,
-        "method": "workspace/applyEdit",
-        "params": { "label": "bogus" }
-    })));
-    let _ = server.write_all(&frame(&json!({
-        "jsonrpc": "2.0", "id": 1,
-        "result": [{
-            "uri": "file:///C:/repo/src/lib.rs",
-            "range": { "start": { "line": 0, "character": 0 },
-                       "end": { "line": 0, "character": 3 } }
-        }]
-    })));
+    let client = connected_with_responding_server();
     let refs = client
         .find_refs_at(&PathBuf::from(r"C:\repo\src\lib.rs"), 0, 0)
         .expect("the real response answers the pending request");

@@ -31,7 +31,7 @@ use crate::constants::{
     SCIP_SCHEME_RUST, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
 };
 use crate::lmdb_registry::{create_named_db, open_named_db, TrackedEnv};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use heed::types::{Bytes, Str};
 use heed::Database;
 
@@ -446,6 +446,38 @@ impl ScipCliIndexer {
         // The defpos path is repo-relative (scip relative_path, separators
         // as the helper wrote them); join is separator-tolerant on Windows.
         let anchor_abs = repo_root.join(&anchor.file);
+        // The anchor was written at batch rebuild; an edit that inserts or
+        // removes lines above the definition moves the text under the fixed
+        // position, and a resident query there would return ANOTHER
+        // symbol's references merged in as this one's callers. Verify the
+        // identifier at the anchor still matches the symbol's simple name
+        // before trusting the live half; on mismatch (or an unreadable
+        // file — fail closed) answer from the stored index behind the
+        // honesty warning, the same channel a failed resident uses.
+        let expected = super::scip_parse::extract_simple_name(canonical);
+        let verified =
+            match anchor_identifier_matches(&anchor_abs, anchor.line, anchor.col, &expected) {
+                Ok(true) => None,
+                Ok(false) => Some(format!(
+                    "definition anchor {}:{}:{} no longer holds '{expected}' — the tree moved \
+                 since the batch rebuild; answering from the stored index",
+                    anchor.file.display(),
+                    anchor.line,
+                    anchor.col
+                )),
+                Err(e) => Some(format!(
+                    "cannot verify the definition anchor at {}:{}:{} ({e:#}); answering from \
+                 the stored index",
+                    anchor.file.display(),
+                    anchor.line,
+                    anchor.col
+                )),
+            };
+        if let Some(warning) = verified {
+            tracing::warn!("{warning} (symbol '{canonical}')");
+            self.store_ref_warnings(db_path, canonical, &[warning]);
+            return Ok(stored);
+        }
 
         match super::rust_lsp::RUST_WORKSPACE_POOL.query_if_resident(&repo_root, |client| {
             client.find_refs_at(&anchor_abs, anchor.line, anchor.col)
@@ -494,6 +526,32 @@ impl ScipCliIndexer {
             let _ = wtxn.commit();
         }
     }
+}
+
+/// True when the identifier starting at `(line, col)` (0-based, the LSP
+/// encoding the defpos store keeps) in `file` is `expected`. A file that
+/// cannot be read fails closed: the tree state at the anchor is unknown,
+/// and the caller falls back to the stored index behind the honesty
+/// warning.
+fn anchor_identifier_matches(file: &Path, line: u32, col: u32, expected: &str) -> Result<bool> {
+    use std::io::BufRead;
+    let handle = std::fs::File::open(file).with_context(|| {
+        format!(
+            "failed to open {} to verify the definition anchor",
+            file.display()
+        )
+    })?;
+    let text_line = std::io::BufReader::new(handle)
+        .lines()
+        .nth(line as usize)
+        .ok_or_else(|| anyhow!("anchor line {} beyond end of {}", line, file.display()))?
+        .with_context(|| format!("failed to read line {} of {}", line, file.display()))?;
+    let ident: String = text_line
+        .chars()
+        .skip(col as usize)
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    Ok(ident == expected)
 }
 
 // ── SymbolIndexer impl ────────────────────────────────────────────
@@ -1038,18 +1096,22 @@ fn merge_live_and_stored(
     live: Vec<SymbolReference>,
     stored: Vec<SymbolReference>,
 ) -> Vec<SymbolReference> {
+    // Dedup on POSITION only: the live (LSP) side has a coarser kind
+    // vocabulary (definition/call) than the stored SCIP roles
+    // (definition/import/write/call/reference), so a kind in the key kept
+    // the same site twice — once per vocabulary. Stored entries go in
+    // first so a site the index knows keeps its true kind; only genuinely
+    // new working-tree sites carry the live kind.
     let key = |r: &SymbolReference| {
         (
             r.file.to_string_lossy().replace('\\', "/"),
             r.start_line,
             r.end_line,
-            r.kind.clone(),
         )
     };
-    let mut merged = live;
-    let mut seen: std::collections::HashSet<(String, u32, u32, String)> =
-        merged.iter().map(&key).collect();
-    for r in stored {
+    let mut merged = stored;
+    let mut seen: std::collections::HashSet<(String, u32, u32)> = merged.iter().map(&key).collect();
+    for r in live {
         if seen.insert(key(&r)) {
             merged.push(r);
         }

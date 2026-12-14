@@ -534,18 +534,29 @@ fn find_refs_passes_through_when_nothing_is_resident() {
 /// sides' unique entries, live first.
 #[test]
 fn merge_live_and_stored_dedups_on_normalized_paths() {
-    let live = vec![SymbolReference {
-        file: PathBuf::from("src/lib.rs"),
-        start_line: 10,
-        end_line: 10,
-        kind: "call".to_string(),
-    }];
+    let live = vec![
+        // Same site as a stored entry, separator variant: dropped — the
+        // stored entry keeps its true kind (the live vocabulary is coarser).
+        SymbolReference {
+            file: PathBuf::from("src/lib.rs"),
+            start_line: 10,
+            end_line: 10,
+            kind: "call".to_string(),
+        },
+        // A genuinely new working-tree site: kept with the live kind.
+        SymbolReference {
+            file: PathBuf::from("src/new.rs"),
+            start_line: 2,
+            end_line: 2,
+            kind: "call".to_string(),
+        },
+    ];
     let stored = vec![
         SymbolReference {
             file: PathBuf::from(r"src\lib.rs"),
             start_line: 10,
             end_line: 10,
-            kind: "call".to_string(),
+            kind: "import".to_string(),
         },
         SymbolReference {
             file: PathBuf::from(r"vendor\x\y.rs"),
@@ -555,9 +566,18 @@ fn merge_live_and_stored_dedups_on_normalized_paths() {
         },
     ];
     let merged = super::merge_live_and_stored(live, stored);
-    assert_eq!(merged.len(), 2, "separator variants dedup to one");
-    assert_eq!(merged[0].file.to_str().unwrap(), "src/lib.rs");
+    assert_eq!(
+        merged.len(),
+        3,
+        "separator variants dedup to one: {merged:?}"
+    );
+    assert_eq!(
+        merged[0].kind, "import",
+        "the stored entry wins the position collision with its true kind"
+    );
+    assert_eq!(merged[0].file.to_str().unwrap(), r"src\lib.rs");
     assert_eq!(merged[1].file.to_str().unwrap(), r"vendor\x\y.rs");
+    assert_eq!(merged[2].file.to_str().unwrap(), "src/new.rs");
 }
 
 /// The watcher flush with nothing resident records the staleness warning in
@@ -709,5 +729,63 @@ fn measure_rust_batch_rebuild() {
     println!(
         "MEASURE rust batch: wall={wall:?} symbols={} refs={} warnings={:?}",
         summary.symbols_indexed, summary.references_stored, summary.index_warnings
+    );
+}
+
+/// The defpos anchor is only valid while the text under it is still the
+/// definition: an edit that moved the line must NOT let a resident answer
+/// with ANOTHER symbol's references. A mismatching anchor (and an
+/// unreadable file) falls back to the stored index behind the per-symbol
+/// warning; a matching anchor proceeds to the pool (kill switch off here,
+/// so nothing is resident and the stored answer returns).
+#[test]
+#[serial_test::serial]
+fn merge_resident_refs_verifies_the_anchor_identifier_before_querying() {
+    let _off = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_RESIDENT_ENV, "0")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (add1, _add2, _mul) = populate_ambiguity_fixture(&db);
+    let indexer = ScipCliIndexer::rust();
+    let repo = db.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let stored = vec![SymbolReference {
+        file: PathBuf::from("src/lib.rs"),
+        start_line: 1,
+        end_line: 1,
+        kind: "definition".to_string(),
+    }];
+
+    // Matching anchor: the fixture pins add1 at (9, 6) 0-based — line 10
+    // holding `add` at col 6 verifies, the pool is off, the stored answer
+    // comes back with NO warning.
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      add(1);\n",
+    )
+    .unwrap();
+    let refs = indexer
+        .merge_resident_refs(&db, &add1, stored.clone())
+        .unwrap();
+    assert_eq!(refs.len(), 1);
+    assert!(
+        indexer.lookup_warnings(&db, &add1).is_empty(),
+        "a verified anchor must not warn: {:?}",
+        indexer.lookup_warnings(&db, &add1)
+    );
+
+    // The same position now holds a different identifier (the definition
+    // moved): the live half is refused, the stored answer stands, and the
+    // per-symbol warning names the drift.
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      mul(1);\n",
+    )
+    .unwrap();
+    let refs = indexer.merge_resident_refs(&db, &add1, stored).unwrap();
+    assert_eq!(refs.len(), 1);
+    let warnings = indexer.lookup_warnings(&db, &add1);
+    assert!(
+        warnings.iter().any(|w| w.contains("no longer holds 'add'")),
+        "got: {warnings:?}"
     );
 }

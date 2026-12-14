@@ -806,13 +806,6 @@ impl WorkspacePool {
     }
 }
 
-pub(crate) fn env_resolved<T: std::str::FromStr>(env: &str, default: T) -> T {
-    match std::env::var(env) {
-        Ok(raw) => raw.trim().parse().unwrap_or(default),
-        Err(_) => default,
-    }
-}
-
 /// Bound for [`WorkspacePool::update`]: the env override when it is a
 /// positive integer, else the default — a zero bound would evict on every
 /// rebuild.
@@ -832,15 +825,15 @@ pub static WORKSPACE_POOL: std::sync::LazyLock<WorkspacePool> = std::sync::LazyL
         Ok(Arc::new(ServeClient::spawn(helper, solution, heap_cap)?))
     });
     WorkspacePool::new(
-        env_resolved(
+        crate::constants::env_resolved(
             crate::constants::SCIP_MAX_RESIDENT_WORKSPACES_ENV,
             crate::constants::DEFAULT_SCIP_MAX_RESIDENT_WORKSPACES,
         ),
-        Duration::from_secs(env_resolved(
+        Duration::from_secs(crate::constants::env_resolved(
             crate::constants::SCIP_WORKSPACE_IDLE_SECS_ENV,
             crate::constants::DEFAULT_SCIP_WORKSPACE_IDLE_SECS,
         )),
-        env_resolved(
+        crate::constants::env_resolved(
             crate::constants::SCIP_WORKSPACE_HEAP_CAP_ENV,
             crate::constants::DEFAULT_SCIP_WORKSPACE_HEAP_CAP,
         ),
