@@ -6184,6 +6184,177 @@ async fn run_phase_2_symbols_skips_on_demand_languages() {
     );
 }
 
+// ── serve-mode refresh_symbol_index (stage 4, todo #339) ──────────────
+
+/// Git-init `repo` with an identity and one empty commit; returns HEAD.
+fn git_head(repo: &std::path::Path) -> String {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("git on PATH");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@example.test"]);
+    run(&["config", "user.name", "t"]);
+    run(&["commit", "--allow-empty", "-q", "-m", "init"]);
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .expect("git on PATH");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Mark the rust scip index as built at `sha` — the same meta keys the
+/// batch rebuild writes (head sha + rebuild ts), so `has_index` and the
+/// fresh check both see a complete index.
+fn mark_rust_indexed_at(db_path: &std::path::Path, sha: &str) {
+    let env = crate::symbols::get_shared_scip_env(db_path).expect("shared scip env");
+    let meta = crate::lmdb_registry::open_named_db::<heed::types::Str, heed::types::Str>(
+        &env,
+        crate::constants::SCIP_META_DB_NAME,
+    )
+    .expect("meta db open")
+    .expect("meta db");
+    let mut wtxn = env.write_txn().expect("wtxn");
+    meta.put(&mut wtxn, crate::constants::SCIP_RUST_HEAD_SHA_KEY, sha)
+        .expect("put sha");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_RUST_REBUILD_TIMESTAMP_KEY,
+        &now.to_string(),
+    )
+    .expect("put ts");
+    wtxn.commit().expect("commit");
+}
+
+/// The helper override pointing nowhere: if the fresh check regresses the
+/// answer degrades to helper_missing (fast) instead of running a real
+/// `rust-analyzer scip` for minutes.
+fn rust_helper_unavailable() -> crate::testing::EnvRestore {
+    crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        "Z:/nonexistent/scip-helper",
+    )])
+}
+
+/// An EXISTING helper script (so `is_available` passes) that sleeps ~5s
+/// and produces no scip output — every pass it serves fails at parse.
+fn dummy_rust_helper(root: &std::path::Path) -> crate::testing::EnvRestore {
+    #[cfg(windows)]
+    let helper = {
+        let script = root.join("rust-analyzer.cmd");
+        std::fs::write(&script, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n").unwrap();
+        script
+    };
+    #[cfg(not(windows))]
+    let helper = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join("rust-analyzer");
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        helper.to_string_lossy().as_ref(),
+    )])
+}
+
+/// Serve fresh no-op: stored sha == HEAD → Fresh, checked BEFORE helper
+/// availability — a current index needs no helper (and the unavailable
+/// override proves the check order: a regression fails fast, it does not
+/// silently start a real helper run).
+#[tokio::test]
+#[serial]
+async fn serve_refresh_fresh_noop_needs_no_helper() {
+    let (_tmp, repo_path, bare) = state_with_repo("refreshfresh");
+    std::fs::write(repo_path.join("Cargo.toml"), b"[package]\n").unwrap();
+    let sha = git_head(&repo_path);
+    mark_rust_indexed_at(&repo_path.join(DB_DIR_NAME), &sha);
+    let _env = rust_helper_unavailable();
+    let state = std::sync::Arc::new(bare);
+
+    let outcome = state.refresh_symbol_index("refreshfresh", "rust", 5).await;
+    let seen = match &outcome {
+        SymbolRefreshOutcome::Fresh { index_head_sha } => Some(index_head_sha.clone()),
+        other => panic!("expected Fresh, got {other:?}"),
+    };
+    assert_eq!(seen, Some(sha), "got: {outcome:?}");
+}
+
+/// Serve busy: the pre-spawn slot check answers Busy while a rebuild for
+/// the same (alias, language) is in flight. The dummy helper exists so
+/// availability passes — the Busy check sits AFTER it in the chain.
+#[tokio::test]
+#[serial]
+async fn serve_refresh_busy_while_slot_in_flight() {
+    let (_tmp, repo_path, bare) = state_with_repo("refreshbusy");
+    std::fs::write(repo_path.join("Cargo.toml"), b"[package]\n").unwrap();
+    let helper_root = tempfile::tempdir().unwrap();
+    let _env = dummy_rust_helper(helper_root.path());
+    let state = std::sync::Arc::new(bare);
+    assert!(
+        state.begin_symbol_rebuild("refreshbusy", "rust"),
+        "the fixture claims the slot"
+    );
+
+    let outcome = state.refresh_symbol_index("refreshbusy", "rust", 5).await;
+    assert!(
+        matches!(outcome, SymbolRefreshOutcome::Busy),
+        "got: {outcome:?}"
+    );
+}
+
+/// The concurrent-start race: the pre-spawn check cannot close the window
+/// between two refreshes that both pass it before either claims the slot —
+/// the loser's refused claim must surface as Busy, never as `failed`
+/// ("helper likely failed") over an untouched index. With a slow helper
+/// the winner times out (1s budget vs a ~5s helper), so the pair must be
+/// exactly {TimedOut, Busy}.
+#[tokio::test]
+#[serial]
+async fn serve_refresh_race_answers_busy_not_failed() {
+    let (_tmp, repo_path, bare) = state_with_repo("refreshrace");
+    std::fs::write(repo_path.join("Cargo.toml"), b"[package]\n").unwrap();
+    let helper_root = tempfile::tempdir().unwrap();
+    let _env = dummy_rust_helper(helper_root.path());
+    let state = std::sync::Arc::new(bare);
+
+    // UFCS: the inherent method takes `&Arc<Self>`; plain method syntax on
+    // `Arc<ServeState>` resolves to the ServeHandle trait method, which
+    // consumes the Arc by value and cannot be called twice.
+    let (a, b) = tokio::join!(
+        ServeState::refresh_symbol_index(&state, "refreshrace", "rust", 1),
+        ServeState::refresh_symbol_index(&state, "refreshrace", "rust", 1),
+    );
+    let kinds = [outcome_action(&a), outcome_action(&b)];
+    let mut sorted = kinds.to_vec();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        vec!["busy".to_string(), "timed_out".to_string()],
+        "one refresh must win the slot and time out, the loser must see \
+         the refused claim as busy — got {kinds:?}"
+    );
+}
+
+fn outcome_action(o: &SymbolRefreshOutcome) -> String {
+    let v = serde_json::to_value(o).expect("serialize");
+    v["action"].as_str().unwrap_or("<none>").to_string()
+}
+
 /// Two helper slots by default: the gate serialises per worktree root, so
 /// the second slot only serves a second worktree — it cannot run two
 /// compiles of one solution (card #291).

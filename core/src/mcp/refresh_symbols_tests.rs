@@ -234,63 +234,106 @@ async fn no_applicable_language_is_reported_not_silently_empty() {
 }
 
 /// The local-mode gate serializes: a second refresh for the same language
-/// queues behind the first instead of interleaving LMDB passes. Pinned via
-/// `refresh_local` directly — two concurrent calls, the second must not
-/// start its rebuild before the first releases the gate.
+/// queues behind the first instead of interleaving LMDB passes. The first
+/// helper BLOCKS on a release file while holding the gate, so "the second
+/// helper has not started" is observable as its marker staying absent —
+/// deleting the gate makes this test fail (both helpers would run at once).
 #[tokio::test]
 #[serial_test::serial]
 async fn local_refresh_gate_serializes_concurrent_rebuilds() {
     let (service, root) = build_service();
-    let sha = rust_git_repo(root.path());
+    std::fs::write(root.path().join("Cargo.toml"), b"[package]\n").expect("Cargo.toml");
     let db = root.path().join(".codesearch.db");
-    // Pre-mark the index STALE (built at an older sha) so both calls take
-    // the rebuild path; the unavailable helper makes each pass fail fast,
-    // which is enough to observe the ordering.
-    mark_indexed_at(&db, &"0".repeat(40));
-    let _env = helper_unavailable();
+    let helper_root = tempfile::tempdir().expect("helper dir");
+    let marker1 = helper_root.path().join("ran1");
+    let marker2 = helper_root.path().join("ran2");
+    let release = helper_root.path().join("release");
+    let m1 = marker1.to_string_lossy().replace('\\', "/");
+    let m2 = marker2.to_string_lossy().replace('\\', "/");
+    let rel = release.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let helper = {
+        let script = helper_root.path().join("rust-analyzer.cmd");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\nif exist \"{m1}\" goto second\r\n(echo ran) > \"{m1}\"\r\nset /a n=0\r\n:wait\r\nif exist \"{rel}\" exit /b 1\r\nif %n% GEQ 150 exit /b 1\r\nping -n 2 127.0.0.1 >nul\r\nset /a n=n+1\r\ngoto wait\r\n:second\r\n(echo ran) > \"{m2}\"\r\nexit /b 1\r\n"
+            ),
+        )
+        .expect("script");
+        script
+    };
+    #[cfg(not(windows))]
+    let helper = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = helper_root.path().join("rust-analyzer");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ -e '{m1}' ]; then echo ran > '{m2}'; exit 1; fi\necho ran > '{m1}'\nn=0\nwhile [ ! -e '{rel}' ] && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done\nexit 1\n"
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        helper.to_string_lossy().as_ref(),
+    )]);
     let registry = service.symbol_registry.clone();
     let root_path = root.path().to_path_buf();
     let db_path = db.clone();
 
     let first = {
         let registry = registry.clone();
+        let root_path = root_path.clone();
+        let db_path = db_path.clone();
         tokio::spawn(async move { refresh_local(registry, &root_path, &db_path, "rust", 0).await })
     };
-    // Give the first call the gate before starting the second.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Wait until the first helper actually started (it holds the gate).
+    let started = {
+        let mut ok = false;
+        for _ in 0..100 {
+            if marker1.exists() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        ok
+    };
+    assert!(started, "the first helper must start within 10s");
+
     let second_registry = service.symbol_registry.clone();
-    let second_root = root.path().to_path_buf();
-    let second_db = db.clone();
     let second = tokio::spawn(async move {
-        refresh_local(second_registry, &second_root, &second_db, "rust", 0).await
+        refresh_local(second_registry, &root_path, &db_path, "rust", 0).await
     });
+    // While the first holds the gate, the second must still be QUEUED: its
+    // helper has not run. This is the assertion a gate-less build fails.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !marker2.exists(),
+        "the second helper ran while the first still held the gate — \
+         LOCAL_REFRESH_GATE is not serializing"
+    );
+
+    // Release the first helper; both passes then run to their (failing)
+    // outcome and the second helper finally starts.
+    std::fs::write(&release, b"go").expect("release");
     let (a, b) = tokio::join!(first, second);
     let a = a.expect("join");
     let b = b.expect("join");
-    // With the helper unavailable both passes fail fast — the pin is that
-    // they RAN SERIALLY (the gate), observable as both reaching a terminal
-    // outcome without corruption; the sha stays at the pre-marked value.
     assert!(
-        matches!(
-            a,
-            SymbolRefreshOutcome::Failed { .. } | SymbolRefreshOutcome::HelperMissing { .. }
-        ),
-        "got: {a:?}"
+        matches!(a, SymbolRefreshOutcome::Failed { .. }),
+        "the dummy helper produces no scip output — got: {a:?}"
     );
     assert!(
-        matches!(
-            b,
-            SymbolRefreshOutcome::Failed { .. } | SymbolRefreshOutcome::HelperMissing { .. }
-        ),
+        matches!(b, SymbolRefreshOutcome::Failed { .. }),
         "got: {b:?}"
     );
-    let indexed = {
-        let ix = registry.get("rust").expect("rust indexer");
-        ix.index_head_sha(&db)
-    };
-    assert_eq!(
-        indexed.as_deref(),
-        Some("0".repeat(40).as_str()),
-        "HEAD is {sha}"
+    assert!(
+        marker2.exists(),
+        "the queued second helper must eventually run"
     );
 }

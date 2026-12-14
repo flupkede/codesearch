@@ -351,6 +351,12 @@ impl CodesearchService {
     /// language, the response reports it — fall back to `find` with `kind="usages"`
     /// (lexical) only then.
     ///
+    /// Precision limit (all backends): a SCIP index records what the language's
+    /// own analyzer can prove. References through untyped or dynamic code — duck
+    /// typing, `getattr`, monkeypatching, reflection — are incomplete by nature.
+    /// An empty result NEVER means "no callers"; treat zero references on a
+    /// symbol you suspect is used as UNKNOWN and cross-check with `find`.
+    ///
     /// Ambiguity contract: when several stored symbols match a name or a position
     /// (overloads, same-line definitions), the answer is a typed `{"ambiguous": true,
     /// "candidates": [...]}` envelope — the server never silently picks one. Re-call

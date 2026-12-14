@@ -476,7 +476,7 @@ In multi-repo mode: auto-routes when chunk_id is unique; returns candidates list
 
 ### `find_impact` — Symbol Reference Impact
 
-Find all call-sites and references to a symbol with file/line precision — the recommended tool for "who calls X?" / "what breaks if I rename X?". Powered by per-language SCIP semantic analysis; precision backends ship per language: **C#** (bundled `scip-csharp` helper) and **TypeScript** (via `npx scip-typescript`, resolved on the host on demand — no bundle shipped), more planned. When no backend is available for a language, `find_impact` reports it — fall back to `find kind="usages"` (lexical) only then.
+Find all call-sites and references to a symbol with file/line precision — the recommended tool for "who calls X?" / "what breaks if I rename X?". Powered by per-language SCIP semantic analysis; precision backends ship per language: **C#** (bundled `scip-csharp` helper), **TypeScript** (via `npx scip-typescript`, resolved on the host on demand — no bundle shipped), **Rust** (`rust-analyzer scip`) and **Python** (`scip-python`). C#/TS indexes refresh automatically (watcher-driven); Rust/Python are on-demand only — their indexes build via `refresh_symbol_index` (below) or an explicit reindex, because a full helper run costs tens of seconds to minutes. When no backend is available for a language, `find_impact` reports it — fall back to `find kind="usages"` (lexical) only then.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -500,11 +500,25 @@ A call that stays undecided returns a `retry_with` array: one entry per candidat
 
 > **Note:** SCIP precision requires the `-with-csharp` release variant (or a separately installed `scip-csharp` helper) for C#, and `npx` (with `scip-typescript`, fetched on first use) on the host's PATH for TypeScript. Without a backend for a language, `find_impact` returns a clear message — use `find kind="usages"` as the lexical fallback. See [C# Semantic Search](#c-semantic-search).
 
+> **Precision limit (all backends).** A SCIP index records what the language's own analyzer can prove. References through untyped or dynamic code — duck typing, `getattr`/`setattr`, monkeypatching, reflection, string-based dispatch — are incomplete by nature. An empty result therefore never means "no callers": it means "no provable callers in the current index". Treat zero references on a symbol you suspect is used as UNKNOWN, and cross-check with `find kind="usages"` before declaring code dead.
+
 **TypeScript dependency auto-install.** `scip-typescript` drives `tsc`, so a repo without installed dependencies can never build a symbol index. When a TS rebuild starts and `node_modules` is missing or older than the lockfile, the adapter runs the lockfile-matched install itself: `bun install --frozen-lockfile` (`bun.lock`/`bun.lockb`), `pnpm install --frozen-lockfile` (`pnpm-lock.yaml`), `npm ci` (`package-lock.json`). One attempt per rebuild — no retry loop; a failure leaves the previous index in place and surfaces as an index warning (`install-pending` while the install runs), never a hard error. Repos without a recognized lockfile are never auto-installed. Postinstall scripts run (no `--ignore-scripts`): esbuild-class packages need them to place their native binary, and without it `tsc` cannot run — treat the committed lockfile as the supply-chain boundary.
 
 **Selective TypeScript indexing.** A repo-root `tsconfig.scip.json` (machine-local; keep it out of version control in your own repos) overrides the root `tsconfig.json` for the SCIP run. `tsc` follows imports, so a narrow `include` still pulls the transitive closure of what you point it at.
 
 On a running `codesearch serve` the same lookup is available over plain REST — `POST /find-impact` with the identical request body, no MCP session required (same auth class as the other read-only REST endpoints).
+
+### `refresh_symbol_index` — Bring Symbol Indexes Up To Date
+
+Refresh one or every applicable language's symbol index of a project to its current git HEAD, blocking until done or a caller-given timeout. This is the explicit entry point for the on-demand backends (Rust, Python): their indexes never refresh automatically, so an agent that just pulled or switched branches calls this before trusting `find_impact` answers. C# and TypeScript ride the same call — the freshness check makes them a no-op unless a real refresh is due.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `language` | string | Optional; one language, or all applicable ones when omitted |
+| `timeout_secs` | int | Per-language wait budget; default 900, `0` waits indefinitely (`CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS` overrides the default) |
+| `project` / `group` | string | Multi-repo routing |
+
+Each language answers with a typed outcome: `fresh` (stored sha == HEAD — no helper ran), `rebuilt` (with the indexed HEAD sha, duration and any index warnings), `timed_out` (the rebuild keeps running in the background; a retry reports `busy` until the slot frees), `busy`, `failed`, `helper_missing` (with an install hint) or `not_applicable`. The answer is honest about partial work: a pass that finished but did not bring the index to HEAD reports `failed`, never `rebuilt`.
 
 ### `status` — Index Info
 
@@ -803,6 +817,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_FSW_TEXT_QUIET_MS` | File-watcher quiet window (ms) before a text re-embed batch runs (default: 5000) |
 | `CODESEARCH_STATUS_REFRESH_SECS` | Cadence (secs) of the background /status snapshot the TUI and agents poll (default: 2) |
 | `CODESEARCH_FIND_IMPACT_BUDGET_SECS` | Wall-clock budget for one `find_impact` call (default: 45) |
+| `CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS` | Default per-language wait budget for `refresh_symbol_index` (default: 900) |
 | `CODESEARCH_GREP_GUARD_WAIT_MS` | How long the grep-guard waits for an in-flight index rebuild to settle before answering (grep-guard hooks only) |
 | `CODESEARCH_MAX_INDEXING_SECS` | Upper bound on a single repo's indexing pass before it is marked failed (serve warmup) |
 | `CODESEARCH_IDLE_SUSPEND_SECS` | Cloud serve: idle window before the keep-warm task stops self-pinging and lets the host scale to zero (default: 7200) |

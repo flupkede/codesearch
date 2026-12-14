@@ -1943,27 +1943,37 @@ impl ServeState {
             return SymbolRefreshOutcome::Busy;
         }
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
         let st = Arc::clone(self);
         let a = alias.to_string();
         let l = lang.to_string();
         let p = path.clone();
         let d = db_path.clone();
         tokio::spawn(async move {
-            trigger_symbol_rebuild(&a, &p, &d, &st, &l).await;
-            let _ = tx.send(());
+            // The slot claim happens INSIDE trigger_symbol_rebuild, after
+            // this task starts — the pre-spawn `symbol_rebuild_running`
+            // check above cannot close the concurrent-start window. The
+            // bool closes it: a refused claim (the only skip reason left
+            // here — applicability was already checked) answers `busy`
+            // instead of misreading the untouched index as a failure.
+            let ran = trigger_symbol_rebuild(&a, &p, &d, &st, &l).await;
+            let _ = tx.send(ran);
         });
         let started = std::time::Instant::now();
-        let wait = async {
-            let _ = rx.await;
-        };
         if timeout_secs == 0 {
-            wait.await;
-        } else if tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), wait)
-            .await
-            .is_err()
-        {
-            return SymbolRefreshOutcome::TimedOut { timeout_secs };
+            if !rx.await.unwrap_or(true) {
+                return SymbolRefreshOutcome::Busy;
+            }
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+                // Elapsed: the caller abandons the WAIT; the pass keeps
+                // running detached holding the slot.
+                Err(_) => return SymbolRefreshOutcome::TimedOut { timeout_secs },
+                Ok(Ok(false)) => return SymbolRefreshOutcome::Busy,
+                // `true` or a dropped sender (task panicked): fall through —
+                // the verify below reports what the index actually says.
+                _ => {}
+            }
         }
         let duration_ms = started.elapsed().as_millis() as u64;
 
@@ -6729,13 +6739,19 @@ impl Drop for IndexingMarkerGuard {
 /// self-heal racing phase-2/reindex/watcher). Languages for one alias run
 /// sequentially at multi-language call sites (see `maybe_rebuild_symbols`) —
 /// the `IndexingOwner::Symbol` marker is not language-scoped.
+///
+/// Returns `false` when the rebuild was SKIPPED (not applicable, or the
+/// slot claim was refused — already in flight), `true` when a pass ran to
+/// its outcome. Fire-and-forget callers ignore it; the blocking refresh
+/// uses it to answer `busy` instead of misreading a skipped pass as a
+/// failed one.
 async fn trigger_symbol_rebuild(
     alias: &str,
     project_path: &Path,
     db_path: &Path,
     state: &Arc<ServeState>,
     lang: &str,
-) {
+) -> bool {
     let is_csharp = lang.eq_ignore_ascii_case(LANG_CSHARP);
     // Skip non-applicable repos BEFORE touching status — otherwise the TUI
     // would flip C#-indicator red on Rust/Python repos that simply have no
@@ -6758,7 +6774,7 @@ async fn trigger_symbol_rebuild(
         if is_csharp {
             state.csharp_index_status.remove(alias);
         }
-        return;
+        return false;
     }
 
     if !state.begin_symbol_rebuild(alias, lang) {
@@ -6767,7 +6783,7 @@ async fn trigger_symbol_rebuild(
             alias,
             lang
         );
-        return;
+        return false;
     }
 
     tracing::info!("🔬 symbol reindex triggered for '{}' ({})", alias, lang);
@@ -6925,6 +6941,7 @@ async fn trigger_symbol_rebuild(
         }
     }
     state.end_symbol_rebuild(alias, lang);
+    true
 }
 
 /// Evaluate every installed symbol language for `alias` and rebuild the ones
