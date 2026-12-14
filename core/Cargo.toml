@@ -114,7 +114,7 @@ tree-sitter-proto = "0.6"
 # Same crate sysinfo already pulls in (0.62); the DXGI feature set is added
 # here. Compile cost is Windows-only.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_JobObjects", "Win32_Security"] }
 
 [dev-dependencies]
 # federation's tests spin real axum echo/health servers

@@ -10,6 +10,7 @@
 pub mod csharp;
 pub(crate) mod helper_gate;
 pub mod resident;
+pub mod rust_lsp;
 pub mod scip_cli;
 pub mod scip_parse;
 pub mod scip_proto;

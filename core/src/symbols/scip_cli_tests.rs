@@ -402,7 +402,7 @@ fn rebuild_persists_definition_positions_from_a_real_scip() {
     let sym = "rust-analyzer cargo probe 0.1.0 probe().";
     let mut doc = Document::new();
     doc.relative_path = "src/lib.rs".to_string();
-    let mut occ = |range: Vec<i32>, roles: i32| {
+    let occ = |range: Vec<i32>, roles: i32| {
         let mut o = Occurrence::new();
         o.symbol = sym.to_string();
         o.range = range;
@@ -509,4 +509,53 @@ fn rebuild_kills_a_helper_that_overruns_the_wall_clock_budget() {
         err.to_string().contains("timed out after 1s"),
         "got: {err:#}"
     );
+}
+
+/// The query path with nothing resident and the resident layer switched
+/// off: the stored answer passes through untouched — no spawn attempt,
+/// no warning, no shape change. (With the layer ON the same query would
+/// kick a background load; tests keep it off for determinism.)
+#[test]
+#[serial_test::serial]
+fn find_refs_passes_through_when_nothing_is_resident() {
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_RESIDENT_ENV, "0")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let (_a1, _a2, mul) = populate_ambiguity_fixture(&db);
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &mul)
+        .expect("stored answer");
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].start_line, 1);
+    assert_eq!(refs[0].kind, "definition");
+}
+
+/// The live/stored union dedups on normalized separators and keeps both
+/// sides' unique entries, live first.
+#[test]
+fn merge_live_and_stored_dedups_on_normalized_paths() {
+    let live = vec![SymbolReference {
+        file: PathBuf::from("src/lib.rs"),
+        start_line: 10,
+        end_line: 10,
+        kind: "call".to_string(),
+    }];
+    let stored = vec![
+        SymbolReference {
+            file: PathBuf::from(r"src\lib.rs"),
+            start_line: 10,
+            end_line: 10,
+            kind: "call".to_string(),
+        },
+        SymbolReference {
+            file: PathBuf::from(r"vendor\x\y.rs"),
+            start_line: 3,
+            end_line: 3,
+            kind: "call".to_string(),
+        },
+    ];
+    let merged = super::merge_live_and_stored(live, stored);
+    assert_eq!(merged.len(), 2, "separator variants dedup to one");
+    assert_eq!(merged[0].file.to_str().unwrap(), "src/lib.rs");
+    assert_eq!(merged[1].file.to_str().unwrap(), r"vendor\x\y.rs");
 }

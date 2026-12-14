@@ -1307,6 +1307,38 @@ pub const SCIP_RESIDENT_UPDATE_TIMEOUT_SECS: u64 = 30;
 pub const SCIP_RESIDENT_UPDATE_TIMEOUT_SECS_ENV: &str =
     "CODESEARCH_SCIP_RESIDENT_UPDATE_TIMEOUT_SECS";
 
+// ── Rust resident workspace pool (todo #339 Part 3) ────────────────────
+
+/// Set to `0`/`false` to switch the whole Rust resident layer off: queries
+/// never kick a background rust-analyzer load and always answer from the
+/// stored batch index. Default on.
+pub const DEFAULT_SCIP_RUST_RESIDENT: bool = true;
+pub const SCIP_RUST_RESIDENT_ENV: &str = "CODESEARCH_SCIP_RUST_RESIDENT";
+
+/// Max resident rust-analyzer workspaces, separate from the C# pool so the
+/// two languages never evict each other's workspaces (same default of 2).
+pub const DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES: usize = 2;
+pub const SCIP_RUST_MAX_RESIDENT_WORKSPACES_ENV: &str = "CODESEARCH_SCIP_RUST_MAX_RESIDENT";
+
+/// Resident rust-analyzer workspaces idle longer than this are torn down by
+/// the same lazy reaping rule as the C# pool.
+pub const DEFAULT_SCIP_RUST_WORKSPACE_IDLE_SECS: u64 = 3600;
+pub const SCIP_RUST_WORKSPACE_IDLE_SECS_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSPACE_IDLE_SECS";
+
+/// Windows Job Object per-process memory commit limit for a resident
+/// rust-analyzer (bytes). rust-analyzer has no built-in memory flag; the Job
+/// Object turns a runaway workspace into an allocation failure (process
+/// dies → pool evicts → index labelled stale) instead of an OOM machine.
+/// Larger than the .NET 1.5 GiB cap: rust-analyzer holds full crate graphs.
+pub const DEFAULT_SCIP_RUST_WORKSPACE_HEAP_CAP: u64 = 4_294_967_296; // 4 GiB
+pub const SCIP_RUST_WORKSPACE_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSPACE_HEAP_CAP";
+
+/// How long a resident rust-analyzer reference query waits for the server
+/// to report quiescent (workspace indexing done) before falling back to the
+/// stored index labelled stale. Kept well under the find_impact budget.
+pub const DEFAULT_SCIP_RUST_INDEXING_TIMEOUT_SECS: u64 = 30;
+pub const SCIP_RUST_INDEXING_TIMEOUT_SECS_ENV: &str = "CODESEARCH_SCIP_RUST_INDEXING_TIMEOUT_SECS";
+
 /// Poll interval while a resident update waits for the solution's spawn lock.
 pub const SCIP_RESIDENT_UPDATE_LOCK_POLL_MS: u64 = 10;
 

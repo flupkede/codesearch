@@ -25,10 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::constants::{
     SCIP_DEF_POSITIONS_DB_NAME, SCIP_FILES_DB_NAME, SCIP_META_DB_NAME, SCIP_POSITION_DB_NAME,
     SCIP_PYTHON_HEAD_SHA_KEY, SCIP_PYTHON_HELPER_ENV, SCIP_PYTHON_INDEX_WARNINGS_KEY,
-    SCIP_PYTHON_REBUILD_TIMESTAMP_KEY, SCIP_PYTHON_SYMBOL_COUNT_KEY, SCIP_RUST_HEAD_SHA_KEY,
-    SCIP_RUST_HELPER_ENV, SCIP_RUST_INDEX_WARNINGS_KEY, SCIP_RUST_REBUILD_TIMESTAMP_KEY,
-    SCIP_RUST_SYMBOL_COUNT_KEY, SCIP_SCHEME_PYTHON, SCIP_SCHEME_RUST, SCIP_SIMPLE_NAMES_DB_NAME,
-    SCIP_SYMBOLS_DB_NAME,
+    SCIP_PYTHON_REBUILD_TIMESTAMP_KEY, SCIP_PYTHON_SYMBOL_COUNT_KEY, SCIP_REF_WARNINGS_DB_NAME,
+    SCIP_RUST_HEAD_SHA_KEY, SCIP_RUST_HELPER_ENV, SCIP_RUST_INDEX_WARNINGS_KEY,
+    SCIP_RUST_REBUILD_TIMESTAMP_KEY, SCIP_RUST_SYMBOL_COUNT_KEY, SCIP_SCHEME_PYTHON,
+    SCIP_SCHEME_RUST, SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SYMBOLS_DB_NAME,
 };
 use crate::lmdb_registry::{create_named_db, open_named_db, TrackedEnv};
 use anyhow::{Context, Result};
@@ -401,8 +401,6 @@ impl ScipCliIndexer {
     /// rust-analyzer client re-queries a live server at. `None` when the
     /// index predates the def-position store or the symbol has no
     /// definition occurrence.
-    // Consumed by the resident find-refs wiring (stage 6, todo #339 Part 3).
-    #[allow(dead_code)]
     pub(crate) fn definition_position(
         &self,
         db_path: &Path,
@@ -414,6 +412,89 @@ impl ScipCliIndexer {
         let rtxn = env.read_txn().ok()?;
         let bytes = defpos_db.get(&rtxn, canonical).ok()??;
         deserialize_def_position(bytes).ok()
+    }
+
+    /// Freshness layer over the stored batch index (Rust only): when a
+    /// resident rust-analyzer is ALREADY loaded for this repo, its answer
+    /// reflects the current working tree — union it with the stored refs.
+    /// Neither side alone is complete: the live server only covers loaded
+    /// workspace members, the batch index also covers vendored and foreign
+    /// crates. Never blocks on a spawn — a cold rust-analyzer load takes
+    /// minutes and no find_impact budget absorbs that; instead a resident
+    /// load is kicked off in the background (once, deduped by the pool)
+    /// and THIS query answers from the stored index.
+    ///
+    /// A resident that exists but fails to answer (still indexing past the
+    /// budget, dead pipe) leaves the stored answer behind a per-symbol
+    /// honesty warning — the same channel C# uses — because uncommitted
+    /// working-tree changes may not be reflected.
+    fn merge_resident_refs(
+        &self,
+        db_path: &Path,
+        canonical: &str,
+        stored: Vec<SymbolReference>,
+    ) -> Result<Vec<SymbolReference>> {
+        let Some(anchor) = self.definition_position(db_path, canonical) else {
+            return Ok(stored);
+        };
+        let Some(invocation) = self.detect_helper() else {
+            return Ok(stored);
+        };
+        let repo_root = db_path.parent().unwrap_or(db_path).to_path_buf();
+        let helper_path = match invocation {
+            HelperInvocation::Direct(path) => path,
+            HelperInvocation::OnPath => PathBuf::from(self.lang.helper_name()),
+        };
+        // The defpos path is repo-relative (scip relative_path, separators
+        // as the helper wrote them); join is separator-tolerant on Windows.
+        let anchor_abs = repo_root.join(&anchor.file);
+
+        match super::rust_lsp::RUST_WORKSPACE_POOL.query_if_resident(&repo_root, |client| {
+            client.find_refs_at(&anchor_abs, anchor.line, anchor.col)
+        }) {
+            Ok(Some(resident)) => {
+                let merged = merge_live_and_stored(resident.references, stored);
+                // A live answer IS the current tree: clear any fallback
+                // warning a previous query left behind.
+                self.store_ref_warnings(db_path, canonical, &resident.warnings);
+                Ok(merged)
+            }
+            Ok(None) => {
+                // Nothing resident: kick a background load so LATER queries
+                // get live answers — never inline, a cold load outruns
+                // every query budget. This query still answers from the
+                // stored index.
+                super::rust_lsp::maybe_spawn_resident(&repo_root, &helper_path);
+                Ok(stored)
+            }
+            Err(e) => {
+                let warning = format!(
+                    "resident rust-analyzer did not answer ({e:#}) — answering from the \
+                     stored index, which may lag uncommitted changes"
+                );
+                tracing::warn!("{warning} (symbol '{canonical}')");
+                self.store_ref_warnings(db_path, canonical, &[warning]);
+                Ok(stored)
+            }
+        }
+    }
+
+    /// Write (or, when empty, clear) the per-symbol resolution warnings in
+    /// the shared `scip_ref_warnings` db. Best-effort: a warning that
+    /// cannot be persisted must not fail the lookup that produced it.
+    fn store_ref_warnings(&self, db_path: &Path, canonical: &str, warnings: &[String]) {
+        let Ok(env) = self.open_scip_env(db_path) else {
+            return;
+        };
+        let Ok(Some(db)) = open_named_db::<Str, Bytes>(&env, SCIP_REF_WARNINGS_DB_NAME) else {
+            return;
+        };
+        let Ok(mut wtxn) = env.write_txn() else {
+            return;
+        };
+        if super::csharp::store_ref_warnings(&db, &mut wtxn, canonical, warnings).is_ok() {
+            let _ = wtxn.commit();
+        }
     }
 }
 
@@ -762,8 +843,9 @@ impl SymbolIndexer for ScipCliIndexer {
             Some(bytes) => super::scip_parse::deserialize_refs(bytes)?,
             None => return Ok(vec![]),
         };
+        drop(rtxn);
 
-        Ok(stored
+        let stored_refs: Vec<SymbolReference> = stored
             .into_iter()
             .map(|r| SymbolReference {
                 file: r.file,
@@ -771,10 +853,16 @@ impl SymbolIndexer for ScipCliIndexer {
                 end_line: r.end_line,
                 kind: r.kind,
             })
-            .collect())
+            .collect();
+
+        // Python stays batch-only: no resident backend exists for it.
+        if self.lang != Lang::Rust {
+            return Ok(stored_refs);
+        }
+        self.merge_resident_refs(db_path, canonical_key, stored_refs)
     }
 
-    fn lookup_warnings(&self, db_path: &Path, _canonical: &str) -> Vec<String> {
+    fn lookup_warnings(&self, db_path: &Path, canonical: &str) -> Vec<String> {
         // Plain LMDB read — never a helper invocation. The meta entry is
         // per-INDEX, not per-symbol (these helpers have no per-symbol
         // resolution), so every canonical key of this index reports the
@@ -782,6 +870,14 @@ impl SymbolIndexer for ScipCliIndexer {
         let Some(env) = self.open_scip_env(db_path).ok() else {
             return Vec::new();
         };
+        // Per-symbol warnings first: the resident merge writes a fallback
+        // warning there when the live answer failed (Rust only — the C#
+        // adapter owns the same db for its cache). Empty → the per-index
+        // warnings below.
+        let per_symbol = super::csharp::read_ref_warnings(&env, canonical);
+        if !per_symbol.is_empty() {
+            return per_symbol;
+        }
         let raw = match open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME) {
             Ok(Some(meta)) => {
                 let Ok(rtxn) = env.read_txn() else {
@@ -919,6 +1015,33 @@ fn count_source_files(repo_path: &Path, extensions: &[&str]) -> usize {
         }
     }
     count
+}
+
+/// Union of the live (working-tree) and stored (indexed-commit) reference
+/// sets, deduped on `(file, start, end, kind)` with separators normalized
+/// — the live server and the batch helper disagree on path separators.
+/// Live entries first, so the fresher half leads.
+fn merge_live_and_stored(
+    live: Vec<SymbolReference>,
+    stored: Vec<SymbolReference>,
+) -> Vec<SymbolReference> {
+    let key = |r: &SymbolReference| {
+        (
+            r.file.to_string_lossy().replace('\\', "/"),
+            r.start_line,
+            r.end_line,
+            r.kind.clone(),
+        )
+    };
+    let mut merged = live;
+    let mut seen: std::collections::HashSet<(String, u32, u32, String)> =
+        merged.iter().map(&key).collect();
+    for r in stored {
+        if seen.insert(key(&r)) {
+            merged.push(r);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]

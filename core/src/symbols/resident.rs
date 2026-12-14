@@ -11,7 +11,7 @@
 //! helper memory. A runaway workspace fails fast at its cap and the typed
 //! `failed` path turns that into an agent-actionable answer.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,14 @@ pub(crate) enum UpdateOutcome {
 /// Behaviour seam so the pool can be unit-tested without real processes.
 pub(crate) trait ClientLike: Send + Sync {
     fn find_refs(&self, symbol: &str) -> Result<ResidentRefs>;
+    /// Position-based reference lookup for servers that cannot resolve a
+    /// canonical symbol string (standard LSP, e.g. rust-analyzer): the
+    /// caller resolves the key to its definition anchor first. Default:
+    /// unsupported — string-resolving clients (scip-csharp) never need it.
+    fn find_refs_at(&self, _file: &Path, _line: u32, _col: u32) -> Result<ResidentRefs> {
+        let _ = (_file, _line, _col);
+        bail!("this resident client resolves references by symbol string, not position")
+    }
     /// Apply on-disk text of `changed` and drop `deleted` documents; never
     /// answers `NotResident`.
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome>;
@@ -55,8 +63,8 @@ pub(crate) trait ClientLike: Send + Sync {
     fn kill(&self);
 }
 
-type SpawnFn = Box<dyn Fn(&Path, &Path, u64) -> Result<Arc<dyn ClientLike>> + Send + Sync>;
-
+pub(crate) type SpawnFn =
+    Box<dyn Fn(&Path, &Path, u64) -> Result<Arc<dyn ClientLike>> + Send + Sync>;
 /// The in-flight reservation taken under the pool lock and released by the
 /// caller-owned parts — eviction may remove the map entry while the request
 /// runs, so release must not depend on the map.
@@ -465,6 +473,24 @@ impl WorkspacePool {
         self.max_resident
     }
 
+    /// Run `op` against the resident workspace for `workspace` ONLY when one
+    /// is already loaded — never spawns. `Ok(None)` = nothing resident.
+    /// A resident that exists but fails to answer propagates the error —
+    /// the caller decides fallback vs warning (that distinction is the
+    /// whole point of returning the outcome, not flattening it).
+    pub(crate) fn query_if_resident<T>(
+        &self,
+        workspace: &Path,
+        op: impl FnOnce(&Arc<dyn ClientLike>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some((client, in_flight, doomed)) = self.acquire_existing(workspace) else {
+            return Ok(None);
+        };
+        let outcome = op(&client);
+        self.release_parts(&in_flight, &doomed, &client);
+        outcome.map(Some)
+    }
+
     /// Run `op` against the resident workspace for `solution`, spawning it
     /// first when absent. `op` runs exactly once, also on a workspace that
     /// predates a concurrent `evict` (then it is killed after the answer
@@ -780,7 +806,7 @@ impl WorkspacePool {
     }
 }
 
-fn env_resolved<T: std::str::FromStr>(env: &str, default: T) -> T {
+pub(crate) fn env_resolved<T: std::str::FromStr>(env: &str, default: T) -> T {
     match std::env::var(env) {
         Ok(raw) => raw.trim().parse().unwrap_or(default),
         Err(_) => default,

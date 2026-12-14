@@ -1,0 +1,622 @@
+//! Resident rust-analyzer client: a minimal LSP-over-stdio client that
+//! plugs the Rust workspace pool into a live `rust-analyzer` process
+//! (todo #339 Part 3). Unlike `scip-csharp serve`, rust-analyzer speaks
+//! standard LSP: references are answered per POSITION (the caller resolves
+//! the canonical symbol key to its definition anchor first), file updates
+//! arrive as `workspace/didChangeWatchedFiles`, and "indexing done" is the
+//! `experimental/serverStatus` quiescent flag (enabled via the initialize
+//! capability).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+
+use super::resident::{
+    env_resolved, ClientLike, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool,
+};
+use crate::symbols::SymbolReference;
+
+/// Poll interval while waiting for the server to report quiescent.
+const QUIESCENT_POLL: Duration = Duration::from_millis(250);
+
+/// Per-request wait budget for an LSP round-trip once the server is
+/// quiescent. Generous: a cold `textDocument/references` on a large
+/// workspace can take seconds, but a hung server must never pin a query
+/// forever — the caller falls back to the stored index on error.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Wait budget for the `initialize` response.
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+type PendingMap = Arc<Mutex<HashMap<i64, std::sync::mpsc::SyncSender<Value>>>>;
+
+pub(crate) struct RustAnalyzerClient {
+    stdin: Mutex<Box<dyn Write + Send>>,
+    child: Mutex<Option<Child>>,
+    /// Windows Job Object handle (raw, as usize) enforcing the process
+    /// memory cap; `None` when no job was assigned (non-Windows).
+    job: Mutex<Option<usize>>,
+    /// The workspace root the server was started in: live reference paths
+    /// arrive absolute and are relativized against it to match the stored
+    /// index's repo-relative shape.
+    workspace: PathBuf,
+    next_id: AtomicI64,
+    /// Response waiters, keyed by request id; the reader thread removes on
+    /// delivery. `SyncSender` because the waiter may time out and drop its
+    /// receive half while the reader is still sending.
+    pending: PendingMap,
+    quiescent: Arc<AtomicBool>,
+    killed: AtomicBool,
+}
+
+impl RustAnalyzerClient {
+    /// Spawn `rust-analyzer` on stdio (under a Windows Job Object memory
+    /// cap where supported) and complete the initialize handshake. Returns
+    /// immediately after the handshake — workspace loading continues in the
+    /// background and the first reference query waits for the quiescent
+    /// flag (bounded, see `wait_quiescent`).
+    pub(crate) fn spawn_managed(helper: &Path, workspace: &Path, heap_cap: u64) -> Result<Self> {
+        #[cfg(windows)]
+        let (child, job) = spawn_with_job(helper, workspace, heap_cap)?;
+        #[cfg(not(windows))]
+        let (child, job) = (spawn_plain(helper, workspace)?, 0);
+        let mut child = child;
+        let stdin: ChildStdin = child
+            .stdin
+            .take()
+            .context("rust-analyzer stdin unavailable")?;
+        let stdout: ChildStdout = child
+            .stdout
+            .take()
+            .context("rust-analyzer stdout unavailable")?;
+
+        let client = Self::over(
+            Box::new(BufReader::new(stdout)),
+            Box::new(stdin),
+            Some(child),
+            job,
+            workspace.to_path_buf(),
+        );
+        client.initialize().map(|_| client)
+    }
+
+    /// Build the client over arbitrary halves — the seam the tests use
+    /// (TcpStream pairs) instead of a real child process.
+    fn over(
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        child: Option<Child>,
+        job: usize,
+        workspace: PathBuf,
+    ) -> Self {
+        let client = Self {
+            stdin: Mutex::new(writer),
+            child: Mutex::new(child),
+            job: Mutex::new(if job == 0 { None } else { Some(job) }),
+            workspace,
+            next_id: AtomicI64::new(1),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            quiescent: Arc::new(AtomicBool::new(false)),
+            killed: AtomicBool::new(false),
+        };
+        client.spawn_reader(reader);
+        client
+    }
+
+    fn spawn_reader(&self, reader: Box<dyn Read + Send>) {
+        let pending: PendingMap = Arc::clone(&self.pending);
+        let quiescent = Arc::clone(&self.quiescent);
+        std::thread::Builder::new()
+            .name("rust-analyzer-lsp-reader".into())
+            .spawn(move || {
+                // One BufReader for the whole stream: buffered header bytes
+                // must survive across frames.
+                let mut reader = BufReader::new(reader);
+                loop {
+                    let Some(body) = read_frame(&mut reader) else {
+                        // EOF or malformed stream: the server is gone.
+                        // Clearing the map drops every SyncSender, which
+                        // surfaces as Disconnected at each waiter.
+                        pending.lock().expect("pending poisoned").clear();
+                        return;
+                    };
+                    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                        continue;
+                    };
+                    if msg.get("method").and_then(Value::as_str)
+                        == Some("experimental/serverStatus")
+                    {
+                        // Both directions matter: quiescent=true unblocks the
+                        // first query, quiescent=false (a fresh edit batch
+                        // triggered re-indexing) must re-arm the wait so a
+                        // query right after an update does not read a stale
+                        // workspace.
+                        let q = msg
+                            .pointer("/params/quiescent")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        quiescent.store(q, Ordering::SeqCst);
+                        continue;
+                    }
+                    // A response: carries an id. Server→client REQUESTS also
+                    // carry ids, and LSP ids are namespaced per direction —
+                    // a colliding id must never be delivered as the answer
+                    // to a pending client request (an empty "result" would
+                    // read as a complete empty reference set). This client
+                    // registers no server→client request handlers, so a
+                    // method-bearing message is never ours to answer.
+                    if msg.get("method").is_some() {
+                        continue;
+                    }
+                    let Some(id) = msg.get("id").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    let waiter = pending.lock().expect("pending poisoned").remove(&id);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(msg);
+                    }
+                }
+            })
+            .expect("spawn LSP reader thread");
+    }
+
+    fn send_frame(&self, msg: &Value) -> Result<()> {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, msg)?;
+        let mut stdin = self.stdin.lock().expect("lsp stdin poisoned");
+        stdin
+            .write_all(&buf)
+            .and_then(|_| stdin.flush())
+            .map_err(|e| anyhow!("rust-analyzer pipe write failed: {e}"))
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .expect("pending poisoned")
+            .insert(id, tx);
+        if let Err(e) = self.send_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })) {
+            self.pending.lock().expect("pending poisoned").remove(&id);
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(msg) => {
+                if let Some(err) = msg.get("error") {
+                    bail!("rust-analyzer rejected {method}: {err}");
+                }
+                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.pending.lock().expect("pending poisoned").remove(&id);
+                bail!("{method} timed out after {}s", timeout.as_secs())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.pending.lock().expect("pending poisoned").remove(&id);
+                bail!("rust-analyzer closed the pipe during {method}")
+            }
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.send_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+    }
+
+    fn initialize(&self) -> Result<()> {
+        self.request(
+            "initialize",
+            json!({
+                "processId": std::process::id(),
+                "rootUri": Value::Null,
+                "capabilities": {
+                    "experimental": { "serverStatusNotification": true }
+                },
+            }),
+            INIT_TIMEOUT,
+        )?;
+        self.notify("initialized", json!({}))
+    }
+
+    /// Block until the server reports quiescent (workspace indexing done),
+    /// bounded. On timeout the caller falls back to the stored index
+    /// labelled stale — never an unbounded wait on the query path.
+    fn wait_quiescent(&self, timeout: Duration) -> Result<()> {
+        let start = Instant::now();
+        while !self.quiescent.load(Ordering::SeqCst) {
+            if start.elapsed() >= timeout {
+                bail!(
+                    "rust-analyzer still indexing after {}s — falling back to the stored index",
+                    timeout.as_secs()
+                );
+            }
+            std::thread::sleep(QUIESCENT_POLL);
+        }
+        Ok(())
+    }
+}
+
+impl ClientLike for RustAnalyzerClient {
+    /// Standard LSP resolves by position, not by canonical symbol string —
+    /// the pool wiring calls `find_refs_at` with the definition anchor.
+    fn find_refs(&self, _symbol: &str) -> Result<ResidentRefs> {
+        bail!("rust-analyzer resolves references by position; use find_refs_at")
+    }
+
+    fn find_refs_at(&self, file: &Path, line: u32, col: u32) -> Result<ResidentRefs> {
+        self.wait_quiescent(rust_indexing_timeout())?;
+        let result = self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_uri(file) },
+                "position": { "line": line, "character": col },
+                "context": { "includeDeclaration": true },
+            }),
+            REQUEST_TIMEOUT,
+        )?;
+        let locations = result.as_array().cloned().unwrap_or_default();
+        let references = locations
+            .iter()
+            .filter_map(|loc| location_to_ref(loc, &self.workspace, file, line, col))
+            .collect();
+        Ok(ResidentRefs {
+            references,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Push on-disk changes into the server's VFS so its answers stay
+    /// current between batch rebuilds.
+    fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
+        let mut events = Vec::with_capacity(changed.len() + deleted.len());
+        for path in changed {
+            events.push(json!({ "uri": path_to_uri(path), "type": 2 }));
+        }
+        for path in deleted {
+            events.push(json!({ "uri": path_to_uri(path), "type": 3 }));
+        }
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": events }),
+        )?;
+        Ok(UpdateOutcome::Applied(events.len()))
+    }
+
+    /// Kill the server. Idempotent; returns once the process has exited.
+    /// Also closes the Job Object handle — `KILL_ON_JOB_CLOSE` makes the
+    /// kernel reap the child even if the explicit kill raced.
+    fn kill(&self) {
+        if self.killed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Graceful first, best-effort: a hung pipe must not block the kill.
+        let _ = self.request("shutdown", Value::Null, Duration::from_secs(2));
+        let _ = self.notify("exit", Value::Null);
+        let _ = self.stdin.lock().expect("lsp stdin poisoned").flush();
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut job) = self.job.lock() {
+            if let Some(raw) = job.take() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(
+                        windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void),
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.job.lock().expect("job poisoned").take();
+        }
+    }
+}
+
+impl Drop for RustAnalyzerClient {
+    /// Kill-on-drop backstop, mirroring `ServeClient`: the pool kills
+    /// explicitly on eviction, but a dropped client must never leak a
+    /// child process.
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Map one LSP `Location` to the pipeline's reference shape. The anchor
+/// position itself is the definition occurrence; everything else is a
+/// call-site read. Paths arrive absolute and are relativized against the
+/// workspace root so the live answer matches the stored index's
+/// repo-relative shape (the merge dedups on the path string).
+fn location_to_ref(
+    loc: &Value,
+    workspace: &Path,
+    anchor_file: &Path,
+    anchor_line: u32,
+    anchor_col: u32,
+) -> Option<SymbolReference> {
+    let abs = uri_to_path(loc.get("uri")?.as_str()?).ok()?;
+    let start_line = loc.pointer("/range/start/line")?.as_u64()? as u32;
+    let start_col = loc.pointer("/range/start/character")?.as_u64()? as u32;
+    let end_line = loc.pointer("/range/end/line")?.as_u64()? as u32;
+    let kind = if abs == anchor_file && start_line == anchor_line && start_col == anchor_col {
+        "definition"
+    } else {
+        "call"
+    };
+    // Outside the workspace root (should not happen): keep the absolute
+    // path rather than guessing a relative form. `components()` rebuilds
+    // with the platform separator so the live answer matches the stored
+    // index's shape (the batch helper writes the platform separator).
+    let file = abs
+        .strip_prefix(workspace)
+        .unwrap_or(&abs)
+        .components()
+        .collect::<PathBuf>();
+    Some(SymbolReference {
+        file,
+        start_line: start_line + 1, // pipeline is 1-based
+        end_line: end_line + 1,
+        kind: kind.to_string(),
+    })
+}
+
+/// The quiescent wait budget: env override when positive, else the default.
+fn rust_indexing_timeout() -> Duration {
+    let secs = std::env::var(crate::constants::SCIP_RUST_INDEXING_TIMEOUT_SECS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(crate::constants::DEFAULT_SCIP_RUST_INDEXING_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+// ── LSP framing ────────────────────────────────────────────────────────
+
+/// Read one `Content-Length`-framed message body. `None` on EOF or a
+/// malformed header block — the caller treats that as end-of-stream. Takes
+/// the persistent `BufReader`: buffered header bytes must survive across
+/// frames.
+fn read_frame(reader: &mut dyn BufRead) -> Option<Vec<u8>> {
+    let mut header_block = String::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None, // EOF before the blank separator
+            Ok(_) => {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                header_block.push_str(&line);
+            }
+            Err(_) => return None,
+        }
+    }
+    let len = header_block.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    })?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
+/// Write one framed message into `buf` (pure — unit-tested).
+fn write_frame(buf: &mut Vec<u8>, msg: &Value) -> Result<()> {
+    let body = serde_json::to_vec(msg).context("serialize LSP message")?;
+    buf.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    buf.extend_from_slice(&body);
+    Ok(())
+}
+
+// ── file:// URI mapping ────────────────────────────────────────────────
+
+/// Map a filesystem path to an LSP `file://` URI. Hand-rolled percent
+/// encoding: the `url` crate is not a dependency and the paths are local
+/// repo files. `C:\x\y` → `file:///C:/x/y`; `/x/y` → `file:///x/y`.
+fn path_to_uri(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    // Unix absolute paths already carry their leading slash; a Windows
+    // drive path needs one inserted after the scheme.
+    let mut uri = String::from(if text.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for (i, ch) in text.char_indices() {
+        // The drive colon is structural; every other reserved byte is
+        // percent-encoded, unreserved bytes and '/' pass through.
+        if (ch == ':' && i == 1) || ch.is_ascii_alphanumeric() || "-._~/".contains(ch) {
+            uri.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                uri.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    uri
+}
+
+/// Inverse of [`path_to_uri`]; non-file schemes fail. Percent escapes are
+/// collected as raw bytes so multi-byte UTF-8 survives the round trip.
+/// `file:///C:/x` → `C:\x` (Windows drive form drops the empty-host slash)
+/// while `file:///home/x` → `/home/x` keeps its absolute leading slash.
+fn uri_to_path(uri: &str) -> Result<PathBuf> {
+    let rest = uri
+        .strip_prefix("file://")
+        .ok_or_else(|| anyhow!("not a file URI: {uri}"))?;
+    // Windows drive form: "/C:/..." → "C:/...". Everything else (Unix
+    // absolute "/home/...") keeps its leading slash.
+    let rest = if rest.len() >= 3 && rest.starts_with('/') && rest.as_bytes()[2] == b':' {
+        &rest[1..]
+    } else {
+        rest
+    };
+    let mut decoded: Vec<u8> = Vec::with_capacity(rest.len());
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                decoded.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded)
+        .map(PathBuf::from)
+        .map_err(|e| anyhow!("file URI is not valid UTF-8: {e}"))
+}
+
+// ── Spawn: Windows Job Object memory cap ───────────────────────────────
+
+/// Spawn `rust-analyzer` under a Job Object with a per-process commit
+/// limit. At the limit the kernel kills the process with an allocation
+/// failure — the pool sees a dead pipe, evicts, and the query falls back
+/// to the stored index (never an OOM machine). `KILL_ON_JOB_CLOSE` also
+/// reaps the child when the serve process exits without evicting.
+#[cfg(windows)]
+fn spawn_with_job(helper: &Path, workspace: &Path, heap_cap: u64) -> Result<(Child, usize)> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+
+    let child = Command::new(helper)
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", helper.display()))?;
+
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).context("CreateJobObjectW failed")?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.ProcessMemoryLimit = heap_cap as usize;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .context("SetInformationJobObject failed")?;
+        AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))
+            .context("AssignProcessToJobObject failed")?;
+        Ok((child, job.0 as usize))
+    }
+}
+
+/// Non-Windows spawn: the memory cap is not enforced here (rust-analyzer
+/// has no memory flag and no Job Object equivalent is wired); the pool's
+/// idle eviction and `max_resident` bound lifetime instead. Recorded as a
+/// documented limitation in the constants.
+#[cfg(not(windows))]
+fn spawn_plain(helper: &Path, workspace: &Path) -> Result<Child> {
+    Command::new(helper)
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", helper.display()))
+}
+
+// ── The Rust workspace pool ────────────────────────────────────────────
+
+/// The process-global RUST pool — separate from the C# `WORKSPACE_POOL` so
+/// the two languages never evict each other's workspaces (todo #339
+/// Part 3). Shares the helper gate: one process-wide budget on concurrent
+/// heavy helper spawns, whatever the backend.
+pub(crate) static RUST_WORKSPACE_POOL: std::sync::LazyLock<WorkspacePool> =
+    std::sync::LazyLock::new(|| {
+        let spawn: SpawnFn = Box::new(|helper: &Path, workspace: &Path, heap_cap: u64| {
+            Ok(Arc::new(RustAnalyzerClient::spawn_managed(
+                helper, workspace, heap_cap,
+            )?))
+        });
+        WorkspacePool::new(
+            env_resolved(
+                crate::constants::SCIP_RUST_MAX_RESIDENT_WORKSPACES_ENV,
+                crate::constants::DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES,
+            ),
+            Duration::from_secs(env_resolved(
+                crate::constants::SCIP_RUST_WORKSPACE_IDLE_SECS_ENV,
+                crate::constants::DEFAULT_SCIP_RUST_WORKSPACE_IDLE_SECS,
+            )),
+            env_resolved(
+                crate::constants::SCIP_RUST_WORKSPACE_HEAP_CAP_ENV,
+                crate::constants::DEFAULT_SCIP_RUST_WORKSPACE_HEAP_CAP,
+            ),
+            spawn,
+            Arc::clone(super::helper_gate::global()),
+        )
+    });
+
+/// Kick a background resident load for `workspace` — the lazy-spawn leg of
+/// the Rust query path. Fire-and-forget: the caller's query answers from
+/// the stored index immediately, later queries hit the live server. The
+/// pool's per-key spawn lock dedups concurrent kicks; a prewarm on an
+/// already-resident workspace is a no-op. Gated by
+/// `CODESEARCH_SCIP_RUST_RESIDENT` (default on) so tests and exotic
+/// deployments can switch the whole resident layer off.
+pub(crate) fn maybe_spawn_resident(workspace: &Path, helper: &Path) {
+    if !env_resolved(
+        crate::constants::SCIP_RUST_RESIDENT_ENV,
+        crate::constants::DEFAULT_SCIP_RUST_RESIDENT,
+    ) {
+        return;
+    }
+    let pool = &RUST_WORKSPACE_POOL;
+    let ws = workspace.to_path_buf();
+    let helper = helper.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("rust-resident-prewarm".into())
+        .spawn(move || {
+            if let Err(e) = pool.prewarm(&helper, &ws, &ws) {
+                tracing::debug!("rust resident prewarm skipped: {e:#}");
+            }
+        })
+        .is_ok();
+    if spawned {
+        tracing::debug!(
+            "rust resident load kicked off in the background for {}",
+            workspace.display()
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "rust_lsp_tests.rs"]
+mod rust_lsp_tests;

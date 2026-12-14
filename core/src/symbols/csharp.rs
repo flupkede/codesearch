@@ -518,7 +518,9 @@ fn put_ctx(db_name: &str, key: &str, value_len: usize) -> String {
 /// "complete", so a later clean re-resolution clears a stale warning
 /// instead of reporting it forever. (Wire format = the key-list format:
 /// version byte + bincode Vec<String>.)
-fn store_ref_warnings(
+/// Shared with the Rust resident merge (scip_cli) — the warnings db is
+/// part of the shared SCIP env, keyed by canonical symbol.
+pub(crate) fn store_ref_warnings(
     warnings_db: &Database<'static, Str, Bytes>,
     wtxn: &mut heed::RwTxn<'_>,
     canonical: &str,
@@ -539,7 +541,7 @@ fn store_ref_warnings(
 /// Read one canonical key's warnings. Missing database or entry — and an
 /// undecodable value — read as empty (complete): a warning that cannot be
 /// read must not fail a lookup that has valid references.
-fn read_ref_warnings(env: &TrackedEnv, canonical: &str) -> Vec<String> {
+pub(crate) fn read_ref_warnings(env: &TrackedEnv, canonical: &str) -> Vec<String> {
     // Open the named DB before the read txn: the open commits its own txn,
     // and a rtxn started earlier would not know the handle.
     let db = match open_named_db::<Str, Bytes>(env, SCIP_REF_WARNINGS_DB_NAME) {
