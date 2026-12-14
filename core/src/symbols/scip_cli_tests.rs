@@ -781,11 +781,29 @@ fn merge_resident_refs_verifies_the_anchor_identifier_before_querying() {
         "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      mul(1);\n",
     )
     .unwrap();
-    let refs = indexer.merge_resident_refs(&db, &add1, stored).unwrap();
+    let refs = indexer
+        .merge_resident_refs(&db, &add1, stored.clone())
+        .unwrap();
     assert_eq!(refs.len(), 1);
     let warnings = indexer.lookup_warnings(&db, &add1);
     assert!(
         warnings.iter().any(|w| w.contains("no longer holds 'add'")),
+        "got: {warnings:?}"
+    );
+
+    // Fail closed: an unreadable anchor file (the definition was deleted
+    // with the file) also refuses the live half — stored answer plus the
+    // "cannot verify" warning, never a propagated error or a panic.
+    std::fs::remove_file(repo.join("src/lib.rs")).unwrap();
+    let refs = indexer
+        .merge_resident_refs(&db, &add1, stored.clone())
+        .unwrap();
+    assert_eq!(refs.len(), 1);
+    let warnings = indexer.lookup_warnings(&db, &add1);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("cannot verify the definition anchor")),
         "got: {warnings:?}"
     );
 }

@@ -1089,9 +1089,9 @@ pub fn rust_applies_to(repo_path: &Path) -> bool {
 }
 
 /// Union of the live (working-tree) and stored (indexed-commit) reference
-/// sets, deduped on `(file, start, end, kind)` with separators normalized
-/// — the live server and the batch helper disagree on path separators.
-/// Live entries first, so the fresher half leads.
+/// sets, deduped on `(file, start, end)` with separators normalized — the
+/// live server and the batch helper disagree on path separators. Stored
+/// entries lead, so a site the index knows keeps its true kind.
 fn merge_live_and_stored(
     live: Vec<SymbolReference>,
     stored: Vec<SymbolReference>,
