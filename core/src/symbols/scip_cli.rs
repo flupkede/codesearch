@@ -217,7 +217,8 @@ impl ScipCliIndexer {
     /// Search order:
     /// 1. the language's override env var — a direct path to the binary. Set
     ///    but unusable is a refusal, never a silent fallback.
-    /// 2. the helper's name on `$PATH` (`.exe` appended on Windows).
+    /// 2. the helper's name on `$PATH` (`.exe`/`.cmd` appended on Windows,
+    ///    bare last — see [`find_on_path`]).
     ///
     /// Results are cached — both positive (found) and negative (not found).
     fn detect_helper(&self) -> Option<HelperInvocation> {
@@ -972,9 +973,6 @@ impl SymbolIndexer for ScipCliIndexer {
     }
 }
 
-/// Look for `name` on `$PATH` (`.exe` appended on Windows), returning the
-/// first existing file. The path is unused for invocation (the helper is
-/// called by name) — presence is what availability means.
 /// Resolve `name` against `$PATH` to a SPAWNABLE path. On Windows the bare
 /// name is checked LAST and the resolved path is always returned: npm
 /// global installs ship `scip-python.cmd` (a shell shim), `std::process::
@@ -983,7 +981,7 @@ impl SymbolIndexer for ScipCliIndexer {
 /// bare name or returning "found" for it would both fail. `.exe` wins over
 /// `.cmd` (a real binary beats a shim); on Unix the bare name is the real
 /// entry (shebang) and no extension probing happens.
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         if cfg!(windows) {

@@ -133,9 +133,12 @@ Without TTY: headless, logs only.
 ## Supported languages
 
 17 tree-sitter grammars (table in README.md). `find_impact` has SCIP symbol
-precision for C# (bundled `scip-csharp`, resident helper via its `serve`
-subcommand) and TypeScript (`npx scip-typescript`). Protobuf is text-aware
-chunking only.
+precision for four languages: C# (bundled `scip-csharp`, resident helper via
+its `serve` subcommand), TypeScript (`npx scip-typescript`), Rust
+(`rust-analyzer scip`, resident rust-analyzer pool) and Python (`scip-python`,
+batch only). C#/TS rebuild automatically via the watcher; Rust/Python are
+on-demand only (`refresh_symbol_index`, `index reindex --symbols`). Protobuf
+is text-aware chunking only.
 
 ## Release artifacts
 

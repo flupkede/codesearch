@@ -680,3 +680,34 @@ fn measure_python_batch_rebuild() {
         summary.symbols_indexed, summary.references_stored, summary.index_warnings
     );
 }
+
+/// Same driver for the Rust batch path (todo #339 item 9): the on-demand
+/// wait bound for `rust-analyzer scip` on a real repo.
+///
+/// ```text
+/// CODESEARCH_MEASURE_RUST_REPO=C:/path/to/repo \
+///   cargo test -p codesearch-core --lib -- --ignored measure_rust_batch
+/// ```
+#[test]
+#[ignore = "measurement driver — needs CODESEARCH_MEASURE_RUST_REPO"]
+#[serial_test::serial]
+fn measure_rust_batch_rebuild() {
+    let repo = std::env::var("CODESEARCH_MEASURE_RUST_REPO")
+        .expect("set CODESEARCH_MEASURE_RUST_REPO=<repo path>");
+    let repo = PathBuf::from(repo);
+    assert!(
+        repo.join("Cargo.toml").is_file(),
+        "{} is not a Rust project root",
+        repo.display()
+    );
+    let db = repo.join(crate::constants::DB_DIR_NAME);
+    let start = std::time::Instant::now();
+    let summary = ScipCliIndexer::rust()
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("batch rebuild");
+    let wall = start.elapsed();
+    println!(
+        "MEASURE rust batch: wall={wall:?} symbols={} refs={} warnings={:?}",
+        summary.symbols_indexed, summary.references_stored, summary.index_warnings
+    );
+}

@@ -274,3 +274,51 @@ fn quiescent_flag_stores_false_after_true() {
     wait_flag(&client, true);
     client.kill();
 }
+
+/// One-shot measurement driver for the todo #339 resident cost (item 16):
+/// cold start (spawn → workspace loaded → first position-based answer)
+/// against a REAL repo. Never runs in CI:
+///
+/// ```text
+/// CODESEARCH_MEASURE_RUST_REPO=C:/path/to/repo \
+///   CODESEARCH_SCIP_RUST_INDEXING_TIMEOUT_SECS=1200 \
+///   cargo test -p codesearch-core --lib -- --ignored --nocapture measure_rust_resident_cold_start
+/// ```
+///
+/// The indexing-timeout override is REQUIRED in practice: a cold
+/// rust-analyzer load of any real workspace exceeds the 30 s default, and
+/// the bounded wait falling back to the stored index IS the production
+/// behaviour this measurement deliberately steps around. Sample
+/// `rust-analyzer` working-set from outside (Get-Process) while this runs
+/// to record the memory held per project.
+#[test]
+#[ignore = "measurement driver — needs CODESEARCH_MEASURE_RUST_REPO"]
+#[serial_test::serial]
+fn measure_rust_resident_cold_start() {
+    let repo = std::env::var("CODESEARCH_MEASURE_RUST_REPO")
+        .expect("set CODESEARCH_MEASURE_RUST_REPO=<repo path>");
+    let root = PathBuf::from(repo);
+    assert!(root.join("Cargo.toml").is_file(), "not a Rust root");
+    let helper =
+        crate::symbols::scip_cli::find_on_path("rust-analyzer").expect("rust-analyzer on PATH");
+
+    let start = std::time::Instant::now();
+    super::RUST_WORKSPACE_POOL
+        .prewarm(&helper, &root, &root)
+        .expect("resident load");
+    let cold = start.elapsed();
+
+    let target = root.join("core/src/constants.rs");
+    let start2 = std::time::Instant::now();
+    let refs = super::RUST_WORKSPACE_POOL
+        .query_if_resident(&root, |client| client.find_refs_at(&target, 40, 12))
+        .expect("query")
+        .expect("resident after prewarm");
+    let first = start2.elapsed();
+    println!(
+        "MEASURE rust resident: cold_start={cold:?} first_answer={first:?} refs={} warnings={:?}",
+        refs.references.len(),
+        refs.warnings,
+    );
+    super::RUST_WORKSPACE_POOL.evict(&root);
+}
