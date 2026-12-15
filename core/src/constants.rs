@@ -438,6 +438,11 @@ pub const MCP_ENDPOINT_PATH: &str = "/mcp";
 /// requires the admin key when `CODESEARCH_SERVE_API_KEY` is set.
 pub const SHUTDOWN_PATH: &str = "/shutdown";
 
+/// File name (under the config dir) where `codesearch serve` records its URL
+/// at boot, for `serve stop`, hooks and the standalone TUI to find the
+/// running instance.
+pub const SERVE_URL_FILE: &str = "serve_url";
+
 /// Status endpoint path served by `codesearch serve`.
 /// Returns JSON snapshot of all repo states, sessions, and CPU usage.
 pub const STATUS_PATH: &str = "/status";

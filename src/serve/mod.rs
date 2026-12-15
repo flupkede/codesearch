@@ -53,7 +53,7 @@ use crate::constants::{
     LANG_RUST, LANG_TYPESCRIPT, MAX_INDEXING_SECS, MAX_INDEXING_SECS_ENV, MAX_INDEXING_WAIT_SECS,
     MCP_ENDPOINT_PATH, MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS, REAPER_INTERVAL_SECS,
     REMOTES_PATH, REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH, SERVE_API_KEY_ENV,
-    SERVE_PORT_ENV, SHUTDOWN_PATH, STATUS_PATH,
+    SERVE_PORT_ENV, SERVE_URL_FILE, SHUTDOWN_PATH, STATUS_PATH,
 };
 use crate::db_discovery::repos::{
     config_dir, git_common_dir_for, list_worktree_paths, ReposConfig,
@@ -9543,7 +9543,7 @@ pub async fn run_serve(
 
     // Write serve_url to ~/.codesearch/serve_url so git hooks can find us
     if let Ok(dir) = config_dir() {
-        let url_file = dir.join("serve_url");
+        let url_file = dir.join(SERVE_URL_FILE);
         if let Err(e) = std::fs::write(&url_file, &serve_url) {
             warn!("Failed to write serve_url file: {}", e);
         }
@@ -9790,7 +9790,7 @@ pub async fn run_serve(
 
     // Clean up serve_url file on shutdown
     if let Ok(dir) = config_dir() {
-        let url_file = dir.join("serve_url");
+        let url_file = dir.join(SERVE_URL_FILE);
         let _ = std::fs::remove_file(&url_file);
     }
 

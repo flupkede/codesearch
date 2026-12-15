@@ -10,7 +10,8 @@ mod mcp_runtime;
 use mcp_runtime::{run_mcp_server, run_mcp_server_with_options, McpStartupOptions};
 
 use crate::constants::{
-    DEFAULT_SERVE_URL, REPO_REINDEX_PATH_PREFIX, REPO_REINDEX_PATH_SUFFIX, SERVE_PORT_ENV,
+    DEFAULT_SERVE_URL, HEALTHZ_PATH, REPO_REINDEX_PATH_PREFIX, REPO_REINDEX_PATH_SUFFIX,
+    SERVE_PORT_ENV, SERVE_URL_FILE, SHUTDOWN_PATH,
 };
 use crate::embed::EmbeddingModel;
 use crate::search::SearchOptions;
@@ -372,6 +373,8 @@ pub enum ServeAction {
     Start,
     /// Open a standalone TUI connected to a running serve instance
     Tui,
+    /// Stop a running serve instance gracefully (the TUI `q` path)
+    Stop,
 }
 
 #[derive(Subcommand, Debug)]
@@ -508,7 +511,7 @@ pub enum Commands {
 
     /// Run a background MCP server with live file watching and multi-repo support
     Serve {
-        /// Action: `start` (default) or `tui`
+        /// Action: `start` (default), `tui` or `stop`
         #[arg(default_value = "start")]
         action: ServeAction,
 
@@ -783,6 +786,89 @@ async fn trigger_symbol_reindex_via_api(alias: &str, force: bool) -> Result<()> 
             }
         }
     }
+}
+
+/// Stop a running serve instance gracefully over its HTTP API — the same
+/// cancellation the TUI's `q` key triggers. Discovery: the explicit `--port`
+/// when given, else the `~/.codesearch/serve_url` record of the last boot,
+/// else the default host/port. Idempotent: nothing running is a success.
+async fn stop_running_serve(port: Option<u16>) -> Result<()> {
+    use colored::Colorize;
+
+    let mut candidates: Vec<String> = Vec::new();
+    match port {
+        Some(p) => {
+            let host = crate::constants::resolve_serve_host();
+            candidates.push(format!("http://{host}:{p}"));
+        }
+        None => {
+            if let Ok(dir) = codesearch_core::db_discovery::repos::config_dir() {
+                if let Ok(url) = std::fs::read_to_string(dir.join(SERVE_URL_FILE)) {
+                    let url = url.trim().to_string();
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        candidates.push(url);
+                    }
+                }
+            }
+            candidates.push(serve_base_url());
+        }
+    }
+    candidates.dedup();
+
+    let probe = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+
+    // Find the live instance: /healthz is the always-unauthenticated probe,
+    // so a stale serve_url record cannot produce a false positive.
+    let mut live: Option<String> = None;
+    for base in &candidates {
+        if probe
+            .get(format!("{base}{HEALTHZ_PATH}"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            live = Some(base.clone());
+            break;
+        }
+    }
+    let Some(base) = live else {
+        println!(
+            "  {} no running serve found (checked {})",
+            "○".yellow(),
+            candidates.join(", ")
+        );
+        return Ok(());
+    };
+
+    println!("  {} stopping serve at {base}", "■".yellow());
+    let resp = probe
+        .post(format!("{base}{SHUTDOWN_PATH}"))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("shutdown request to {base} failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("Serve returned HTTP {}: {}", status.as_u16(), body.trim());
+    }
+
+    // The handler cancels the token and returns immediately; wait until the
+    // listener is actually gone so a following `serve start` cannot race it.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if probe
+            .get(format!("{base}{HEALTHZ_PATH}"))
+            .send()
+            .await
+            .is_err()
+        {
+            println!("  {} serve stopped", "✓".green());
+            return Ok(());
+        }
+    }
+    anyhow::bail!("serve at {base} still responding after 10s — check ~/.codesearch/logs")
 }
 
 /// Trigger a text reindex by calling the running serve instance's HTTP API.
@@ -1464,6 +1550,7 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
                 crate::cli::ServeAction::Tui => {
                     crate::serve::run_tui_standalone(url, api_key).await
                 }
+                crate::cli::ServeAction::Stop => stop_running_serve(port).await,
                 crate::cli::ServeAction::Start => {
                     if crate::embed::active_config().remote() {
                         EmbeddingModel::ActiveRemote.try_dimensions()?;
@@ -3065,6 +3152,77 @@ mod tests {
                 "wt2 (main)".to_string(),
                 "solo".to_string(),
             ]
+        );
+    }
+
+    /// `serve stop` must find the live instance via /healthz, POST /shutdown,
+    /// and only report success once the listener is really gone; a second
+    /// call against the dead port is an idempotent success, not an error.
+    #[tokio::test]
+    async fn stop_running_serve_stops_a_live_instance_then_reports_none() {
+        use axum::routing::post as post_route;
+
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let handler_token = cancel_token.clone();
+        let app = axum::Router::new()
+            .route(HEALTHZ_PATH, axum::routing::get(|| async { "ok" }))
+            .route(
+                SHUTDOWN_PATH,
+                post_route(move || async move {
+                    handler_token.cancel();
+                    axum::Json(serde_json::json!({"status": "stopping"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown_token = cancel_token.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
+                .await;
+        });
+
+        stop_running_serve(Some(port)).await.unwrap();
+        assert!(
+            cancel_token.is_cancelled(),
+            "stop must have triggered the shutdown path"
+        );
+
+        // The listener drained; a second stop is an idempotent success.
+        stop_running_serve(Some(port)).await.unwrap();
+    }
+
+    /// A rejected shutdown (non-success POST status) must fail fast with the
+    /// HTTP status — not burn the 10 s poll loop and misdiagnose as "still
+    /// responding".
+    #[tokio::test]
+    async fn stop_running_serve_reports_a_rejected_shutdown() {
+        use axum::http::StatusCode;
+        use axum::routing::post as post_route;
+
+        let app = axum::Router::new()
+            .route(HEALTHZ_PATH, axum::routing::get(|| async { "ok" }))
+            .route(
+                SHUTDOWN_PATH,
+                post_route(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": "Unauthorized: valid API key required"
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = stop_running_serve(Some(port)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("401"),
+            "the bail must carry the HTTP status, got: {err}"
         );
     }
 }
