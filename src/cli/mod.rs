@@ -11,7 +11,7 @@ use mcp_runtime::{run_mcp_server, run_mcp_server_with_options, McpStartupOptions
 
 use crate::constants::{
     DEFAULT_SERVE_URL, HEALTHZ_PATH, REPO_REINDEX_PATH_PREFIX, REPO_REINDEX_PATH_SUFFIX,
-    SERVE_PORT_ENV, SERVE_URL_FILE, SHUTDOWN_PATH,
+    SERVE_API_KEY_ENV, SERVE_PORT_ENV, SERVE_URL_FILE, SHUTDOWN_PATH,
 };
 use crate::embed::EmbeddingModel;
 use crate::search::SearchOptions;
@@ -752,7 +752,7 @@ async fn trigger_symbol_reindex_via_api(alias: &str, force: bool) -> Result<()> 
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
 
-    let resp = client.post(&url).send().await;
+    let resp = with_serve_api_key(client.post(&url)).send().await;
 
     match resp {
         Ok(r) => {
@@ -786,6 +786,24 @@ async fn trigger_symbol_reindex_via_api(alias: &str, force: bool) -> Result<()> 
             }
         }
     }
+}
+
+/// Shutdown poll cadence: the graceful drain deadline is 3 s, so 40 × 250 ms
+/// (10 s) is generous before declaring the serve stuck.
+const SHUTDOWN_POLL_ATTEMPTS: u64 = 40;
+const SHUTDOWN_POLL_INTERVAL_MS: u64 = 250;
+
+/// Attach the serve admin key to a CLI-to-serve request when the environment
+/// carries one — a keyed serve rejects unauthenticated management calls
+/// (localhost included), so `serve stop` and the reindex triggers must send
+/// `CODESEARCH_SERVE_API_KEY` when it is set.
+fn with_serve_api_key(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if let Ok(key) = std::env::var(SERVE_API_KEY_ENV) {
+        if !key.is_empty() {
+            return req.header("X-API-Key", key);
+        }
+    }
+    req
 }
 
 /// Stop a running serve instance gracefully over its HTTP API — the same
@@ -843,8 +861,7 @@ async fn stop_running_serve(port: Option<u16>) -> Result<()> {
     };
 
     println!("  {} stopping serve at {base}", "■".yellow());
-    let resp = probe
-        .post(format!("{base}{SHUTDOWN_PATH}"))
+    let resp = with_serve_api_key(probe.post(format!("{base}{SHUTDOWN_PATH}")))
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("shutdown request to {base} failed: {e}"))?;
@@ -856,8 +873,9 @@ async fn stop_running_serve(port: Option<u16>) -> Result<()> {
 
     // The handler cancels the token and returns immediately; wait until the
     // listener is actually gone so a following `serve start` cannot race it.
-    for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    // The graceful drain deadline is 3 s, so 10 s is generous.
+    for _ in 0..SHUTDOWN_POLL_ATTEMPTS {
+        tokio::time::sleep(std::time::Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)).await;
         if probe
             .get(format!("{base}{HEALTHZ_PATH}"))
             .send()
@@ -868,7 +886,10 @@ async fn stop_running_serve(port: Option<u16>) -> Result<()> {
             return Ok(());
         }
     }
-    anyhow::bail!("serve at {base} still responding after 10s — check ~/.codesearch/logs")
+    anyhow::bail!(
+        "serve at {base} still responding after {}s — check ~/.codesearch/logs",
+        SHUTDOWN_POLL_ATTEMPTS * SHUTDOWN_POLL_INTERVAL_MS / 1000
+    )
 }
 
 /// Trigger a text reindex by calling the running serve instance's HTTP API.
@@ -893,7 +914,7 @@ async fn trigger_reindex_via_api(alias: &str, force: bool) -> Result<()> {
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
 
-    let resp = client.post(&url).send().await;
+    let resp = with_serve_api_key(client.post(&url)).send().await;
 
     match resp {
         Ok(r) => {
@@ -948,7 +969,7 @@ async fn compact_via_api(alias: &str) -> Result<()> {
         .timeout(std::time::Duration::from_secs(1800))
         .build()?;
 
-    match client.post(&url).send().await {
+    match with_serve_api_key(client.post(&url)).send().await {
         Ok(r) => {
             let status = r.status();
             let body = r.text().await.unwrap_or_default();
@@ -3224,5 +3245,62 @@ mod tests {
             err.to_string().contains("401"),
             "the bail must carry the HTTP status, got: {err}"
         );
+    }
+
+    /// The `serve_url`-file discovery branch: a valid record must reach the
+    /// recorded instance even when the default host/port points elsewhere,
+    /// and a garbage record must be skipped (no false positive, idempotent
+    /// Ok). CODESEARCH_HOME relocates the config dir so the test never
+    /// touches the developer's real record.
+    #[tokio::test]
+    #[serial]
+    async fn serve_url_file_discovery_reaches_the_recorded_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = codesearch_core::testing::EnvRestore::set(&[(
+            codesearch_core::constants::CODESEARCH_HOME_ENV,
+            tmp.path().to_str().unwrap(),
+        )]);
+        // The fallback candidate must NOT be the live server: point the
+        // default resolution at a dead port so only the file record can win.
+        let _dead = codesearch_core::testing::EnvRestore::set(&[
+            (codesearch_core::constants::SERVE_HOST_ENV, "127.0.0.1"),
+            (codesearch_core::constants::SERVE_PORT_ENV, "1"),
+        ]);
+
+        // Live mini serve on an ephemeral port, recorded in serve_url.
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let handler_token = cancel_token.clone();
+        let app = axum::Router::new()
+            .route(HEALTHZ_PATH, axum::routing::get(|| async { "ok" }))
+            .route(
+                SHUTDOWN_PATH,
+                axum::routing::post(move || async move {
+                    handler_token.cancel();
+                    axum::Json(serde_json::json!({"status": "stopping"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown_token = cancel_token.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
+                .await;
+        });
+        std::fs::write(
+            tmp.path().join(SERVE_URL_FILE),
+            format!("http://127.0.0.1:{port}"),
+        )
+        .unwrap();
+
+        stop_running_serve(None).await.unwrap();
+        assert!(
+            cancel_token.is_cancelled(),
+            "the file record must have led the stop to the live instance"
+        );
+
+        // Garbage record + dead fallback: skipped, idempotent Ok.
+        std::fs::write(tmp.path().join(SERVE_URL_FILE), "not a url").unwrap();
+        stop_running_serve(None).await.unwrap();
     }
 }

@@ -175,7 +175,9 @@ codesearch serve stop     # graceful stop of the running serve (the TUI `q` path
 
 `serve stop` finds the running instance via `~/.codesearch/serve_url` (or
 `--port`), asks `POST /shutdown` and waits until the listener is gone; when
-nothing is running it succeeds without error.
+nothing is running it succeeds without error. Like the other management
+commands it sends `CODESEARCH_SERVE_API_KEY` when the environment carries
+one — a keyed serve rejects the shutdown without it.
 
 This is the step that makes codesearch the default for everything beyond one repo: one process holds every registered repo, answers cross-repo group queries, and is what the agent guards resolve against. Agent config stays the same either way — `codesearch mcp` (`auto` mode) connects to this hub whenever it is running. See [Serve Mode (Multi-Repo)](#serve-mode-multi-repo) for registration, groups, worktrees and the TUI.
 
