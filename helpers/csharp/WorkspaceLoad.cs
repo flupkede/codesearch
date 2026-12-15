@@ -137,6 +137,93 @@ internal static class WorkspaceLoad
     }
 
     /// <summary>
+    /// The project GUIDs of the Project() lines at skipLineIndices — the last
+    /// quoted span (Project("{type}") = "name", "path", "{guid}"), braced 38
+    /// chars. Lines without such a trailing span contribute nothing. Feeds
+    /// DropNestedEntriesForRemovedProjects; lives here, not in Program.cs, so
+    /// the test assembly can compile and drive the collection half too.
+    /// </summary>
+    internal static System.Collections.Generic.ISet<string> RemovedProjectGuids(
+        string[] lines, System.Collections.Generic.ISet<int> skipLineIndices)
+    {
+        var guids = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var index in skipLineIndices)
+        {
+            if (index < 0 || index >= lines.Length) continue;
+            var spans = QuotedSpans(lines[index]);
+            if (spans.Count == 0) continue;
+            var last = spans[^1];
+            if (last.Length == 38 && last[0] == '{' && last[^1] == '}') guids.Add(last);
+        }
+        return guids;
+    }
+
+    private static List<string> QuotedSpans(string line)
+    {
+        var spans = new List<string>();
+        int start = -1;
+        for (int i = 0; i < line.Length; i++)
+        {
+            if (line[i] != '"') continue;
+            if (start < 0) start = i + 1;
+            else
+            {
+                spans.Add(line[start..i]);
+                start = -1;
+            }
+        }
+        return spans;
+    }
+
+    /// <summary>
+    /// Drops NestedProjects entries that reference a removed project — as the
+    /// nested child or as the parent folder. MSBuild validates every entry
+    /// against the surviving project list and throws InvalidProjectFileException
+    /// ("listed as being nested under project ... but does not exist") on a
+    /// dangling child, which fails the whole filtered-solution load and falls
+    /// the workspace back to per-project loading — degraded cross-project
+    /// reference resolution for every surviving project. Lives here, not in
+    /// Program.cs, so the test assembly can compile it in.
+    /// </summary>
+    internal static string DropNestedEntriesForRemovedProjects(
+        string slnContent, System.Collections.Generic.ISet<string> removedGuids)
+    {
+        var sourceLines = slnContent.Split('\n');
+        var result = new List<string>(sourceLines.Length);
+        var inNestedSection = false;
+        foreach (var raw in sourceLines)
+        {
+            var line = raw.TrimEnd('\r');
+            var trimmed = line.Trim();
+            if (trimmed.StartsWith("GlobalSection(NestedProjects", StringComparison.Ordinal))
+            {
+                inNestedSection = true;
+                result.Add(line);
+                continue;
+            }
+            if (inNestedSection)
+            {
+                if (trimmed.StartsWith("EndGlobalSection", StringComparison.Ordinal))
+                {
+                    inNestedSection = false;
+                    result.Add(line);
+                    continue;
+                }
+                // Entry shape: "{child} = {parent}". Drop it when either side
+                // was removed; an unparsable line is kept (conservative).
+                var sides = trimmed.Split('=');
+                if (sides.Length == 2 &&
+                    (removedGuids.Contains(sides[0].Trim()) || removedGuids.Contains(sides[1].Trim())))
+                {
+                    continue;
+                }
+            }
+            result.Add(line);
+        }
+        return string.Join("\r\n", result);
+    }
+
+    /// <summary>
     /// Delete stale filtered-solution leftovers (`<c>base-filtered-*.sln</c>`,
     /// case-insensitive) from earlier runs whose process died before the
     /// best-effort finally-delete in Program.OpenSolutionFilteredAsync.

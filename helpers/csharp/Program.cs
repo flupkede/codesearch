@@ -1241,12 +1241,16 @@ public static class Program
 
     /// <summary>
     /// Builds a new .sln content string with the specified project line indices removed.
-    /// Removes both the Project() line and its corresponding EndProject line.
+    /// Removes both the Project() line and its corresponding EndProject line, plus the
+    /// NestedProjects entries referencing a removed project — MSBuild rejects the whole
+    /// filtered file otherwise ("listed as being nested ... but does not exist"), which
+    /// falls the load back to per-project loading and degrades cross-project references.
     /// </summary>
     private static string BuildFilteredSolution(string[] lines, HashSet<int> skipLineIndices)
     {
         var result = new List<string>(lines.Length);
         var skipping = false;
+        var removedGuids = WorkspaceLoad.RemovedProjectGuids(lines, skipLineIndices);
 
         for (int i = 0; i < lines.Length; i++)
         {
@@ -1272,7 +1276,12 @@ public static class Program
             result.Add(lines[i]);
         }
 
-        return string.Join(Environment.NewLine, result);
+        if (removedGuids.Count == 0)
+        {
+            return string.Join(Environment.NewLine, result);
+        }
+        return WorkspaceLoad.DropNestedEntriesForRemovedProjects(
+            string.Join(Environment.NewLine, result), removedGuids);
     }
 
     /// <summary>

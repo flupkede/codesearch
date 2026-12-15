@@ -117,6 +117,7 @@ fn outcome_serializes_the_action_tag() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn unknown_language_is_refused_with_the_installed_list() {
     let (service, _root) = build_service();
     let text = tool_text(&service, request(Some("klingon"), None)).await;
