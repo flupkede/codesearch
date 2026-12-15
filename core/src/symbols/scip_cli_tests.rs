@@ -639,12 +639,13 @@ fn watcher_flush_ignores_non_rust_repos() {
     assert!(warnings.is_empty(), "got: {warnings:?}");
 }
 
-/// `find_on_path` resolves npm-style installs: `.exe` beats `.cmd`, the
-/// `.cmd` shim beats the extensionless sh shim, and the RESOLVED path comes
-/// back (spawning the bare name fails on Windows — std does not consult
-/// PATHEXT). The bare name alone still resolves on Unix-shaped layouts.
+/// `find_on_path` resolves npm-style installs on Windows: `.exe` beats
+/// `.cmd`, the `.cmd` shim beats the extensionless sh shim, and the
+/// RESOLVED path comes back (spawning the bare name fails on Windows —
+/// std does not consult PATHEXT).
 #[test]
 #[serial_test::serial]
+#[cfg(windows)]
 fn find_on_path_prefers_exe_then_cmd_over_the_shim() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("helper"), "#!/bin/sh\n").unwrap();
@@ -663,6 +664,22 @@ fn find_on_path_prefers_exe_then_cmd_over_the_shim() {
         found.extension().and_then(|e| e.to_str()),
         Some("exe"),
         "a real binary beats the shim, got: {found:?}"
+    );
+}
+
+/// Unix resolves the bare name itself; PATHEXT preference is Windows-only.
+#[test]
+#[serial_test::serial]
+#[cfg(not(windows))]
+fn find_on_path_resolves_the_bare_name_on_unix() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("helper"), "#!/bin/sh\n").unwrap();
+    let _env = crate::testing::EnvRestore::set(&[("PATH", dir.path().to_string_lossy().as_ref())]);
+    let found = super::find_on_path("helper").expect("bare name resolved");
+    assert_eq!(
+        found,
+        dir.path().join("helper"),
+        "the bare name resolves on PATH, got: {found:?}"
     );
 }
 

@@ -193,10 +193,23 @@ fn framing_roundtrip() {
 
 #[test]
 fn uri_roundtrip_survives_spaces_and_drive_letters() {
-    let p = PathBuf::from(r"C:\repo dir\src\lib.rs");
-    let uri = path_to_uri(&p);
-    assert_eq!(uri, "file:///C:/repo%20dir/src/lib.rs");
-    assert_eq!(uri_to_path(&uri).unwrap(), p);
+    // The drive-letter shape is Windows-only; space encoding is checked
+    // against each platform's own absolute form.
+    #[cfg(windows)]
+    {
+        let p = PathBuf::from(r"C:\repo dir\src\lib.rs");
+        assert_eq!(path_to_uri(&p), "file:///C:/repo%20dir/src/lib.rs");
+        assert_eq!(uri_to_path("file:///C:/repo%20dir/src/lib.rs").unwrap(), p);
+    }
+    #[cfg(not(windows))]
+    {
+        let p = PathBuf::from("/home/repo dir/src/lib.rs");
+        assert_eq!(path_to_uri(&p), "file:///home/repo%20dir/src/lib.rs");
+        assert_eq!(
+            uri_to_path("file:///home/repo%20dir/src/lib.rs").unwrap(),
+            p
+        );
+    }
 
     let p = PathBuf::from("/home/u/x.rs");
     assert_eq!(path_to_uri(&p), "file:///home/u/x.rs");
@@ -204,8 +217,12 @@ fn uri_roundtrip_survives_spaces_and_drive_letters() {
     assert!(uri_to_path("https://x/y").is_err());
 }
 
+/// Windows-only: the fixture is Windows-shaped (C:\repo workspace,
+/// file:///C:/ URIs, backslash relatives). The platform-independent wire
+/// contract is covered by framing_roundtrip.
 #[test]
 #[serial_test::serial]
+#[cfg(windows)]
 fn references_map_to_pipeline_refs_with_the_anchor_as_definition() {
     let client = connected_client();
     let file = PathBuf::from(r"C:\repo\src\lib.rs");
