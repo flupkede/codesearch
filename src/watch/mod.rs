@@ -1244,9 +1244,13 @@ mod tests {
     /// The default FileIdMap cache walks the whole watched tree with
     /// follow_links on every registration, so a junction-heavy checkout
     /// (bun node_modules) wedged `start` for minutes (todo #330). NoCache
-    /// must keep start off the tree walk entirely.
+    /// must keep start off the tree walk entirely. Windows-only: notify's
+    /// inotify backend dereferences symlinks during recursive registration
+    /// by design, so on Linux the 2s bound measures notify's own walk, not
+    /// ours; FSEvents never walks.
     #[test]
     #[serial]
+    #[cfg(windows)]
     fn watcher_start_returns_promptly_over_junction_expansion() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1280,7 +1284,7 @@ mod tests {
     }
 
     /// Junctions need `mklink /J` (no privilege required); one cmd process for
-    /// all of them. Unix gets a plain std symlink.
+    /// all of them.
     #[cfg(windows)]
     fn make_links(links: &[(PathBuf, PathBuf)]) {
         use std::os::windows::process::CommandExt;
@@ -1308,13 +1312,6 @@ mod tests {
             "junction creation failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-    }
-
-    #[cfg(not(windows))]
-    fn make_links(links: &[(PathBuf, PathBuf)]) {
-        for (link, target) in links {
-            std::os::unix::fs::symlink(target, link).expect("symlink");
-        }
     }
 
     #[tokio::test]
