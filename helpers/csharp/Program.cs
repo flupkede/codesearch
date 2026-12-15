@@ -1193,7 +1193,7 @@ public static class Program
             var line = lines[i].Trim();
             if (!line.StartsWith("Project(", StringComparison.Ordinal)) continue;
 
-            var parts = SplitProjectLine(line);
+            var parts = WorkspaceLoad.SplitProjectLine(line);
             if (parts is null || parts.Length < 2) continue;
 
             var relativePath = parts[1];
@@ -1282,36 +1282,6 @@ public static class Program
         }
         return WorkspaceLoad.DropNestedEntriesForRemovedProjects(
             string.Join(Environment.NewLine, result), removedGuids);
-    }
-
-    /// <summary>
-    /// Splits a .sln Project() line into its quoted segments.
-    /// Returns null if the line doesn't match the expected format.
-    /// </summary>
-    private static string[]? SplitProjectLine(string line)
-    {
-        var eqIdx = line.IndexOf('=');
-        if (eqIdx < 0) return null;
-
-        var afterEq = line.AsSpan()[(eqIdx + 1)..];
-        var segments = new List<string>();
-        int start = -1;
-
-        for (int i = 0; i < afterEq.Length; i++)
-        {
-            if (afterEq[i] == '"')
-            {
-                if (start < 0)
-                    start = i + 1;
-                else
-                {
-                    segments.Add(afterEq.Slice(start, i - start).ToString());
-                    start = -1;
-                }
-            }
-        }
-
-        return segments.Count >= 2 ? segments.ToArray() : null;
     }
 
     // ── MSBuild registration ─────────────────────────────────────────

@@ -133,4 +133,22 @@ public class FilteredSolutionNestedProjectsTests
 
         Assert.Empty(removed);
     }
+
+    [Fact]
+    public void SplitProjectLineReturnsNamePathGuid()
+    {
+        var parts = WorkspaceLoad.SplitProjectLine(
+            $"Project(\"{{9A19103F-16F7-4668-BE54-9A1E7A4F7556}}\") = \"Core.Tests\", \"tests\\Core.Tests.csproj\", \"{RemovedChildGuid}\"");
+
+        Assert.NotNull(parts);
+        Assert.Equal(
+            new[] { "Core.Tests", "tests\\Core.Tests.csproj", RemovedChildGuid }, parts);
+    }
+
+    [Fact]
+    public void SplitProjectLineWithoutEqualsIsNull()
+    {
+        Assert.Null(WorkspaceLoad.SplitProjectLine(
+            "Project(\"{9A19103F-16F7-4668-BE54-9A1E7A4F7556}\") no equals sign"));
+    }
 }

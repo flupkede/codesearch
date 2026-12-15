@@ -116,6 +116,24 @@ internal static class WorkspaceLoad
     /// </summary>
     private static string AbsoluteProjectLine(string line, string solutionDir)
     {
+        var spans = QuotedSpanPositions(line);
+        if (spans.Count < 3) return line;
+        var (s, e) = spans[2];
+        var relative = line[s..e];
+        if (!System.IO.Path.HasExtension(relative) || System.IO.Path.IsPathRooted(relative)) return line;
+        var absolute = System.IO.Path.GetFullPath(System.IO.Path.Combine(solutionDir, relative));
+        return line[..s] + absolute + line[e..];
+    }
+
+    /// <summary>
+    /// Positions of every quoted span on the line — the one quote-scanner for
+    /// .sln parsing: AbsoluteProjectLine rewrites through it, SplitProjectLine
+    /// segments through it, and the NestedProjects drop derives its GUIDs from
+    /// SplitProjectLine, so the exclusion decision (ParseSolutionProjects) and
+    /// the entry cleanup can never drift apart over a quoting edge.
+    /// </summary>
+    private static List<(int Start, int End)> QuotedSpanPositions(string line)
+    {
         var spans = new List<(int Start, int End)>();
         int start = -1;
         for (int i = 0; i < line.Length; i++)
@@ -128,18 +146,33 @@ internal static class WorkspaceLoad
                 start = -1;
             }
         }
-        if (spans.Count < 3) return line;
-        var (s, e) = spans[2];
-        var relative = line[s..e];
-        if (!System.IO.Path.HasExtension(relative) || System.IO.Path.IsPathRooted(relative)) return line;
-        var absolute = System.IO.Path.GetFullPath(System.IO.Path.Combine(solutionDir, relative));
-        return line[..s] + absolute + line[e..];
+        return spans;
+    }
+
+    /// <summary>
+    /// Splits a .sln Project() line into its quoted segments after the first
+    /// '=' — "name", "path", "{guid}". Returns null when the line has no '='
+    /// or fewer than two segments. Moved here from Program.cs so the GUID
+    /// collection below and ParseSolutionProjects parse through one scanner.
+    /// </summary>
+    internal static string[]? SplitProjectLine(string line)
+    {
+        var eqIdx = line.IndexOf('=');
+        if (eqIdx < 0) return null;
+        var segments = QuotedSpanPositions(line)
+            .Where(s => s.Start > eqIdx)
+            .Select(s => line[s.Start..s.End])
+            .ToList();
+        return segments.Count >= 2 ? segments.ToArray() : null;
     }
 
     /// <summary>
     /// The project GUIDs of the Project() lines at skipLineIndices — the last
-    /// quoted span (Project("{type}") = "name", "path", "{guid}"), braced 38
-    /// chars. Lines without such a trailing span contribute nothing. Feeds
+    /// quoted segment after '=' (Project("{type}") = "name", "path", "{guid}"),
+    /// braced 38 chars. Lines without such a trailing segment contribute
+    /// nothing. Parses through SplitProjectLine — the same scanner
+    /// ParseSolutionProjects excludes with — so the two can never disagree
+    /// about what a Project() line says. Feeds
     /// DropNestedEntriesForRemovedProjects; lives here, not in Program.cs, so
     /// the test assembly can compile and drive the collection half too.
     /// </summary>
@@ -150,29 +183,12 @@ internal static class WorkspaceLoad
         foreach (var index in skipLineIndices)
         {
             if (index < 0 || index >= lines.Length) continue;
-            var spans = QuotedSpans(lines[index]);
-            if (spans.Count == 0) continue;
-            var last = spans[^1];
+            var segments = SplitProjectLine(lines[index]);
+            if (segments is null) continue;
+            var last = segments[^1];
             if (last.Length == 38 && last[0] == '{' && last[^1] == '}') guids.Add(last);
         }
         return guids;
-    }
-
-    private static List<string> QuotedSpans(string line)
-    {
-        var spans = new List<string>();
-        int start = -1;
-        for (int i = 0; i < line.Length; i++)
-        {
-            if (line[i] != '"') continue;
-            if (start < 0) start = i + 1;
-            else
-            {
-                spans.Add(line[start..i]);
-                start = -1;
-            }
-        }
-        return spans;
     }
 
     /// <summary>
