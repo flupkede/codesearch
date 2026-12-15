@@ -7841,10 +7841,10 @@ fn render_table_caps_long_alias_and_keeps_columns_on_narrow_terminal() {
 }
 
 /// The composed surfaces must render what the unit tests pin in isolation:
-/// a row with live TS/Rust statuses shows the emoji in the alias column
-/// (the width budget must fit them, not clip), and the footer's language
-/// segments switch between the emoji (icon mode) and the text tags (ascii
-/// mode).
+/// a row with live TS/Rust statuses shows the emoji (Rust) and text tags
+/// (TS) in the alias column — the width budget must fit them, not clip —
+/// and the footer's language segments switch between the emoji (icon mode)
+/// and the text tags (ascii mode); TS and C# are text tags in both.
 #[test]
 #[serial]
 fn render_table_and_footer_compose_the_language_icons() {
@@ -7899,8 +7899,8 @@ fn render_table_and_footer_compose_the_language_icons() {
         crate::serve::tui_common::render_table(f, f.area(), &repos, &mut ts);
     });
     assert!(
-        table.contains('\u{1f7e9}') && table.contains('\u{1f980}'),
-        "TS blue square and Rust crab must render in the alias column, got:\n{table}"
+        table.contains('\u{1f980}') && table.contains(" TS·"),
+        "Rust crab must render in the alias column and TS keeps its text tag, got:\n{table}"
     );
     let footer = draw(&|f| {
         crate::serve::tui_common::render_footer(
@@ -7918,10 +7918,10 @@ fn render_table_and_footer_compose_the_language_icons() {
         );
     });
     assert!(
-        footer.contains('\u{1f7e9}')
-            && footer.contains('\u{1f980}')
-            && footer.contains('\u{1f40d}'),
-        "the footer segments must carry the emoji in icon mode, got:\n{footer}"
+        footer.contains('\u{1f980}')
+            && footer.contains('\u{1f40d}')
+            && footer.contains("TS │ "),
+        "the footer segments must carry the emoji (RS/PY) and the TS text tag in icon mode, got:\n{footer}"
     );
 
     // Ascii mode: the text tags everywhere.
@@ -7953,7 +7953,7 @@ fn render_table_and_footer_compose_the_language_icons() {
         crate::serve::tui_common::render_table(f, f.area(), &repos, &mut ts);
     });
     assert!(
-        table.contains(" TS·") && !table.contains('\u{1f7e9}'),
+        table.contains(" TS·") && !table.contains('\u{1f980}'),
         "ascii mode must render text tags in the alias column, got:\n{table}"
     );
 }
@@ -10966,4 +10966,79 @@ async fn compact_bounded_reports_done_timedout_and_failed_arms() {
         CompactBounded::TimedOut(secs) => assert_eq!(secs, 0),
         other => panic!("a zero bound must surface as TimedOut, got {other:?}"),
     }
+}
+
+/// POST /shutdown must cancel the serve-wide token — the exact TUI `q` /
+/// Ctrl+C path — and answer before the drain completes.
+#[tokio::test]
+async fn shutdown_handler_cancels_the_serve_token() {
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let app = axum::Router::new()
+        .route(
+            SHUTDOWN_PATH,
+            axum::routing::post(crate::serve::shutdown_handler),
+        )
+        .layer(axum::Extension(cancel_token.clone()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}{SHUTDOWN_PATH}"))
+        .send()
+        .await
+        .expect("POST /shutdown must reach the handler");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.expect("JSON body");
+    assert_eq!(body["status"], serde_json::json!("stopping"));
+    assert!(
+        cancel_token.is_cancelled(),
+        "the handler must cancel the serve-wide token"
+    );
+}
+
+/// /shutdown is destructive, so it sits in require_admin_auth's management
+/// set: with CODESEARCH_SERVE_API_KEY configured, an unauthenticated POST is
+/// 401 and the token survives; the keyed POST stops the serve.
+#[tokio::test]
+#[serial]
+async fn shutdown_requires_the_admin_key_when_configured() {
+    let _key = codesearch_core::testing::EnvRestore::set(&[(
+        codesearch_core::constants::SERVE_API_KEY_ENV,
+        "test-admin-key",
+    )]);
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let app = axum::Router::new()
+        .route(
+            SHUTDOWN_PATH,
+            axum::routing::post(crate::serve::shutdown_handler),
+        )
+        .layer(axum::Extension(cancel_token.clone()))
+        .layer(axum::middleware::from_fn(crate::serve::require_admin_auth));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let url = format!("http://{addr}{SHUTDOWN_PATH}");
+    let rejected = reqwest::Client::new().post(&url).send().await.unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(
+        !cancel_token.is_cancelled(),
+        "a rejected request must not stop the serve"
+    );
+
+    let accepted = reqwest::Client::new()
+        .post(&url)
+        .header("X-API-Key", "test-admin-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+    assert!(cancel_token.is_cancelled());
 }

@@ -432,6 +432,12 @@ pub const HEALTHZ_PATH: &str = "/healthz";
 /// MCP endpoint path served by `codesearch serve` (streamable HTTP).
 pub const MCP_ENDPOINT_PATH: &str = "/mcp";
 
+/// POST endpoint that stops a running serve instance gracefully — the same
+/// cancellation the TUI's `q` key and Ctrl+C trigger (drain, helper-children
+/// cleanup, access-time persist, `serve_url` removal). A management endpoint:
+/// requires the admin key when `CODESEARCH_SERVE_API_KEY` is set.
+pub const SHUTDOWN_PATH: &str = "/shutdown";
+
 /// Status endpoint path served by `codesearch serve`.
 /// Returns JSON snapshot of all repo states, sessions, and CPU usage.
 pub const STATUS_PATH: &str = "/status";

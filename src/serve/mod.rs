@@ -53,7 +53,7 @@ use crate::constants::{
     LANG_RUST, LANG_TYPESCRIPT, MAX_INDEXING_SECS, MAX_INDEXING_SECS_ENV, MAX_INDEXING_WAIT_SECS,
     MCP_ENDPOINT_PATH, MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS, REAPER_INTERVAL_SECS,
     REMOTES_PATH, REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH, SERVE_API_KEY_ENV,
-    SERVE_PORT_ENV, STATUS_PATH,
+    SERVE_PORT_ENV, SHUTDOWN_PATH, STATUS_PATH,
 };
 use crate::db_discovery::repos::{
     config_dir, git_common_dir_for, list_worktree_paths, ReposConfig,
@@ -7128,6 +7128,28 @@ async fn reload_handler(
     }
 }
 
+/// Shutdown handler: POST /shutdown
+///
+/// Stops the serve gracefully — the exact TUI `q` / Ctrl+C path: cancels the
+/// serve-wide token, so the axum server drains (bounded), helper children are
+/// killed, access times persist and the `serve_url` file is removed. Returns
+/// immediately; the drain continues in the background.
+async fn shutdown_handler(
+    axum::Extension(cancel_token): axum::Extension<CancellationToken>,
+) -> (
+    axum::http::StatusCode,
+    axum::response::Json<serde_json::Value>,
+) {
+    use axum::http::StatusCode;
+
+    info!("Shutdown requested via POST {SHUTDOWN_PATH} — cancelling the serve token");
+    cancel_token.cancel();
+    (
+        StatusCode::OK,
+        axum::response::Json(json!({"status": "stopping"})),
+    )
+}
+
 /// Reindex handler: POST /repos/{alias}/reindex
 ///
 /// Query params:
@@ -8547,7 +8569,7 @@ fn request_has_valid_api_key(headers: &axum::http::HeaderMap, configured: &str) 
 /// When the env var is unset or empty, all requests pass through (backward compatible).
 ///
 /// Management endpoints are: `POST /repos`, `DELETE /repos/{alias}`,
-/// `POST /repos/{alias}/reindex`, `POST /reload`.
+/// `POST /repos/{alias}/reindex`, `POST /reload`, `POST /shutdown`.
 /// All other routes (health, status, MCP) are always unauthenticated.
 ///
 /// Key comparison is constant-time (see `api_key_matches`).
@@ -8560,6 +8582,7 @@ async fn require_admin_auth(
 
     // Only management endpoints require auth.
     let is_management = matches!(path, "/repos" | "/reload")
+        || path == SHUTDOWN_PATH
         || path.ends_with("/reindex")
         || path.ends_with("/compact")
         || (path.starts_with("/repos/") && method == axum::http::Method::DELETE);
@@ -9444,6 +9467,10 @@ pub async fn run_serve(
         .route("/repos", axum::routing::post(add_repo_handler))
         .route("/repos/{alias}", axum::routing::delete(remove_repo_handler))
         .route("/reload", axum::routing::post(reload_handler))
+        // /shutdown is destructive (stops the serve) and therefore sits in
+        // require_admin_auth's management set: the admin key is required when
+        // CODESEARCH_SERVE_API_KEY is set, open on localhost without one.
+        .route(SHUTDOWN_PATH, axum::routing::post(shutdown_handler))
         .route(
             "/repos/{alias}/reindex",
             axum::routing::post(reindex_handler),
@@ -9497,6 +9524,9 @@ pub async fn run_serve(
         .layer(axum::middleware::from_fn(log_mcp_requests))
         .layer(axum::middleware::from_fn(require_auth_for_network))
         .layer(axum::Extension(network_auth))
+        // The serve-wide token, extracted by the /shutdown handler (the same
+        // cancel the TUI `q` key and the Ctrl+C handler trigger).
+        .layer(axum::Extension(cancel_token.clone()))
         .with_state(serve_state.clone());
 
     // Bind TCP listener BEFORE spawning background warmup, so we know the port is live.
