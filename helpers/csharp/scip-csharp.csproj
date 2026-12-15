@@ -39,7 +39,7 @@
       vulnerable transitive 17.7.2 from Workspaces.MSBuild (NuGet nearest-wins).
       Roslyn itself stays pinned at 4.13.0 for .NET 10 compatibility.
     -->
-    <PackageReference Include="Microsoft.Build.Tasks.Core" Version="17.14.8" ExcludeAssets="runtime" />
+    <PackageReference Include="Microsoft.Build.Tasks.Core" Version="17.14.28" ExcludeAssets="runtime" />
     <!--
       GHSA-846f-f764-76mx (CVE-2026-84008, NU1903 high): SignedCms.CheckSignature
       quadratic CPU exhaustion; transitive 9.0.0 rides in via Tasks.Core. Direct
