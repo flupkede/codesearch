@@ -4257,8 +4257,15 @@ impl ServeState {
             .fetch_add(1, Ordering::Relaxed);
         let stores = match opened {
             OpenedStores::Readonly(s) => {
-                // Already registered as Readonly; touch and return.
-                self.touch_access(alias);
+                // Already registered as Readonly; touch and return. Fan-out
+                // (touch=false) opens take the cold variant — a status
+                // listing must not re-stamp the persisted sidecar (the
+                // warmup age gate's input) any more than a warmup open does.
+                if touch {
+                    self.touch_access(alias);
+                } else {
+                    self.touch_access_cold(alias);
+                }
                 return Ok(s);
             }
             OpenedStores::Write(s) => s,
@@ -4379,7 +4386,12 @@ impl ServeState {
                     stores: stores_arc.clone(),
                 },
             );
-            self.touch_access(alias);
+            // Reaper clock only — the persisted sidecar must not learn
+            // "used today" from a fan-out/status open, or every status
+            // listing re-stamps the whole fleet and the next boot's warmup
+            // gate (CODESEARCH_WARMUP_MAX_AGE_DAYS) sees every repo as
+            // recently used. Same contract as the warmup/cold-open paths.
+            self.touch_access_cold(alias);
             // End only after the insert: until the entry reflects the final
             // state, a live marker is what stops a concurrent touch=true
             // query from transitioning Warm → Write under us.

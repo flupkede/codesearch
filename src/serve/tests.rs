@@ -10748,6 +10748,51 @@ fn cold_touch_does_not_refresh_the_persisted_sidecar() {
     assert!(state.last_access_wall.get("queried").is_some());
 }
 
+#[tokio::test]
+#[serial]
+async fn fanout_open_does_not_refresh_the_persisted_sidecar() {
+    // The fan-out/candidate-detection open (touch=false — status listings,
+    // get_chunk candidate scans) must feed only the reaper clock, never the
+    // persisted wall sidecar: that sidecar IS the warmup age gate's input,
+    // and a status call that re-stamped every opened repo kept the whole
+    // fleet inside CODESEARCH_WARMUP_MAX_AGE_DAYS forever — every boot
+    // warmed everything again (observed: 31 repos at identical 0.2-day
+    // stamps after one status fan-out).
+    let (_tmp, repo_path, state) = state_with_repo("fanout");
+
+    // get_or_open_stores refuses a missing DB (the repo-was-removed guard),
+    // so seed one first via the same allow_create path the brand-new-repo
+    // test uses, then drop it so the fan-out open below does a real open.
+    let db_path = repo_path.join(DB_DIR_NAME);
+    match state.try_open_stores("fanout", &db_path, true, false, None) {
+        Ok(OpenedStores::Write(_)) | Ok(OpenedStores::Readonly(_)) => {}
+        Err(e) => panic!("seeding stores must succeed, got: {e}"),
+    }
+
+    state
+        .get_or_open_stores("fanout", false)
+        .await
+        .expect("fan-out open must succeed");
+    assert!(
+        state.last_access_wall.get("fanout").is_none(),
+        "a fan-out open must not re-stamp the persisted sidecar"
+    );
+    assert!(
+        state.last_access.get("fanout").is_some(),
+        "the reaper clock must still run so fan-out-opened repos get evicted"
+    );
+
+    // A real query open (touch=true) still re-stamps the sidecar.
+    state
+        .get_or_open_stores("fanout", true)
+        .await
+        .expect("query open must succeed");
+    assert!(
+        state.last_access_wall.get("fanout").is_some(),
+        "a real query open must re-stamp the persisted sidecar"
+    );
+}
+
 // ─── Worktree discovery (self-heal for a hook POST lost to a restart) ──
 
 /// Throttle arithmetic: due on a never-run stamp, not due inside the
