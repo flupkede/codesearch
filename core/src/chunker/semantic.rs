@@ -9,6 +9,15 @@ use anyhow::Result;
 use std::path::Path;
 use tree_sitter::Node;
 
+/// A file with any single line longer than [`crate::constants::
+/// CHUNK_MINIFIED_LINE_CHARS`] is machine-generated minified/bundled output:
+/// real source never has 20 KB on one line, vendored bundles always do.
+fn looks_minified(content: &str) -> bool {
+    content
+        .lines()
+        .any(|l| l.len() > crate::constants::CHUNK_MINIFIED_LINE_CHARS)
+}
+
 #[cfg(test)]
 #[path = "semantic_range_tests.rs"]
 mod range_tests;
@@ -39,8 +48,41 @@ impl SemanticChunker {
         self
     }
 
-    /// Chunk a file using semantic analysis
+    /// Chunk a file using semantic analysis, guarded against pathological
+    /// input: minified/bundled single-line assets (content check — the
+    /// filename suffix list cannot catch `pdf.worker.js`) and files that
+    /// produce an absurd chunk count regardless of cause. Both skip the file
+    /// whole (0 chunks): the manager tracks it so it is not reprocessed, and
+    /// search never sees machine-generated noise.
     pub fn chunk_semantic(
+        &mut self,
+        language: Language,
+        path: &Path,
+        content: &str,
+    ) -> Result<Vec<Chunk>> {
+        if looks_minified(content) {
+            tracing::debug!(
+                "skipping minified/bundled file (single line > {} chars): {}",
+                crate::constants::CHUNK_MINIFIED_LINE_CHARS,
+                path.display()
+            );
+            return Ok(Vec::new());
+        }
+        let chunks = self.chunk_semantic_inner(language, path, content)?;
+        if chunks.len() > crate::constants::CHUNK_MAX_CHUNKS_PER_FILE {
+            tracing::warn!(
+                "skipping file producing {} chunks (cap {}): {}",
+                chunks.len(),
+                crate::constants::CHUNK_MAX_CHUNKS_PER_FILE,
+                path.display()
+            );
+            return Ok(Vec::new());
+        }
+        Ok(chunks)
+    }
+
+    /// Unguarded body of [`Self::chunk_semantic`].
+    fn chunk_semantic_inner(
         &mut self,
         language: Language,
         path: &Path,
@@ -1234,6 +1276,55 @@ mixin Walker {
         assert!(
             doc_splits[1].docstring.is_none(),
             "later fragments drop the docstring"
+        );
+    }
+
+    #[test]
+    fn minified_single_line_file_is_skipped_whole() {
+        // The measured production case: pdf.worker.js is one ~1 MB line and
+        // chunked into 8491 chunks (hundreds of MB of index). The content
+        // guard must skip the file whole, suffix or no suffix.
+        let mut chunker = SemanticChunker::new(100, 2000, 10);
+        let minified = format!("!function(){{{}}}();\n", "x".repeat(40_000));
+        let chunks = chunker
+            .chunk_semantic(
+                Language::JavaScript,
+                Path::new("wwwroot/pdf-viewer/pdf.worker.js"),
+                &minified,
+            )
+            .expect("minified skip must not error");
+        assert!(
+            chunks.is_empty(),
+            "a file with a >20k-char line must produce 0 chunks, got {}",
+            chunks.len()
+        );
+
+        // Control: the same volume spread over real lines is indexed.
+        let normal = format!("// header\n{}\n", "let a = 1;\n".repeat(500));
+        let chunks = chunker
+            .chunk_semantic(Language::JavaScript, Path::new("src/normal.js"), &normal)
+            .expect("normal file must not error");
+        assert!(!chunks.is_empty(), "a normal file must still chunk");
+    }
+
+    #[test]
+    fn file_exceeding_the_per_file_chunk_cap_is_skipped_whole() {
+        // Tiny budgets make every line its own chunk: 3000 lines → 3000
+        // chunks, over the 2000 cap → the file is dropped whole (not
+        // truncated, so no partial ghost enters the index).
+        let mut chunker = SemanticChunker::new(1, 10, 0);
+        let content = "let a = 1;\n".repeat(3000);
+        let chunks = chunker
+            .chunk_semantic(
+                Language::JavaScript,
+                Path::new("src/pathological.js"),
+                &content,
+            )
+            .expect("cap skip must not error");
+        assert!(
+            chunks.is_empty(),
+            "a file over the chunk cap must produce 0 chunks, got {}",
+            chunks.len()
         );
     }
 

@@ -1296,6 +1296,19 @@ pub const INCREMENTAL_REFRESH_BATCH_SIZE: usize = 200;
 /// Environment variable to override `INCREMENTAL_REFRESH_BATCH_SIZE`.
 pub const INCREMENTAL_REFRESH_BATCH_SIZE_ENV: &str = "CODESEARCH_INCREMENTAL_BATCH_SIZE";
 
+/// A single source line longer than this marks machine-generated minified or
+/// bundled output (no `.min` suffix needed): measured on BOIN, `pdf.worker.js`
+/// (one ~1 MB line) chunked into 8491 chunks — hundreds of MB of vector +
+/// text + FTS for content no search should index. Such files are tracked with
+/// 0 chunks, like other non-source assets.
+pub const CHUNK_MINIFIED_LINE_CHARS: usize = 20_000;
+
+/// Safety cap on chunks produced by ONE file: a file yielding more than this
+/// floods the index regardless of origin (splitter pathology, generated
+/// tables). The file is skipped whole — warn + 0 chunks — rather than
+/// truncated, so it never re-appears as a partial ghost.
+pub const CHUNK_MAX_CHUNKS_PER_FILE: usize = 2000;
+
 /// Default LMDB map size (MB) for the SCIP symbol index per repo.
 ///
 /// This is virtual address space, not physical memory. On POSIX and Windows the
