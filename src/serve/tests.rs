@@ -5872,6 +5872,70 @@ async fn begin_indexing_rejects_while_any_owner_marker_is_fresh() {
 
 #[tokio::test]
 #[serial]
+async fn force_preemption_cancels_a_warmup_pass_and_takes_over() {
+    // A force reindex is an explicit operator demand: it must cancel the
+    // in-flight warmup (which holds no task-registered token) at its next
+    // boundary check and acquire the alias, not 409 for the warmup's
+    // remaining runtime.
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::MAX_INDEXING_SECS_ENV, "600")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+
+    assert!(state.begin_indexing("preempt", IndexingOwner::Warmup));
+    let token = state.preempt_token("preempt");
+    // Simulate the warmup pass: observes the token, then releases the marker.
+    let sim_state = Arc::clone(&state);
+    let sim = tokio::spawn(async move {
+        while !token.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sim_state.end_indexing("preempt", IndexingOwner::Warmup);
+    });
+
+    let acquired = state
+        .preempt_and_acquire("preempt", Duration::from_secs(10))
+        .await;
+    assert!(acquired, "force must take over from the cancelled warmup");
+    assert!(sim.await.is_ok(), "simulated warmup must exit cleanly");
+    assert!(
+        state.has_text_indexing_marker("preempt"),
+        "the Reindex marker must be held after the takeover"
+    );
+    // The cancelled entry is removed: the next pass gets a fresh token.
+    assert!(
+        !state.preempt_token("preempt").is_cancelled(),
+        "a stale cancelled token must never abort the next warmup"
+    );
+    state.end_indexing("preempt", IndexingOwner::Reindex);
+    assert!(!state.is_indexing("preempt"));
+}
+
+#[tokio::test]
+#[serial]
+async fn force_preemption_gives_up_when_the_holder_never_exits() {
+    // Bounded preemption: a holder that ignores its cancellation keeps the
+    // 409 semantics — force must never proceed while another pass still
+    // owns the alias.
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::MAX_INDEXING_SECS_ENV, "600")]);
+    let state = Arc::new(ServeState::new(ReposConfig::default(), None));
+
+    assert!(state.begin_indexing("stubborn", IndexingOwner::Warmup));
+    // Grab the token but never observe the cancellation.
+    let _never_checked = state.preempt_token("stubborn");
+
+    let acquired = state
+        .preempt_and_acquire("stubborn", Duration::from_millis(200))
+        .await;
+    assert!(
+        !acquired,
+        "force must not take over while the holder still owns the alias"
+    );
+    assert!(state.is_indexing("stubborn"));
+    state.end_indexing("stubborn", IndexingOwner::Warmup);
+    assert!(!state.is_indexing("stubborn"));
+}
+
+#[tokio::test]
+#[serial]
 async fn stale_eviction_is_scoped_to_the_stale_owner() {
     // A stale marker from a leaked task must not block (or cancel for) an
     // owner whose marker is still fresh — and an eviction must not touch

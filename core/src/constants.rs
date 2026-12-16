@@ -816,6 +816,14 @@ pub const WAKE_ENABLED_ENV: &str = "CODESEARCH_WAKE_ENABLED";
 /// the outer bound for the whole shutdown.
 pub const BG_TASK_COOPERATIVE_TIMEOUT_SECS: u64 = 5;
 
+/// How long a `force` reindex waits (seconds) for an preempted in-flight
+/// pass to observe its cancellation and release the alias's indexing
+/// marker before giving up with a 409. Cancellation lands at the next
+/// batch/phase boundary (`ensure_indexing_active`), and one large GPU
+/// embed batch runs for minutes, so the budget must cover one batch —
+/// 5 s (the cooperative join window) is far too tight here.
+pub const FORCE_PREEMPT_WAIT_SECS: u64 = 360;
+
 /// Total wall-clock budget (seconds) `remove_repo` spends retrying a locked
 /// `.codesearch.db` delete after the background task is aborted. An indexing
 /// task that ignores its token is force-aborted, but its `Arc<SharedStores>`

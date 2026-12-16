@@ -370,6 +370,13 @@ pub(crate) struct ServeState {
     /// map so [`Self::sweep_index_tasks`] can reap it — and clean up a removed
     /// repo's DB directory — once it finally exits.
     index_tasks: DashMap<String, IndexTask>,
+    /// Repo alias → cancellation token for indexing passes that have no
+    /// task-registered token of their own (the phase-1 warmup's incremental
+    /// refresh). A `force` reindex cancels the entry so the pass aborts at
+    /// its next batch boundary instead of the force being 409-rejected for
+    /// the whole (possibly hours-long) warmup. The entry is removed on
+    /// cancel so the next pass gets a fresh token.
+    preempt_tokens: DashMap<String, CancellationToken>,
     /// Repo alias → last time [`Self::is_indexing`] / [`Self::sweep_index_tasks`]
     /// warned that a *live* task's marker crossed `MAX_INDEXING_SECS`.
     /// Throttles the wedge warning to once per alias per few minutes.
@@ -604,6 +611,7 @@ impl ServeState {
             open_locks: DashMap::new(),
             fsw_tasks: DashMap::new(),
             index_tasks: DashMap::new(),
+            preempt_tokens: DashMap::new(),
             stale_live_warned: DashMap::new(),
             format_recovery_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             format_recovery_done: DashMap::new(),
@@ -3602,6 +3610,53 @@ impl ServeState {
         }
     }
 
+    /// Get-or-create the preemption token for `alias`'s token-less indexing
+    /// passes (warmup). The pass holds the clone for its whole run; a `force`
+    /// reindex cancels it via [`Self::cancel_preempt`].
+    fn preempt_token(&self, alias: &str) -> CancellationToken {
+        self.preempt_tokens
+            .entry(alias.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Cancel and drop `alias`'s preemption token. Removal matters: the next
+    /// pass must get a fresh token, or every warmup after one preemption
+    /// would abort instantly at its first boundary check.
+    fn cancel_preempt(&self, alias: &str) {
+        if let Some((_, token)) = self.preempt_tokens.remove(alias) {
+            token.cancel();
+        }
+    }
+
+    /// Force-only admission: cancel every cancellable in-flight indexing for
+    /// `alias` (the warmup preemption token, plus any tracked reindex task
+    /// via [`Self::await_index_task`]), wait up to `wait_budget` for the
+    /// alias's indexing markers to clear (a cancelled pass observes its
+    /// token only at the next batch boundary, and one large embed batch runs
+    /// for minutes), then acquire the `Reindex` marker. Returns `false` when
+    /// the holder did not exit within the budget — the caller then 409s
+    /// exactly as before, never proceeding while another pass still owns
+    /// the alias.
+    async fn preempt_and_acquire(&self, alias: &str, wait_budget: Duration) -> bool {
+        self.cancel_preempt(alias);
+        self.await_index_task(alias).await;
+        let deadline = tokio::time::Instant::now() + wait_budget;
+        while self.is_indexing(alias) {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    "Force reindex for '{}' preempted in-flight work but it did not exit \
+                     within {}s — rejecting",
+                    alias,
+                    wait_budget.as_secs()
+                );
+                return false;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        self.begin_indexing(alias, IndexingOwner::Reindex)
+    }
+
     /// Classify an `io::Error` from `remove_dir_all` as a transient "DB is
     /// locked / in use" failure worth retrying (sharing/lock violation or
     /// access-denied on Windows, or a message hinting the dir is in use),
@@ -4035,10 +4090,14 @@ impl ServeState {
             );
             return Ok(());
         }
-        // Warmup runs at startup (pre-warm), never in response to a user action,
-        // so it is given a fresh token that is never cancelled — the refresh runs
-        // to completion. A real user-initiated cancel routes through the
-        // RepoState::Write token owned by the live task instead.
+        // Warmup runs at startup (pre-warm), never in response to a user action.
+        // Its token lives in `preempt_tokens` rather than being a throwaway
+        // `CancellationToken::new()`: a `force` reindex must be able to cancel
+        // an in-flight warmup pass (which can run for hours on a large repo)
+        // instead of being 409-rejected by it. A real user-initiated cancel
+        // routes through the RepoState::Write token owned by the live task
+        // instead.
+        let preempt = self.preempt_token(alias);
         let pool = self.embedding_pool();
         // Large-repo warmups run past MAX_INDEXING_SECS; the per-batch heartbeat
         // keeps the marker alive so the reaper and FSW keep honouring it.
@@ -4060,7 +4119,7 @@ impl ServeState {
                 &path,
                 &db_path,
                 &stores,
-                &CancellationToken::new(),
+                &preempt,
                 Some(&pool),
                 Some(&heartbeat),
             )
@@ -7350,8 +7409,22 @@ async fn reindex_handler(
     let db_path = project_path.join(DB_DIR_NAME);
     let alias_bg = alias.clone();
 
-    // Concurrent reindex guard — reject if this alias is already being reindexed
-    if !state.begin_indexing(&alias_bg, IndexingOwner::Reindex) {
+    // Concurrent reindex guard. A plain reindex is rejected while another
+    // pass owns the alias, but `force` is an explicit operator demand and
+    // WINS: it preempts the in-flight work (warmup pass / tracked reindex
+    // task — cancelled at their next batch boundary) and takes over, instead
+    // of 409-ing for the remaining runtime of a possibly hours-long warmup.
+    let acquired = if force {
+        state
+            .preempt_and_acquire(
+                &alias_bg,
+                Duration::from_secs(crate::constants::FORCE_PREEMPT_WAIT_SECS),
+            )
+            .await
+    } else {
+        state.begin_indexing(&alias_bg, IndexingOwner::Reindex)
+    };
+    if !acquired {
         return (
             StatusCode::CONFLICT,
             axum::response::Json(json!({
