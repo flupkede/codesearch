@@ -1,10 +1,8 @@
 [build]
-# Target dir inside the repo, under the gitignored .tmp/: the machine AV
-# watches everything outside the repo (the old ../target included) and
-# silently locks fresh binaries there — links and test spawns die with
-# exit 127 and no diagnostics. .tmp/ is covered by the hidden-dir
-# gitignore block, so the source tree stays clean either way.
-target-dir = ".tmp/target"
+# Target dir OUTSIDE the repo tree but inside the AI work folder: the repo
+# tree stays clean and .tmp/ is not used for build output (2026-12-16,
+# Filip's call — overrides the earlier AV-lock rationale).
+target-dir = "../target"
 
 # Fast debug builds: rust-lld links several times faster than link.exe.
 # Debug-only policy (issue #192): release builds ship via release.yml and are
