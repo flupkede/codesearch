@@ -73,7 +73,6 @@ impl BatchEmbedder {
     }
 
     /// Create with custom batch size
-    #[allow(dead_code)] // Reserved for custom batch configuration
     pub fn with_batch_size(embedder: Arc<Mutex<Box<dyn Embedder>>>, batch_size: usize) -> Self {
         Self {
             embedder,

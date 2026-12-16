@@ -180,7 +180,13 @@ impl EmbeddingModel {
     }
     pub fn batch_size(&self) -> usize {
         match self {
-            Self::Local(model) => super::FastEmbedder::effective_batch_size(*model).max(1),
+            // The process-global placement, not an instance flag: this sizes
+            // the pool's lock-yield granularity, and the pool's primary
+            // embedder is the GPU one whenever the process has one.
+            Self::Local(model) => {
+                super::FastEmbedder::effective_batch_size(*model, super::embedder::gpu_active())
+                    .max(1)
+            }
             Self::ActiveRemote => active_config().embed_batch_size,
         }
     }

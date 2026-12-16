@@ -504,18 +504,25 @@ impl SymbolRebuildQueue {
 }
 
 /// Where an embed pass gets its `EmbeddingService`: the serve-wide pool
-/// (which already holds the persistent cache's LMDB env open) or a fresh
-/// service (CLI / standalone MCP, own process).
+/// (which already holds the persistent cache's LMDB env open), the pool's
+/// CPU-pinned full-index twin (force / new-repo builds — full power, no GPU
+/// duty), or a fresh service (CLI / standalone MCP, own process).
 enum EmbeddingSource {
     Pool(Arc<EmbeddingServicePool>),
+    CpuFull(Arc<EmbeddingServicePool>),
     Fresh,
 }
 
-/// Decide the embed source from the optional pool. Pure seam so the
-/// `Some`/`None` arm choice shared by both embed call sites is unit-testable
-/// without loading a model.
-fn embed_service_choice(pool: Option<&Arc<EmbeddingServicePool>>) -> EmbeddingSource {
+/// Decide the embed source from the optional pool and whether this is a
+/// full-index pass (force rebuild / brand-new repo — every file embeds).
+/// Pure seam so the arm choice shared by both embed call sites is
+/// unit-testable without loading a model.
+fn embed_service_choice(
+    pool: Option<&Arc<EmbeddingServicePool>>,
+    full_index: bool,
+) -> EmbeddingSource {
     match pool {
+        Some(p) if full_index => EmbeddingSource::CpuFull(Arc::clone(p)),
         Some(p) => EmbeddingSource::Pool(Arc::clone(p)),
         None => EmbeddingSource::Fresh,
     }
@@ -805,6 +812,7 @@ impl IndexManager {
             cancel_token,
             embedding_pool,
             heartbeat,
+            false,
         )
         .await
     }
@@ -822,6 +830,7 @@ impl IndexManager {
         cancel_token: &CancellationToken,
         embedding_pool: Option<&Arc<EmbeddingServicePool>>,
         heartbeat: Option<&IndexingHeartbeat>,
+        full_index: bool,
     ) -> Result<()> {
         use crate::cache::FileMetaStore;
         use crate::file::FileWalker;
@@ -1015,6 +1024,7 @@ impl IndexManager {
                 cancel_token,
                 embedding_pool,
                 heartbeat,
+                full_index,
             )
             .await?;
         }
@@ -1080,6 +1090,7 @@ impl IndexManager {
         cancel_token: &CancellationToken,
         embedding_pool: Option<&Arc<EmbeddingServicePool>>,
         heartbeat: Option<&IndexingHeartbeat>,
+        full_index: bool,
     ) -> Result<usize> {
         use crate::chunker::SemanticChunker;
         use crate::embed::EmbeddingService;
@@ -1169,7 +1180,7 @@ impl IndexManager {
             // DURING the (long, core-saturating) embed pass is observed
             // per-file, not only once the whole batch returns.
             let batch_cancel = cancel_token.clone();
-            let embed_source = embed_service_choice(embedding_pool);
+            let embed_source = embed_service_choice(embedding_pool, full_index);
             // Per-file progress from inside the blocking closure: a batch can
             // run minutes, and the counter should move per file, not per batch.
             let progress_for_batch = progress.clone();
@@ -1237,6 +1248,11 @@ impl IndexManager {
                     let embedded = match embed_source {
                         EmbeddingSource::Pool(pool) => {
                             pool.embed_chunks_yielding(embed_model, all_chunks, embed_pause)?
+                        }
+                        EmbeddingSource::CpuFull(pool) => {
+                            // Full-power CPU rebuild: no pause, no GPU duty —
+                            // the twin exists to use the whole machine.
+                            pool.embed_chunks_full_index(embed_model, all_chunks)?
                         }
                         EmbeddingSource::Fresh => {
                             let mut embedding_service = EmbeddingService::with_cache_dir(
@@ -1662,6 +1678,8 @@ impl IndexManager {
         info!("✅ Stores cleared, metadata preserved. Starting full reindex...");
 
         // ── Step 5: Reindex — all files treated as "changed" since metadata is empty ──
+        // full_index=true: every file embeds, so the pass runs on the CPU
+        // twin at full power instead of the duty-capped GPU embedder.
         Self::perform_incremental_refresh_inner(
             codebase_path,
             db_path,
@@ -1669,6 +1687,7 @@ impl IndexManager {
             cancel_token,
             embedding_pool,
             None,
+            true,
         )
         .await
     }
@@ -3155,6 +3174,7 @@ impl IndexManager {
                     cancel_token,
                     embedding_pool,
                     None,
+                    false,
                 )
                 .await
             };
@@ -3510,6 +3530,12 @@ impl IndexManager {
                         cancel_token,
                         embedding_pool,
                         None,
+                        // A branch switch can flip most of the tree at once;
+                        // it is a full-index pass in everything but name, so
+                        // it embeds on the CPU twin at full power (with the
+                        // pool absent — CLI/standalone — the Fresh arm keeps
+                        // the old behavior).
+                        true,
                     )
                     .await
                 };
@@ -4150,17 +4176,35 @@ mod tests {
     }
 
     /// The pool arm must be taken exactly when a pool is present, carrying
-    /// that same pool; `None` must select a fresh service. Pins the arm
+    /// that same pool; `None` must select a fresh service; a full-index
+    /// pass (force / new-repo) must select the CPU twin arm. Pins the arm
     /// selection both embed call sites share — no model is loaded here
     /// (`EmbeddingServicePool::new` is a plain constructor).
     #[test]
     fn embed_service_choice_selects_pool_when_present_and_fresh_when_none() {
         let pool = Arc::new(EmbeddingServicePool::new(None));
-        match embed_service_choice(Some(&pool)) {
+        match embed_service_choice(Some(&pool), false) {
             EmbeddingSource::Pool(p) => assert!(Arc::ptr_eq(&p, &pool)),
+            EmbeddingSource::CpuFull(_) => {
+                panic!("Some(pool) with full_index=false must not select CpuFull")
+            }
             EmbeddingSource::Fresh => panic!("Some(pool) must select Pool, got Fresh"),
         }
-        assert!(matches!(embed_service_choice(None), EmbeddingSource::Fresh));
+        match embed_service_choice(Some(&pool), true) {
+            EmbeddingSource::CpuFull(p) => assert!(Arc::ptr_eq(&p, &pool)),
+            EmbeddingSource::Pool(_) => panic!("full-index must select CpuFull, got Pool"),
+            EmbeddingSource::Fresh => {
+                panic!("full-index with a pool must select CpuFull, got Fresh")
+            }
+        }
+        assert!(matches!(
+            embed_service_choice(None, false),
+            EmbeddingSource::Fresh
+        ));
+        assert!(matches!(
+            embed_service_choice(None, true),
+            EmbeddingSource::Fresh
+        ));
     }
 
     /// Helper: create metadata.json in db_path with given dimensions
@@ -5737,6 +5781,7 @@ mod tests {
             &CancellationToken::new(),
             Some(&pool),
             None,
+            false,
         )
         .await;
 
@@ -5810,6 +5855,7 @@ mod tests {
             &CancellationToken::new(),
             Some(&pool),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -5831,6 +5877,7 @@ mod tests {
             &CancellationToken::new(),
             Some(&pool),
             None,
+            false,
         )
         .await
         .unwrap();

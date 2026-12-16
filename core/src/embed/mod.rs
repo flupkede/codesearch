@@ -64,6 +64,13 @@ pub struct EmbeddingService {
     model_type: EmbeddingModel,
     query_cache: QueryCache,
     persistent_cache: Option<PersistentEmbeddingCache>,
+    /// CPU-pinned twin embedder for full-index passes (force / new-repo
+    /// builds), created lazily on the first call. `None` until then and
+    /// permanently for remote models (the "device" of an API embedder is
+    /// the remote endpoint; there is nothing to offload). Shares this
+    /// service's persistent cache — the twin exists to run inference on
+    /// all cores, not to open a second LMDB env.
+    full_index_embedder: Option<BatchEmbedder>,
 }
 
 impl EmbeddingService {
@@ -132,6 +139,7 @@ impl EmbeddingService {
             model_type,
             query_cache,
             persistent_cache,
+            full_index_embedder: None,
         })
     }
 
@@ -144,14 +152,70 @@ impl EmbeddingService {
         &mut self,
         chunks: Vec<crate::chunker::Chunk>,
     ) -> Result<Vec<EmbeddedChunk>> {
+        self.embed_chunks_with_sink(chunks, false)
+    }
+
+    /// Embed a batch of chunks for a FULL-INDEX pass (force / new-repo build):
+    /// cache hits come from the shared persistent cache exactly as above, but
+    /// misses run on the CPU-pinned twin embedder — all cores, full adaptive
+    /// batch, no GPU involvement — so a rebuild does not compete with (or
+    /// throttle) interactive traffic on the pool's GPU embedder.
+    pub fn embed_chunks_full_index(
+        &mut self,
+        chunks: Vec<crate::chunker::Chunk>,
+    ) -> Result<Vec<EmbeddedChunk>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A remote embedder's "device" is the endpoint — nothing to offload.
+        if matches!(self.model_type, EmbeddingModel::ActiveRemote) {
+            return self.embed_chunks(chunks);
+        }
+        if self.full_index_embedder.is_none() {
+            let EmbeddingModel::Local(local) = &self.model_type else {
+                anyhow::bail!("full-index twin requires a local model");
+            };
+            let embedder: Box<dyn Embedder> = Box::new(embedder::FastEmbedder::with_device(
+                *local,
+                None,
+                crate::limits::EmbedDevice::Cpu,
+            )?);
+            tracing::info!(
+                "full-index pass embedding on the CPU (all cores, adaptive batch); the GPU \
+                 embedder stays free for interactive traffic"
+            );
+            self.full_index_embedder = Some(BatchEmbedder::with_batch_size(
+                Arc::new(Mutex::new(embedder)),
+                256,
+            ));
+        }
+        self.embed_chunks_with_sink(chunks, true)
+    }
+
+    /// Shared body of [`Self::embed_chunks`] and
+    /// [`Self::embed_chunks_full_index`]: persistent-cache lookup, sink
+    /// selection for the misses, write-back, eviction, order restore.
+    fn embed_chunks_with_sink(
+        &mut self,
+        chunks: Vec<crate::chunker::Chunk>,
+        use_full_index_twin: bool,
+    ) -> Result<Vec<EmbeddedChunk>> {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
 
         let persistent_cache = self.persistent_cache.as_ref();
         if persistent_cache.is_none() {
-            // No persistent cache — use in-memory only path
-            return self.cached_embedder.embed_chunks(chunks);
+            // No persistent cache — in-memory only path
+            return if use_full_index_twin {
+                let twin = self
+                    .full_index_embedder
+                    .as_mut()
+                    .expect("caller ensures the twin before selecting it");
+                twin.embed_chunks(chunks)
+            } else {
+                self.cached_embedder.embed_chunks(chunks)
+            };
         }
         let cache = persistent_cache.unwrap();
 
@@ -173,11 +237,19 @@ impl EmbeddingService {
         let cache_hits = results.len();
         let cache_misses = misses.len();
 
-        // Phase 2: Embed cache misses via the normal pipeline (ONNX inference)
+        // Phase 2: Embed cache misses via the selected sink (ONNX inference)
         if !misses.is_empty() {
             let miss_chunks: Vec<crate::chunker::Chunk> =
                 misses.iter().map(|(_, c)| c.clone()).collect();
-            let embedded = self.cached_embedder.embed_chunks(miss_chunks)?;
+            let embedded = if use_full_index_twin {
+                let twin = self
+                    .full_index_embedder
+                    .as_mut()
+                    .expect("caller ensures the twin before selecting it");
+                twin.embed_chunks(miss_chunks)?
+            } else {
+                self.cached_embedder.embed_chunks(miss_chunks)?
+            };
 
             // Phase 3: Store newly computed embeddings in persistent cache
             let entries: Vec<(&str, &[f32])> = embedded
@@ -608,6 +680,33 @@ impl EmbeddingServicePool {
         }
         Ok(out)
     }
+
+    /// Full-index variant of [`Self::embed_chunks_yielding`] for force /
+    /// new-repo builds: same per-group lock granularity (an interactive
+    /// query never waits behind more than one group), but the misses run
+    /// on the service's CPU-pinned twin at full power — no `pause`, no GPU
+    /// duty cycle. Cache hits still come from the shared persistent cache.
+    pub fn embed_chunks_full_index(
+        &self,
+        model: impl Into<EmbeddingModel>,
+        chunks: Vec<crate::chunker::Chunk>,
+    ) -> Result<Vec<EmbeddedChunk>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let model = model.into();
+        let service = self.get(model)?;
+        let group_size = model.batch_size();
+        let mut out: Vec<EmbeddedChunk> = Vec::with_capacity(chunks.len());
+        for group in chunks.chunks(group_size) {
+            let mut guard = service
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut embedded = guard.embed_chunks_full_index(group.to_vec())?;
+            out.append(&mut embedded);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -627,24 +726,24 @@ mod tests {
     fn effective_batch_size_defaults_by_dimensions_and_env_overrides() {
         let _unset = crate::testing::EnvRestore::remove(&["CODESEARCH_BATCH_SIZE"]);
         assert_eq!(
-            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q, false),
             256,
             "384-dim models use 256-text mini-batches"
         );
         assert_eq!(
-            FastEmbedder::effective_batch_size(ModelType::EmbeddingGemma300MQ4),
+            FastEmbedder::effective_batch_size(ModelType::EmbeddingGemma300MQ4, false),
             128,
             "768-dim models use 128-text mini-batches"
         );
         assert_eq!(
-            FastEmbedder::effective_batch_size(ModelType::BGELargeENV15),
+            FastEmbedder::effective_batch_size(ModelType::BGELargeENV15, false),
             64,
             ">768-dim models use 64-text mini-batches"
         );
 
         let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "96")]);
         assert_eq!(
-            FastEmbedder::effective_batch_size(ModelType::EmbeddingGemma300MQ4),
+            FastEmbedder::effective_batch_size(ModelType::EmbeddingGemma300MQ4, false),
             96,
             "CODESEARCH_BATCH_SIZE must win over the adaptive default"
         );
@@ -659,6 +758,21 @@ mod tests {
             .embed_chunks_yielding(ModelType::default(), Vec::new(), std::time::Duration::ZERO)
             .expect("empty embed must succeed");
         assert!(out.is_empty());
+    }
+
+    /// Same no-op contract for the full-index variant: an empty batch must
+    /// not lazily materialise the CPU twin (or load any model).
+    #[test]
+    fn embed_chunks_full_index_empty_is_a_noop() {
+        let pool = EmbeddingServicePool::new(None);
+        let out = pool
+            .embed_chunks_full_index(ModelType::default(), Vec::new())
+            .expect("empty full-index embed must succeed");
+        assert!(out.is_empty());
+        assert!(
+            pool.get_if_cached(ModelType::default()).is_none(),
+            "the empty batch must not have loaded the model"
+        );
     }
 
     /// `get_if_cached` is the search-path gate: it must answer "not loaded"
@@ -728,6 +842,7 @@ mod tests {
                 model_type: model,
                 query_cache: QueryCache::new(),
                 persistent_cache: None,
+                full_index_embedder: None,
             })),
             last_used: Instant::now()
                 .checked_sub(idle)

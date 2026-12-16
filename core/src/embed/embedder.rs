@@ -341,6 +341,12 @@ const GPU_ACTIVATION_BUDGET: f64 = 64.0;
 pub struct FastEmbedder {
     model: TextEmbedding,
     model_type: ModelType,
+    /// Whether THIS instance runs on the GPU execution provider. Instance
+    /// state, not the `GPU_ACTIVE` global: a CPU-pinned full-index twin
+    /// living next to the pool's GPU embedder must keep CPU-sized batches
+    /// (and vice versa) — the global only answers "does the process have
+    /// a GPU embedder at all" for the pool's duty-pause decision.
+    gpu_active: bool,
 }
 
 impl FastEmbedder {
@@ -359,7 +365,19 @@ impl FastEmbedder {
         model_type: ModelType,
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
-        Self::init(model_type, cache_dir, false)
+        Self::init(model_type, cache_dir, false, None)
+    }
+
+    /// Create a new embedder pinned to a specific device. The full-index
+    /// CPU twin is built through here (`EmbedDevice::Cpu`): a force/new
+    /// rebuild runs full-power on all cores while the pool's GPU embedder
+    /// keeps serving interactive traffic under its batch/duty caps.
+    pub fn with_device(
+        model_type: ModelType,
+        cache_dir: Option<&std::path::Path>,
+        device: crate::limits::EmbedDevice,
+    ) -> Result<Self> {
+        Self::init(model_type, cache_dir, false, Some(device))
     }
 
     /// Create a new embedder with the fastembed download progress bar visible.
@@ -372,13 +390,14 @@ impl FastEmbedder {
         cache_dir: Option<&std::path::Path>,
         show_download_progress: bool,
     ) -> Result<Self> {
-        Self::init(model_type, cache_dir, show_download_progress)
+        Self::init(model_type, cache_dir, show_download_progress, None)
     }
 
     fn init(
         model_type: ModelType,
         cache_dir: Option<&std::path::Path>,
         show_download_progress: bool,
+        device_override: Option<crate::limits::EmbedDevice>,
     ) -> Result<Self> {
         super::ensure_onnx_runtime()?;
 
@@ -391,7 +410,10 @@ impl FastEmbedder {
             );
         }
 
-        let device = crate::limits::embed_device()?;
+        let device = match device_override {
+            Some(pinned) => pinned,
+            None => crate::limits::embed_device()?,
+        };
 
         // GPU first, CPU last: ONNX Runtime walks the list in order and falls
         // back to the next provider when one cannot claim the session.
@@ -484,30 +506,59 @@ impl FastEmbedder {
         // Unset leaves fastembed/ONNX Runtime at its default (all cores): one
         // inference alone can saturate a large machine, which starves every
         // other task on a shared box. See `crate::limits`.
+        //
+        // The CPU-pinned full-index twin defaults to cores - 2 instead of all
+        // cores: full-power rebuilds are background work, and the historical
+        // behavior left two cores for the desktop. An explicit env value still
+        // wins for both placements.
         let options = match crate::limits::embed_threads() {
             Some(threads) => options.with_intra_threads(threads),
+            None if device_override.is_some() => {
+                let free = std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(2))
+                    .unwrap_or(1)
+                    .max(1);
+                tracing::info!(
+                    "full-index CPU twin using {free} thread(s) (cores - 2; set \
+                     CODESEARCH_EMBED_THREADS to override)"
+                );
+                options.with_intra_threads(free)
+            }
             None => options,
         };
 
         let model = TextEmbedding::try_new(options)
             .map_err(|e| anyhow!("Failed to initialize embedding model: {}", e))?;
 
-        GPU_ACTIVE.store(gpu_active, Ordering::Relaxed);
+        // Store only the positive: a CPU-pinned twin initialising after (or
+        // before) the pool's GPU embedder must never clear the process-wide
+        // flag — the pool's duty-pause consults it, and a false from the
+        // twin would silently unthrottle GPU bursts.
         if gpu_active {
+            GPU_ACTIVE.store(true, Ordering::Relaxed);
             tracing::info!(
                 "embedding on the GPU execution provider; adaptive mini-batch capped at {GPU_BATCH_CAP}"
             );
         }
 
-        Ok(Self { model, model_type })
+        Ok(Self {
+            model,
+            model_type,
+            gpu_active,
+        })
     }
     /// Mini-batch size for a single ONNX `embed` call: `CODESEARCH_BATCH_SIZE`
     /// when set, otherwise adaptive by model dimensions.
     ///
+    /// `gpu_active` is the CALLING instance's placement, not the process
+    /// global: the pool's GPU embedder caps at `GPU_BATCH_CAP`, the
+    /// CPU-pinned full-index twin keeps the full adaptive size (256 for
+    /// MiniLM-class) — full-power CPU rebuilds were the point of the twin.
+    ///
     /// Shared by [`Self::embed_batch`] and the serve pool's interleaved batch
     /// loop (`EmbeddingServicePool::embed_chunks_yielding`), so both agree on
     /// how long one ONNX call (and therefore one lock acquisition) lasts.
-    pub fn effective_batch_size(model_type: ModelType) -> usize {
+    pub fn effective_batch_size(model_type: ModelType, gpu_active: bool) -> usize {
         // Explicit override (tune with CODESEARCH_BATCH_SIZE=N); values below
         // the 16-text batching floor or unparseable fall back to the default.
         if let Some(env_size) = crate::limits::embed_batch_size() {
@@ -520,7 +571,7 @@ impl FastEmbedder {
             d if d <= 768 => 128, // Medium models (BGE-base, Jina etc.)
             _ => 64,              // Large models (BGE-large, MxBai etc.)
         };
-        if GPU_ACTIVE.load(Ordering::Relaxed) {
+        if gpu_active {
             // On GPU, activations scale with batch × seq²; this static cap
             // protects the free VRAM window alongside the longest-text guard
             // in embed_batch. An explicit CODESEARCH_BATCH_SIZE above wins
@@ -535,13 +586,13 @@ impl FastEmbedder {
     /// Uses adaptive batch size based on model dimensions
     /// Can be overridden with CODESEARCH_BATCH_SIZE environment variable
     pub fn embed_batch(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        let batch_size = Self::effective_batch_size(self.model_type);
+        let batch_size = Self::effective_batch_size(self.model_type, self.gpu_active);
         // On GPU the mini-batch must also respect the longest text: activations
         // scale with batch × seq², and one long chunk pushes DirectML past free
         // VRAM into system-memory heaps — measured 5x slower than CPU at
         // 128 × 512. Shrinking by longest text keeps the GPU 4x faster per
         // chunk than the CPU.
-        let batch_size = if GPU_ACTIVE.load(Ordering::Relaxed) {
+        let batch_size = if self.gpu_active {
             Self::gpu_batch_cap_for(&texts, batch_size)
         } else {
             batch_size
@@ -763,21 +814,23 @@ mod tests {
     #[serial_test::serial]
     fn gpu_active_caps_the_adaptive_batch_but_not_the_env_override() {
         let _env = crate::testing::EnvRestore::remove(&["CODESEARCH_BATCH_SIZE"]);
-        let prev = GPU_ACTIVE.load(Ordering::Relaxed);
-        GPU_ACTIVE.store(true, Ordering::Relaxed);
         assert_eq!(
-            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q, true),
             GPU_BATCH_CAP,
             "384-dim adaptive 256 must cap to GPU_BATCH_CAP on GPU"
+        );
+        assert_eq!(
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q, false),
+            256,
+            "the CPU-pinned twin keeps the full adaptive size — full-power rebuilds"
         );
 
         let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "512")]);
         assert_eq!(
-            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
+            FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q, true),
             512,
             "explicit CODESEARCH_BATCH_SIZE wins over the static cap even on GPU"
         );
-        GPU_ACTIVE.store(prev, Ordering::Relaxed);
     }
 
     /// The VRAM guard shrinks a mini-batch by its longest text (token
