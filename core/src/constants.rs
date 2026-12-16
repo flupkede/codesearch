@@ -711,6 +711,27 @@ pub const MAX_INDEXING_WAIT_SECS: f64 = 300.0;
 /// `MAX_INDEXING_SECS` mid-run. Must stay well below that threshold.
 pub const INDEXING_MARKER_HEARTBEAT_SECS: u64 = 60;
 
+/// Upper bound on how long a symbol rebuild waits for its alias's text
+/// pass to finish and free memory to recover above the
+/// `CODESEARCH_MIN_FREE_MB` floor before spawning its (multi-GiB) helper.
+/// Bounded, never unbounded: a stuck text pass must not pin the rebuild
+/// forever — after the cap it proceeds with a warning, restoring the old
+/// behaviour. 15 min covers a full force-reindex embed wave.
+pub const SYMBOL_REBUILD_ADMISSION_WAIT_SECS: u64 = 900;
+
+/// Environment override for [`SYMBOL_REBUILD_ADMISSION_WAIT_SECS`] —
+/// exists so tests can shrink the budget instead of sleeping minutes.
+pub const SYMBOL_REBUILD_ADMISSION_WAIT_SECS_ENV: &str =
+    "CODESEARCH_SYMBOL_REBUILD_ADMISSION_WAIT_SECS";
+
+/// [`SYMBOL_REBUILD_ADMISSION_WAIT_SECS`] from the environment.
+pub fn symbol_rebuild_admission_wait_secs() -> u64 {
+    env_resolved(
+        SYMBOL_REBUILD_ADMISSION_WAIT_SECS_ENV,
+        SYMBOL_REBUILD_ADMISSION_WAIT_SECS,
+    )
+}
+
 /// How long an MCP handler may wait for the vector-store read lock before
 /// giving up with a "store busy" error.
 ///

@@ -6793,6 +6793,39 @@ impl Drop for IndexingMarkerGuard {
 /// its outcome. Fire-and-forget callers ignore it; the blocking refresh
 /// uses it to answer `busy` instead of misreading a skipped pass as a
 /// failed one.
+/// Bounded wait before spawning a multi-GiB symbol helper: proceed only once
+/// free memory is above the `CODESEARCH_MIN_FREE_MB` floor (0 = no wait).
+/// Never unbounded — after [`symbol_rebuild_admission_wait_secs`] it
+/// proceeds with a warning, restoring the pre-floor behaviour.
+async fn wait_for_symbol_admission(alias: &str) {
+    let floor = codesearch_core::limits::min_free_mb();
+    if floor == 0 {
+        return;
+    }
+    let budget = std::time::Duration::from_secs(
+        codesearch_core::constants::symbol_rebuild_admission_wait_secs(),
+    );
+    let deadline = tokio::time::Instant::now() + budget;
+    while codesearch_core::limits::available_memory_mb() < floor {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "🔬 symbol rebuild for '{}' proceeding below the {} MB free-memory \
+                 floor — waited the full admission budget",
+                alias,
+                floor
+            );
+            return;
+        }
+        tracing::info!(
+            "🔬 symbol rebuild for '{}' waiting: free memory below the {} MB floor \
+             (CODESEARCH_MIN_FREE_MB) — retrying until the admission budget is spent",
+            alias,
+            floor
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
 async fn trigger_symbol_rebuild(
     alias: &str,
     project_path: &Path,
@@ -6833,6 +6866,17 @@ async fn trigger_symbol_rebuild(
         );
         return false;
     }
+
+    // Admission wait: a multi-GiB symbol helper (rust-analyzer) spawned while
+    // free memory is below the CODESEARCH_MIN_FREE_MB floor dies on its
+    // first sizeable allocation (fast-fail 0xC0000409, allocation failure —
+    // observed at 2, 3 and 4 GiB caps while a concurrent embed wave's dirty
+    // writeback squeezed the machine to ~550 MB free). Text jobs already
+    // wait for the floor via the JobGate; this path bypassed it. Memory-only
+    // by design: marker-based waiting would deadlock on the caller's own
+    // Reindex marker (the reindex/add-repo tasks legitimately hold it while
+    // triggering this).
+    wait_for_symbol_admission(alias).await;
 
     tracing::info!("🔬 symbol reindex triggered for '{}' ({})", alias, lang);
     if is_csharp {

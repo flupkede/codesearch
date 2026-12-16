@@ -7092,6 +7092,55 @@ async fn trigger_symbol_rebuild_clears_a_pre_mark_when_not_applicable() {
     );
 }
 
+/// The symbol-rebuild admission wait: floor 0 never waits; a floor the
+/// machine can never meet still proceeds once the (env-shrunk) budget is
+/// spent — bounded, never a pin. Env-mutating, hence `#[serial]`.
+#[tokio::test]
+#[serial]
+async fn symbol_admission_wait_is_bounded_and_skippable() {
+    use crate::testing::EnvRestore;
+
+    // Floor disabled: returns without sleeping, whatever the budget.
+    {
+        let _env = EnvRestore::set(&[
+            (crate::limits::MIN_FREE_MB_ENV, "0"),
+            (
+                crate::constants::SYMBOL_REBUILD_ADMISSION_WAIT_SECS_ENV,
+                "1",
+            ),
+        ]);
+        let started = std::time::Instant::now();
+        wait_for_symbol_admission("any").await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "floor 0 must not wait"
+        );
+    }
+
+    // Floor no machine can meet: one poll interval, then the spent budget
+    // makes it proceed (the warn path) instead of waiting forever.
+    {
+        let _env = EnvRestore::set(&[
+            (crate::limits::MIN_FREE_MB_ENV, "999999999"),
+            (
+                crate::constants::SYMBOL_REBUILD_ADMISSION_WAIT_SECS_ENV,
+                "1",
+            ),
+        ]);
+        let started = std::time::Instant::now();
+        wait_for_symbol_admission("any").await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_secs(1),
+            "below the floor it must wait at least the budget"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "the wait must stay bounded"
+        );
+    }
+}
+
 /// A repo whose directory is gone by the time phase-2 runs must never show
 /// indexing: either candidacy filtering skips it or the task's skip guard
 /// drops the pre-mark. No helper env is set (applicability gates before
