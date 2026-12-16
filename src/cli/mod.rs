@@ -91,7 +91,7 @@ pub enum IndexCommands {
         alias: String,
     },
 
-    /// Rebuild symbol index (C# via scip-csharp) for a repository
+    /// Rebuild the repository's symbol indexes (every installed language's helper)
     Symbol {
         /// Repository alias (required — use "index list" to see aliases)
         alias: String,
