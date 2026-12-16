@@ -118,7 +118,7 @@ fn env_overrides_parse() {
     );
 }
 
-/// CODESEARCH_GPU_DUTY_TARGET: unset/empty = 0.9 (the perceptible-threshold
+/// CODESEARCH_GPU_DUTY_TARGET: unset/empty = 0.6 (the iGPU minority-share
 /// default), a fraction in [0.1, 1.0] pins that duty, 1.0 disables the
 /// duty pause, anything else is an error naming the variable.
 #[test]
@@ -127,15 +127,15 @@ fn gpu_duty_target_defaults_and_pins() {
     let _env = clear_env();
     assert_eq!(
         gpu_duty_target().expect("unset must parse"),
-        0.9,
-        "unset means the 90% duty default"
+        0.6,
+        "unset means the 60% duty default"
     );
     let _set = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, "0.5")]);
     assert!((gpu_duty_target().expect("0.5 must parse") - 0.5).abs() < 1e-9);
     let _full = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, "1.0")]);
     assert!((gpu_duty_target().expect("1.0 must parse") - 1.0).abs() < 1e-9);
     let _blank = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, "")]);
-    assert!((gpu_duty_target().expect("empty must parse") - 0.9).abs() < 1e-9);
+    assert!((gpu_duty_target().expect("empty must parse") - 0.6).abs() < 1e-9);
     for bad in ["-1", "2", "abc", "0"] {
         let _bad = EnvRestore::set(&[(GPU_DUTY_TARGET_ENV, bad)]);
         let err = gpu_duty_target().unwrap_err().to_string();

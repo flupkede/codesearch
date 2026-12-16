@@ -1368,17 +1368,19 @@ pub const SCIP_RUST_WORKSPACE_IDLE_SECS_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSP
 /// rust-analyzer (bytes). rust-analyzer has no built-in memory flag; the
 /// enforced cap turns a runaway workspace into an allocation failure (process
 /// dies → pool evicts → index labelled stale) instead of an OOM machine.
-/// Halved from 4 GiB: on a 32 GB dev machine running the serve (≈4 GiB) plus
-/// gated helpers, 4 GiB per resident left no headroom.
-pub const DEFAULT_SCIP_RUST_WORKSPACE_HEAP_CAP: u64 = 2_147_483_648; // 2 GiB
+/// 3 GiB: 2 GiB proved too tight for the largest workspace (rust-analyzer
+/// fast-failed mid-rebuild on this very repo); 25% under the old 4 GiB,
+/// with the helper gate bounding concurrency.
+pub const DEFAULT_SCIP_RUST_WORKSPACE_HEAP_CAP: u64 = 3_221_225_216; // 3 GiB
 pub const SCIP_RUST_WORKSPACE_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSPACE_HEAP_CAP";
 
 /// Memory cap for one-shot batch scip CLI runs (`rust-analyzer scip`,
 /// `scip-python index`) — the heaviest helpers, previously spawned uncapped
 /// on every platform. Same failure semantics as the resident cap: the
 /// process dies at the cap and the rebuild reports a typed failure instead
-/// of taking the machine down. 0 disables the cap.
-pub const DEFAULT_SCIP_CLI_BATCH_HEAP_CAP: u64 = 2_147_483_648; // 2 GiB
+/// of taking the machine down. 0 disables the cap. 3 GiB: 2 GiB killed
+/// rust-analyzer on the largest workspace mid-SCIP-generation.
+pub const DEFAULT_SCIP_CLI_BATCH_HEAP_CAP: u64 = 3_221_225_216; // 3 GiB
 pub const SCIP_CLI_BATCH_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_CLI_BATCH_HEAP_CAP";
 
 /// [`DEFAULT_SCIP_CLI_BATCH_HEAP_CAP`] from the environment, 0 = uncapped.
