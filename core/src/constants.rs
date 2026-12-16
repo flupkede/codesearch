@@ -1378,9 +1378,13 @@ pub const SCIP_RUST_WORKSPACE_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSPA
 /// `scip-python index`) — the heaviest helpers, previously spawned uncapped
 /// on every platform. Same failure semantics as the resident cap: the
 /// process dies at the cap and the rebuild reports a typed failure instead
-/// of taking the machine down. 0 disables the cap. 3 GiB: 2 GiB killed
-/// rust-analyzer on the largest workspace mid-SCIP-generation.
-pub const DEFAULT_SCIP_CLI_BATCH_HEAP_CAP: u64 = 3_221_225_216; // 3 GiB
+/// of taking the machine down. 0 disables the cap. 4 GiB: 2 and 3 GiB both
+/// fast-failed rust-analyzer on the largest indexed workspace (this repo,
+/// ~262k refs) on a healthy machine — a cap below the workspace's real
+/// need yields no index at all, which is worse than slow; the machine-level
+/// bound is the helper gate's concurrency plus the CODESEARCH_MIN_FREE_MB
+/// admission floor, not this number.
+pub const DEFAULT_SCIP_CLI_BATCH_HEAP_CAP: u64 = 4_294_967_296; // 4 GiB
 pub const SCIP_CLI_BATCH_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_CLI_BATCH_HEAP_CAP";
 
 /// [`DEFAULT_SCIP_CLI_BATCH_HEAP_CAP`] from the environment, 0 = uncapped.
