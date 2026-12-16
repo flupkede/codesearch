@@ -9,6 +9,7 @@
 
 pub mod csharp;
 pub(crate) mod helper_gate;
+pub(crate) mod proc_cap;
 pub mod resident;
 pub mod rust_lsp;
 pub mod scip_cli;
@@ -1064,6 +1065,12 @@ mod resident_tests;
 #[cfg(test)]
 #[path = "helper_gate_tests.rs"]
 mod helper_gate_tests;
+
+/// Capped-spawn + env-knob tests. Sibling `_tests.rs` file per repo
+/// convention.
+#[cfg(test)]
+#[path = "proc_cap_tests.rs"]
+mod proc_cap_tests;
 
 /// Helper stderr routing tests (`csharp.rs`). Sibling `_tests.rs` file
 /// per repo convention.

@@ -258,6 +258,16 @@ impl ScipCliIndexer {
         repo_path: &Path,
         output_path: &Path,
     ) -> Result<Option<String>> {
+        // The heaviest helpers in the process (a batch rust-analyzer holds a
+        // full crate graph; scip-python a whole project) share one bounded
+        // budget with the C# side: per-worktree serialization plus the global
+        // helper-gate slots. Blocking is fine — both rebuild entrypoints
+        // (trigger_symbol_rebuild, the fsw rebuild runner) run on blocking
+        // threads. A shutdown while queued bails here and the rebuild reports
+        // a typed failure.
+        let _permit = super::helper_gate::global()
+            .acquire(super::helper_gate::HelperPurpose::Rebuild, repo_path)?;
+
         let mut cmd = self.lang.command(invocation, repo_path, output_path);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -268,13 +278,15 @@ impl ScipCliIndexer {
             cmd
         );
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to execute {} for {}",
-                self.lang.helper_name(),
-                repo_path.display()
-            )
-        })?;
+        let (mut child, job) =
+            super::proc_cap::spawn_capped(&mut cmd, crate::constants::scip_cli_batch_heap_cap())
+                .with_context(|| {
+                    format!(
+                        "Failed to execute {} for {}",
+                        self.lang.helper_name(),
+                        repo_path.display()
+                    )
+                })?;
 
         // Drain both pipes on reader threads — `cmd.output()` used to do
         // this implicitly; a manual wait loop must too, or a full OS pipe
@@ -307,6 +319,7 @@ impl ScipCliIndexer {
         let Some(status) = status else {
             let _ = child.kill();
             let _ = child.wait();
+            super::proc_cap::close_job_handle(job);
             let stderr = stderr_reader.join().unwrap_or_default();
             for line in String::from_utf8_lossy(&stderr).lines() {
                 if !line.is_empty() {
@@ -322,6 +335,10 @@ impl ScipCliIndexer {
                 crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
             );
         };
+
+        // Child reaped — closing the job now can no longer kill a live
+        // helper; it releases the kernel's job bookkeeping.
+        super::proc_cap::close_job_handle(job);
 
         let stdout = stdout_reader.join().unwrap_or_default();
         let stderr = stderr_reader.join().unwrap_or_default();

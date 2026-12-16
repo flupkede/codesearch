@@ -1,0 +1,118 @@
+//! Cross-platform memory-capped child-process spawn for symbol helpers.
+//!
+//! One mechanism, two enforcement layers:
+//! - Windows: a Job Object with `JOB_OBJECT_LIMIT_PROCESS_MEMORY` +
+//!   `KILL_ON_JOB_CLOSE` — the kernel turns a runaway helper into an
+//!   allocation failure (process dies → typed failure path, never an OOM
+//!   machine) and reaps the child when the parent dies without cleanup.
+//! - Unix: `RLIMIT_AS` via `pre_exec` — the closest portable equivalent;
+//!   the helper aborts at the address-space cap.
+//!
+//! `heap_cap == 0` means uncapped (documented escape hatch). The raw Job
+//! Object handle travels as `usize` (0 = none) so callers that keep the child
+//! alive long-term (the rust-analyzer resident client) can close it on drop
+//! via [`close_job_handle`]; short-lived callers close it after reaping.
+
+use std::process::{Child, Command};
+
+use anyhow::{Context, Result};
+
+/// Spawn `cmd` with a per-process memory cap of `heap_cap` bytes (0 =
+/// uncapped). Returns the child and the raw Job Object handle on Windows
+/// (0 elsewhere) — close it with [`close_job_handle`] once the child has
+/// exited and its output was consumed.
+pub(crate) fn spawn_capped(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
+    #[cfg(windows)]
+    {
+        spawn_with_job(cmd, heap_cap)
+    }
+    #[cfg(not(windows))]
+    {
+        spawn_with_rlimit(cmd, heap_cap)
+    }
+}
+
+/// Close a Job Object handle returned by [`spawn_capped`]. `KILL_ON_JOB_CLOSE`
+/// makes this a kill for any surviving process in the job — only call it
+/// after the child has exited. No-op for 0 and on non-Windows.
+pub(crate) fn close_job_handle(raw: usize) {
+    #[cfg(windows)]
+    if raw != 0 {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                raw as *mut core::ffi::c_void,
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw;
+}
+
+// ── Windows: Job Object ────────────────────────────────────────────────
+
+#[cfg(windows)]
+fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {:?}", cmd))?;
+    if heap_cap == 0 {
+        return Ok((child, 0));
+    }
+
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).context("CreateJobObjectW failed")?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.ProcessMemoryLimit = heap_cap as usize;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .context("SetInformationJobObject failed")?;
+        AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))
+            .context("AssignProcessToJobObject failed")?;
+        Ok((child, job.0 as usize))
+    }
+}
+
+// ── Unix: RLIMIT_AS ────────────────────────────────────────────────────
+
+#[cfg(not(windows))]
+fn spawn_with_rlimit(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
+    if heap_cap == 0 {
+        return Ok((cmd.spawn()?, 0));
+    }
+    use std::os::unix::process::CommandExt;
+
+    // pre_exec runs after fork, before exec — failures land as the child's
+    // spawn error, never in the parent. RLIMIT_AS (virtual address space) is
+    // the only portable per-process memory rlimit Linux enforces; it errs
+    // tight (mmaps count), so a cap that kills a healthy helper is a signal
+    // to raise the env var, not a bug here.
+    unsafe {
+        cmd.pre_exec(move || {
+            let lim = libc::rlimit {
+                rlim_cur: heap_cap,
+                rlim_max: heap_cap,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((cmd.spawn()?, 0))
+}

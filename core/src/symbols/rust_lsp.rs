@@ -64,10 +64,13 @@ impl RustAnalyzerClient {
     /// background and the first reference query waits for the quiescent
     /// flag (bounded, see `wait_quiescent`).
     pub(crate) fn spawn_managed(helper: &Path, workspace: &Path, heap_cap: u64) -> Result<Self> {
-        #[cfg(windows)]
-        let (child, job) = spawn_with_job(helper, workspace, heap_cap)?;
-        #[cfg(not(windows))]
-        let (child, job) = (spawn_plain(helper, workspace)?, 0);
+        let mut cmd = Command::new(helper);
+        cmd.current_dir(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Windows: Job Object commit cap; Unix: RLIMIT_AS — see proc_cap.
+        let (child, job) = super::proc_cap::spawn_capped(&mut cmd, heap_cap)?;
         let mut child = child;
         let stdin: ChildStdin = child
             .stdin
@@ -319,11 +322,7 @@ impl ClientLike for RustAnalyzerClient {
         #[cfg(windows)]
         if let Ok(mut job) = self.job.lock() {
             if let Some(raw) = job.take() {
-                unsafe {
-                    let _ = windows::Win32::Foundation::CloseHandle(
-                        windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void),
-                    );
-                }
+                super::proc_cap::close_job_handle(raw);
             }
         }
         #[cfg(not(windows))]
@@ -493,66 +492,10 @@ fn uri_to_path(uri: &str) -> Result<PathBuf> {
         .map_err(|e| anyhow!("file URI is not valid UTF-8: {e}"))
 }
 
-// ── Spawn: Windows Job Object memory cap ───────────────────────────────
-
-/// Spawn `rust-analyzer` under a Job Object with a per-process commit
-/// limit. At the limit the kernel kills the process with an allocation
-/// failure — the pool sees a dead pipe, evicts, and the query falls back
-/// to the stored index (never an OOM machine). `KILL_ON_JOB_CLOSE` also
-/// reaps the child when the serve process exits without evicting.
-#[cfg(windows)]
-fn spawn_with_job(helper: &Path, workspace: &Path, heap_cap: u64) -> Result<(Child, usize)> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    };
-
-    let child = Command::new(helper)
-        .current_dir(workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("failed to spawn {}", helper.display()))?;
-
-    unsafe {
-        let job = CreateJobObjectW(None, PCWSTR::null()).context("CreateJobObjectW failed")?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        info.ProcessMemoryLimit = heap_cap as usize;
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-        .context("SetInformationJobObject failed")?;
-        AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))
-            .context("AssignProcessToJobObject failed")?;
-        Ok((child, job.0 as usize))
-    }
-}
-
-/// Non-Windows spawn: the memory cap is not enforced here (rust-analyzer
-/// has no memory flag and no Job Object equivalent is wired); the pool's
-/// idle eviction and `max_resident` bound lifetime instead. Recorded as a
-/// documented limitation in the constants.
-#[cfg(not(windows))]
-fn spawn_plain(helper: &Path, workspace: &Path) -> Result<Child> {
-    Command::new(helper)
-        .current_dir(workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("failed to spawn {}", helper.display()))
-}
+// ── Spawn: shared capped spawn ─────────────────────────────────────────
+// The Windows Job Object / Unix RLIMIT_AS mechanics live in `proc_cap`,
+// shared with the scip CLI batch runs — one enforcement mechanism for every
+// heavy helper, whatever the platform.
 
 // ── The Rust workspace pool ────────────────────────────────────────────
 

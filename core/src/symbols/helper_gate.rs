@@ -1,6 +1,8 @@
-//! Process-wide blocking gate bounding heavy scip-csharp work (index runs,
-//! one-shot find-refs, resident spawn + initial workspace load): one job per
-//! worktree root, and `CSHARP_SCIP_CONCURRENCY` jobs across all worktrees.
+//! Process-wide blocking gate bounding heavy symbol-helper work — scip-csharp
+//! (index runs, one-shot find-refs, resident spawn + initial workspace load)
+//! and the scip CLI batch runs (rust-analyzer scip, scip-python index):
+//! one job per worktree root, and `CODESEARCH_SCIP_HELPER_CONCURRENCY` jobs
+//! across all worktrees (falling back to `CSHARP_SCIP_CONCURRENCY`).
 //! Blocking by design: every caller already runs on a blocking thread.
 //! Always the innermost locks — serve's phase-2 semaphore and the resident
 //! pool's per-solution spawn lock are taken first; within the gate the
@@ -16,13 +18,14 @@ use anyhow::{anyhow, Result};
 
 use crate::cache::{normalize_path, normalize_user_path, safe_canonicalize};
 use crate::constants::{
-    csharp_scip_concurrency, is_shutdown_requested, CSHARP_HELPER_GATE_SLOW_WAIT_MS,
+    is_shutdown_requested, scip_helper_concurrency, CSHARP_HELPER_GATE_SLOW_WAIT_MS,
 };
 
 static GLOBAL: LazyLock<Arc<HelperGate>> =
-    LazyLock::new(|| Arc::new(HelperGate::new(csharp_scip_concurrency())));
+    LazyLock::new(|| Arc::new(HelperGate::new(scip_helper_concurrency())));
 
-/// The process-wide gate; capacity read once from `CSHARP_SCIP_CONCURRENCY`.
+/// The process-wide gate; capacity read once from
+/// `CODESEARCH_SCIP_HELPER_CONCURRENCY` (or `CSHARP_SCIP_CONCURRENCY`).
 pub(crate) fn global() -> &'static Arc<HelperGate> {
     &GLOBAL
 }

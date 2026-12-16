@@ -1230,6 +1230,22 @@ pub fn csharp_scip_concurrency() -> usize {
     parse_csharp_scip_concurrency(std::env::var(CSHARP_SCIP_CONCURRENCY_ENV).ok().as_deref())
 }
 
+/// Language-agnostic override for the process-wide helper gate capacity
+/// (`symbols::helper_gate`): bounds ALL heavy helper spawns — scip-csharp
+/// rebuilds/find-refs/resident loads, rust-analyzer batch + resident,
+/// scip-python batch. Unset falls back to [`csharp_scip_concurrency`] so
+/// existing `CSHARP_SCIP_CONCURRENCY` deployments keep their behaviour.
+pub const SCIP_HELPER_CONCURRENCY_ENV: &str = "CODESEARCH_SCIP_HELPER_CONCURRENCY";
+
+/// Gate capacity: `CODESEARCH_SCIP_HELPER_CONCURRENCY` when set and
+/// parseable, else [`csharp_scip_concurrency`]. Same clamp as the C# knob.
+pub fn scip_helper_concurrency() -> usize {
+    match std::env::var(SCIP_HELPER_CONCURRENCY_ENV) {
+        Ok(raw) => parse_csharp_scip_concurrency(Some(raw.trim())),
+        Err(_) => csharp_scip_concurrency(),
+    }
+}
+
 /// Maximum number of changed files chunked + embedded in a single in-memory
 /// batch during `IndexManager::perform_incremental_refresh_with_stores`.
 ///
@@ -1348,13 +1364,27 @@ pub const SCIP_RUST_MAX_RESIDENT_WORKSPACES_ENV: &str = "CODESEARCH_SCIP_RUST_MA
 pub const DEFAULT_SCIP_RUST_WORKSPACE_IDLE_SECS: u64 = 3600;
 pub const SCIP_RUST_WORKSPACE_IDLE_SECS_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSPACE_IDLE_SECS";
 
-/// Windows Job Object per-process memory commit limit for a resident
-/// rust-analyzer (bytes). rust-analyzer has no built-in memory flag; the Job
-/// Object turns a runaway workspace into an allocation failure (process
+/// Windows Job Object / RLIMIT_AS per-process memory cap for a resident
+/// rust-analyzer (bytes). rust-analyzer has no built-in memory flag; the
+/// enforced cap turns a runaway workspace into an allocation failure (process
 /// dies → pool evicts → index labelled stale) instead of an OOM machine.
-/// Larger than the .NET 1.5 GiB cap: rust-analyzer holds full crate graphs.
-pub const DEFAULT_SCIP_RUST_WORKSPACE_HEAP_CAP: u64 = 4_294_967_296; // 4 GiB
+/// Halved from 4 GiB: on a 32 GB dev machine running the serve (≈4 GiB) plus
+/// gated helpers, 4 GiB per resident left no headroom.
+pub const DEFAULT_SCIP_RUST_WORKSPACE_HEAP_CAP: u64 = 2_147_483_648; // 2 GiB
 pub const SCIP_RUST_WORKSPACE_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_RUST_WORKSPACE_HEAP_CAP";
+
+/// Memory cap for one-shot batch scip CLI runs (`rust-analyzer scip`,
+/// `scip-python index`) — the heaviest helpers, previously spawned uncapped
+/// on every platform. Same failure semantics as the resident cap: the
+/// process dies at the cap and the rebuild reports a typed failure instead
+/// of taking the machine down. 0 disables the cap.
+pub const DEFAULT_SCIP_CLI_BATCH_HEAP_CAP: u64 = 2_147_483_648; // 2 GiB
+pub const SCIP_CLI_BATCH_HEAP_CAP_ENV: &str = "CODESEARCH_SCIP_CLI_BATCH_HEAP_CAP";
+
+/// [`DEFAULT_SCIP_CLI_BATCH_HEAP_CAP`] from the environment, 0 = uncapped.
+pub fn scip_cli_batch_heap_cap() -> u64 {
+    env_resolved(SCIP_CLI_BATCH_HEAP_CAP_ENV, DEFAULT_SCIP_CLI_BATCH_HEAP_CAP)
+}
 
 /// How long a resident rust-analyzer reference query waits for the server
 /// to report quiescent (workspace indexing done) before falling back to the

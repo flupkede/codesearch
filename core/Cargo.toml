@@ -116,6 +116,11 @@ tree-sitter-proto = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_JobObjects", "Win32_Security"] }
 
+# proc_cap.rs: RLIMIT_AS via pre_exec for capped helper spawns (libc only
+# exposes setrlimit; no higher-level crate is worth a new non-std dependency).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # federation's tests spin real axum echo/health servers
 axum = { workspace = true }
