@@ -1,8 +1,7 @@
 [build]
-# Target dir OUTSIDE the repo tree but inside the AI work folder: the repo
-# tree stays clean and .tmp/ is not used for build output (2026-12-16,
-# Filip's call — overrides the earlier AV-lock rationale).
-target-dir = "../target"
+# Default target dir (repo-root ./target, gitignored via /target/). Kept as a
+# marker: no out-of-tree override — build output lives inside the repo
+# (2026-12-16, Filip's call, replacing the earlier ../target and .tmp/target).
 
 # Fast debug builds: rust-lld links several times faster than link.exe.
 # Debug-only policy (issue #192): release builds ship via release.yml and are
