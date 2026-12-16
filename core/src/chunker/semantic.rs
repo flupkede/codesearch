@@ -557,6 +557,13 @@ impl SemanticChunker {
             );
             piece.context = chunk.context.clone();
             piece.signature = chunk.signature.clone();
+            // Parity with split_if_needed: only the first piece keeps the
+            // docstring (delegated code chunks must not lose it entirely).
+            piece.docstring = if split_index == 0 {
+                chunk.docstring.clone()
+            } else {
+                None
+            };
             piece.is_complete = false;
             piece.split_index = Some(split_index);
             out.push(piece);
@@ -582,6 +589,20 @@ impl SemanticChunker {
         // Check if splitting is needed
         if line_count <= self.max_chunk_lines && char_count <= self.max_chunk_chars {
             return vec![chunk];
+        }
+
+        // A single physical line can exceed the char budget (generated code,
+        // minified bundles, embedded blobs). Windowing by lines cannot shrink
+        // below one line, so those windows stay megabyte-sized — observed in
+        // production as 12k chunks >100 KB (max 1.1 MB) making up 97% of a
+        // 3.2 GB index. Delegate to the char-aware unit path, which fragments
+        // oversized lines on UTF-8 boundaries.
+        if chunk
+            .content
+            .lines()
+            .any(|line| line.len() > self.max_chunk_chars)
+        {
+            return self.split_oversized(chunk);
         }
 
         // Need to split
@@ -1161,6 +1182,59 @@ mixin Walker {
                 "Split chunks should have index"
             );
         }
+    }
+
+    #[test]
+    fn test_split_if_needed_fragments_oversized_lines() {
+        // One physical line can exceed the char budget (generated code,
+        // minified bundles). Line windowing cannot shrink below one line, so
+        // split_if_needed must delegate to the char-aware unit path —
+        // pinned after a production index carried 12k chunks >100 KB (max
+        // 1.1 MB) that made up 97% of a 3.2 GB LMDB.
+        let chunker = SemanticChunker::new(5, 100, 1);
+
+        let one_huge_line = "x".repeat(500);
+        let chunk = Chunk::new(
+            one_huge_line.clone(),
+            1,
+            1,
+            ChunkKind::Function,
+            "generated.cs".to_string(),
+        );
+
+        let splits = chunker.split_if_needed(chunk);
+        assert!(splits.len() > 1, "a 500-char line must be fragmented");
+        for split in &splits {
+            assert!(
+                split.size_bytes() <= 100,
+                "every piece must respect the char budget (got {})",
+                split.size_bytes()
+            );
+        }
+        // No content lost: the pieces concatenated equal the original.
+        let reassembled: String = splits.iter().map(|c| c.content.clone()).collect();
+        assert_eq!(reassembled.replace('\n', ""), one_huge_line);
+
+        // The first piece keeps the docstring (parity with the line-window
+        // path).
+        let mut doc_chunk = Chunk::new(
+            one_huge_line.clone(),
+            1,
+            1,
+            ChunkKind::Function,
+            "generated.cs".to_string(),
+        );
+        doc_chunk.docstring = Some("what this does".to_string());
+        let doc_splits = chunker.split_if_needed(doc_chunk);
+        assert_eq!(
+            doc_splits[0].docstring.as_deref(),
+            Some("what this does"),
+            "first fragment keeps the docstring"
+        );
+        assert!(
+            doc_splits[1].docstring.is_none(),
+            "later fragments drop the docstring"
+        );
     }
 
     #[test]

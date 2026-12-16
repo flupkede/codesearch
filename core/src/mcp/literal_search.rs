@@ -419,7 +419,7 @@ impl CodesearchService {
                     if let Some(chunk) = looked_up.ok().flatten() {
                         if relaxed_fallback
                             && !chunk_covers_significant_terms(
-                                relaxed_gate_text(&chunk),
+                                relaxed_gate_text(&chunk).as_ref(),
                                 &significant_terms,
                             )
                         {
@@ -497,7 +497,7 @@ impl CodesearchService {
                                 .filter(|(chunk, _)| {
                                     if relaxed_fallback
                                         && !chunk_covers_significant_terms(
-                                            relaxed_gate_text(chunk),
+                                            relaxed_gate_text(chunk).as_ref(),
                                             &significant_terms,
                                         )
                                     {
@@ -846,14 +846,31 @@ pub(crate) fn chunk_covers_significant_terms(content: &str, terms: &[String]) ->
 /// queries content, signature and kind fields (signature boosted 2.0), so a
 /// candidate is often rescued BY its signature — gating only on `content`
 /// then dropped exactly those candidates, defeating the fallback for the
-/// identifier queries it exists for. The gate therefore runs over the stored
-/// `searchable_text` (signature + docstring + content) when this index
-/// generation wrote one; legacy blobs predate the field (`#[serde(default)]`
-/// gives them an empty string) and fall back to bare content.
-pub(crate) fn relaxed_gate_text(chunk: &crate::vectordb::ChunkMetadata) -> &str {
-    if chunk.searchable_text.is_empty() {
-        &chunk.content
-    } else {
-        &chunk.searchable_text
+/// identifier queries it exists for. The gate therefore runs over the
+/// signature + docstring + content of the stored chunk. Legacy blobs that
+/// still carry a persisted `searchable_text` (the field is no longer
+/// written — it duplicated the full content and dominated index size) use
+/// it as-is.
+pub(crate) fn relaxed_gate_text(
+    chunk: &crate::vectordb::ChunkMetadata,
+) -> std::borrow::Cow<'_, str> {
+    if !chunk.searchable_text.is_empty() {
+        return std::borrow::Cow::Borrowed(&chunk.searchable_text);
+    }
+    match (&chunk.signature, &chunk.docstring) {
+        (None, None) => std::borrow::Cow::Borrowed(&chunk.content),
+        (sig, doc) => {
+            let mut text = String::new();
+            if let Some(s) = sig {
+                text.push_str(s);
+                text.push('\n');
+            }
+            if let Some(d) = doc {
+                text.push_str(d);
+                text.push('\n');
+            }
+            text.push_str(&chunk.content);
+            std::borrow::Cow::Owned(text)
+        }
     }
 }

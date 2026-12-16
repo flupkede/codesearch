@@ -2833,7 +2833,7 @@ fn relaxed_gate_counts_signature_only_matches() {
     // The signature carries all three terms; the gate over searchable_text
     // must keep this candidate...
     assert!(super::literal_search::chunk_covers_significant_terms(
-        super::literal_search::relaxed_gate_text(&chunk),
+        super::literal_search::relaxed_gate_text(&chunk).as_ref(),
         &terms,
     ));
     // ...while the old content-only gate dropped it — the self-defeating
@@ -2865,7 +2865,7 @@ fn relaxed_gate_falls_back_to_content_for_legacy_blobs() {
     let terms = super::literal_search::significant_query_terms("transfer overdue process");
 
     assert!(super::literal_search::chunk_covers_significant_terms(
-        super::literal_search::relaxed_gate_text(&chunk),
+        super::literal_search::relaxed_gate_text(&chunk).as_ref(),
         &terms,
     ));
 }

@@ -330,29 +330,6 @@ pub struct ChunkMetadata {
 
 impl ChunkMetadata {
     fn from_embedded_chunk(chunk: &EmbeddedChunk) -> Self {
-        // Build searchable text from signature, docstring, and content
-        let searchable_text = {
-            let mut parts = Vec::new();
-
-            // Add signature if available (e.g., "fn handle_file_modified(path: PathBuf)")
-            if let Some(sig) = &chunk.chunk.signature {
-                parts.push(sig.clone());
-            }
-
-            // Add docstring if available
-            if let Some(doc) = &chunk.chunk.docstring {
-                parts.push(doc.clone());
-            }
-
-            // Add kind (e.g., "Function", "Struct", "Impl")
-            parts.push(format!("{:?}", chunk.chunk.kind));
-
-            // Add content
-            parts.push(chunk.chunk.content.clone());
-
-            parts.join("\n")
-        };
-
         Self {
             content: chunk.chunk.content.clone(),
             path: chunk.chunk.path.clone(),
@@ -369,7 +346,14 @@ impl ChunkMetadata {
             hash: chunk.chunk.hash.clone(),
             context_prev: chunk.chunk.context_prev.clone(),
             context_next: chunk.chunk.context_next.clone(),
-            searchable_text,
+            // Not persisted anymore: it duplicates the full content (+signature
+            // +docstring), and one production index carried 3.2 GB of chunk
+            // values where this field was ~half the bytes. The relaxed-fallback
+            // gate derives its text from the fields at read time
+            // (`relaxed_gate_text`); the field stays on the struct (bincode is
+            // positional — removing it would break every stored blob) and is
+            // written empty. Legacy blobs that carry it keep working.
+            searchable_text: String::new(),
         }
     }
 }
