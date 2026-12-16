@@ -317,7 +317,12 @@ pub(crate) fn gpu_active() -> bool {
 
 /// Mini-batch cap when embedding on GPU: activations scale with
 /// batch × seq², and a 6 GB laptop GPU with ~2.4 GB free OOMs at 256 × 512.
-const GPU_BATCH_CAP: usize = 128;
+/// 32, not 128: one ONNX call pins the iGPU at 100% for its whole duration
+/// (measured ~2s per 128-chunk batch on an Intel UHD that also drives the
+/// display), so a duty pause afterwards bounds only the average — the
+/// burst itself stalled desktop composition every batch. 32 keeps a burst
+/// under ~0.5s, below the composition starvation threshold.
+const GPU_BATCH_CAP: usize = 32;
 
 /// Chars per token for the longest-text estimate in [`FastEmbedder::gpu_batch_cap_for`]
 /// (~4 is the usual BPE ratio; over-estimating tokens only shrinks the batch
@@ -763,7 +768,7 @@ mod tests {
         assert_eq!(
             FastEmbedder::effective_batch_size(ModelType::AllMiniLML6V2Q),
             GPU_BATCH_CAP,
-            "384-dim adaptive 256 must cap to 128 on GPU"
+            "384-dim adaptive 256 must cap to GPU_BATCH_CAP on GPU"
         );
 
         let _override = crate::testing::EnvRestore::set(&[("CODESEARCH_BATCH_SIZE", "512")]);
