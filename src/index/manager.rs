@@ -911,6 +911,12 @@ impl IndexManager {
             file_meta_store.save(db_path)?;
         }
 
+        // An empty FileMetaStore means every file must embed: a brand-new or
+        // wiped repo's first build is a full-index pass in everything but
+        // name, so it takes the CPU twin like force rebuilds and branch
+        // switches do. An existing index keeps the duty-capped GPU embedder.
+        let full_index = full_index || file_meta_store.is_empty();
+
         // Walk files.
         //
         // `FileWalker::walk()` is synchronous and I/O-heavy (recursive directory
