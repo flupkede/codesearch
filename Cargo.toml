@@ -1,6 +1,10 @@
 [package]
 name = "codesearch"
-version = "2.0.0"
+# Inherited from [workspace.package] — that table holds the ONLY literal
+# `^version = ` line in this file, so every first-match bumper (ps1
+# Select-String, sh/CI sed) updates the inherited source and all three
+# crates move together.
+version.workspace = true
 edition = "2021"
 authors = ["codesearch contributors"]
 license = "Apache-2.0"
@@ -166,3 +170,12 @@ python_helper_integration = []  # Enable integration tests that require scip-pyt
 [workspace]
 resolver = "2"
 members = ["core", "server"]
+
+# Single source of truth for the product version: this is the only literal
+# `^version = ` line in the root manifest; the root [package] and the member
+# crates inherit it (version.workspace = true), so the internal crates can
+# never drift back to a stale 0.1.0. bump-version.ps1/.sh and the CI
+# auto-bump all rewrite this line by first-match. Per-build granularity
+# stays in the +build stamp, not here.
+[workspace.package]
+version = "2.0.0"

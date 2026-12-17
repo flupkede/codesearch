@@ -83,11 +83,14 @@ jobs:
           set -euo pipefail
           # Cargo.toml — the package version line (mirrors scripts/bump-version.sh).
           sed -i "0,/^version = \"$CURRENT\"/s//version = \"$NEW\"/" Cargo.toml
-          # Cargo.lock — sync ONLY the codesearch package's version line, via a
-          # targeted range (its `name =` -> next `version =`). Never touches
+          # Cargo.lock — sync the version lines of the three workspace members
+          # (they all inherit the bumped [workspace.package] version), via
+          # targeted ranges (each `name =` -> next `version =`). Never touches
           # dependency versions (unlike `cargo update --workspace`, which would
           # opportunistically bump transitive deps as a side effect).
           sed -i "/^name = \"codesearch\"/,/^version = /{ s/^version = \"$CURRENT\"/version = \"$NEW\"/ }" Cargo.lock
+          sed -i "/^name = \"codesearch-core\"/,/^version = /{ s/^version = \"$CURRENT\"/version = \"$NEW\"/ }" Cargo.lock
+          sed -i "/^name = \"codesearch-server\"/,/^version = /{ s/^version = \"$CURRENT\"/version = \"$NEW\"/ }" Cargo.lock
           # scip-csharp.csproj — the helper's <Version> feeds its --version line,
           # the same-build identity the host logs and copy-to-common compares.
           # Rewrite WHATEVER value is there, never anchor on $CURRENT: once the
@@ -96,6 +99,8 @@ jobs:
           # Hard-verify all three files now carry the new version before committing.
           grep -m1 "^version = \"$NEW\"" Cargo.toml >/dev/null
           grep -A1 '^name = "codesearch"$' Cargo.lock | grep -m1 "^version = \"$NEW\"" >/dev/null
+          grep -A1 '^name = "codesearch-core"$' Cargo.lock | grep -m1 "^version = \"$NEW\"" >/dev/null
+          grep -A1 '^name = "codesearch-server"$' Cargo.lock | grep -m1 "^version = \"$NEW\"" >/dev/null
           grep -m1 "<Version>$NEW</Version>" helpers/csharp/scip-csharp.csproj >/dev/null
 
       - name: Commit & push bump
