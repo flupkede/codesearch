@@ -400,17 +400,29 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     fn spawn_clipboard_helper() -> Result<Child, String> {
         #[cfg(windows)]
         {
-            // clip.exe decodes stdin with the OEM code page and would
-            // mangle the em-dashes/ellipses the warning lines carry;
-            // Set-Clipboard with an explicit UTF-8 stdin does not.
-            spawn_helper(
+            // Bare `powershell` only resolves when the serve's PATH carries
+            // the Windows PowerShell directory — a stripped or non-shell
+            // parent PATH fails the spawn and the copy no-ops. Try pwsh by
+            // name first (preferred, PS7), then the PS5 binary by absolute
+            // path: both ship Set-Clipboard.
+            let args = [
+                "-NoProfile",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Set-Clipboard",
+            ];
+            let candidates: &[&str] = &[
+                "pwsh",
+                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
                 "powershell",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Set-Clipboard",
-                ],
-            )
+            ];
+            let mut last_err = String::from("no clipboard helper could be spawned");
+            for program in candidates {
+                match spawn_helper(program, &args) {
+                    Ok(child) => return Ok(child),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
         }
         #[cfg(target_os = "macos")]
         {
