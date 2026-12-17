@@ -24,6 +24,9 @@ pub use manager::{
 // The debounced branch-flush decision is shared with the serve wake sweep
 // (todo #329): same shape, same constants, one implementation.
 pub(crate) use manager::branch_flush_due;
+// Hot-switch boost addressing (the info overlay's 'b' on a busy repo): the
+// serve layer records requests against the db path the running pass reads.
+pub(crate) use manager::boost_request;
 // Store-open mechanics live in core; re-exported so `crate::index::` call
 // sites (serve, mcp, tests) stay valid. The lock fn is reachable directly
 // via codesearch_core::index; no crate-internal callers.

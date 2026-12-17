@@ -334,6 +334,12 @@ pub enum OverlayKeyAction {
     ConfirmRemove,
     /// Copy the Info overlay's symbol warnings to the OS clipboard ('c').
     CopyWarnings,
+    /// Launch a boosted force rebuild of the Info overlay's repo ('b'):
+    /// the CPU twin claims ALL cores instead of keeping two free — the
+    /// explicit "the machine is mine right now" override. The footer hint
+    /// only appears while an index is running (the hot-switch moment);
+    /// the key itself works in both states.
+    BoostRebuild,
 }
 
 /// Handle key events when an overlay is active.
@@ -341,6 +347,7 @@ pub enum OverlayKeyAction {
 /// - `Esc` always dismisses.
 /// - `Enter` or `'y'` confirms a `ConfirmRemove` overlay.
 /// - `'c'` copies the symbol warnings of an `Info` overlay.
+/// - `'b'` launches a boosted rebuild of an `Info` overlay's repo.
 /// - All other keys are ignored (returns `None`).
 pub fn handle_overlay_key(key: KeyEvent, overlay: &OverlayState) -> Option<OverlayKeyAction> {
     match key.code {
@@ -355,6 +362,13 @@ pub fn handle_overlay_key(key: KeyEvent, overlay: &OverlayState) -> Option<Overl
         KeyCode::Char('c') => {
             if matches!(overlay, OverlayState::Info { .. }) {
                 Some(OverlayKeyAction::CopyWarnings)
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('b') => {
+            if matches!(overlay, OverlayState::Info { .. }) {
+                Some(OverlayKeyAction::BoostRebuild)
             } else {
                 None
             }
@@ -1454,12 +1468,20 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
             }
             // The footer rides the border's bottom title: wrapped warning
             // text can outgrow the terminal, and the key hints must stay
-            // visible when the content above is clipped.
+            // visible when the content above is clipped. The [b] hint only
+            // appears while an index is actually running (full or
+            // incremental) — that is when the hot-switch means anything;
+            // idle, the footer keeps just the always-valid keys.
+            let footer_hint: &str = if indexing_progress.is_some() {
+                " [Esc] close · [b]oost · [c] copy warnings "
+            } else {
+                " [Esc] close · [c] copy warnings "
+            };
             render_centered_modal_with_footer(
                 f,
                 area,
                 &title,
-                Some(" [Esc] close · [c] copy warnings "),
+                Some(footer_hint),
                 lines,
                 Color::Cyan,
             );

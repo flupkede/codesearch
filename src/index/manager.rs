@@ -503,28 +503,98 @@ impl SymbolRebuildQueue {
     }
 }
 
+/// How an embed pass treats the CPU-pinned full-index twin. Incremental
+/// passes stay on the pool's duty-capped embedder; full-index passes (every
+/// file embeds) run their misses on the twin. `Twin` is the default
+/// full-index budget — all cores minus two, kept free for the desktop;
+/// `TwinBoosted` is the explicit operator override ("the machine is mine
+/// right now"): ALL cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullIndexPass {
+    /// Incremental pass — the pool's embedder (GPU when present, duty-capped).
+    Off,
+    /// Full-index pass on the CPU twin, two cores reserved for the desktop:
+    /// force rebuilds, brand-new repos, branch switches.
+    Twin,
+    /// Boosted full-index pass on the CPU twin: all cores, no reserve.
+    TwinBoosted,
+}
+
+/// Hot-switch boost requests: db paths whose RUNNING embed pass should
+/// upgrade its remaining batches to the all-cores CPU twin. Written when the
+/// operator presses 'b' on a repo that is already rebuilding — a fresh
+/// boosted rebuild would be refused (AlreadyRunning) and restarting would
+/// throw away the progress — read per batch by [`effective_pass`], and
+/// consumed by the pass that observed the request.
+static BOOST_REQUESTED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Record a hot-switch request for the repo indexed at `db_path`.
+pub(crate) fn boost_request(db_path: &Path) {
+    if let Ok(mut set) = BOOST_REQUESTED.lock() {
+        set.insert(db_path.to_path_buf());
+    }
+}
+
+/// Consume the pending request — called by the pass that observed it, so a
+/// request never outlives the pass it upgraded.
+pub(crate) fn boost_clear(db_path: &Path) {
+    if let Ok(mut set) = BOOST_REQUESTED.lock() {
+        set.remove(db_path);
+    }
+}
+
+/// Whether a hot-switch request is pending for `db_path`.
+pub(crate) fn boost_requested(db_path: &Path) -> bool {
+    BOOST_REQUESTED
+        .lock()
+        .map(|set| set.contains(db_path))
+        .unwrap_or(false)
+}
+
+/// The pass a batch actually runs as: a pending hot-switch request upgrades
+/// the batch to the all-cores twin, whatever the pass started as — an
+/// incremental GPU pass switches mid-flight, a cores-2 twin pass upgrades.
+fn effective_pass(pass: FullIndexPass, db_path: &Path) -> FullIndexPass {
+    if boost_requested(db_path) {
+        FullIndexPass::TwinBoosted
+    } else {
+        pass
+    }
+}
+
 /// Where an embed pass gets its `EmbeddingService`: the serve-wide pool
 /// (which already holds the persistent cache's LMDB env open), the pool's
 /// CPU-pinned full-index twin (force / new-repo builds — full power, no GPU
 /// duty), or a fresh service (CLI / standalone MCP, own process).
 enum EmbeddingSource {
     Pool(Arc<EmbeddingServicePool>),
-    CpuFull(Arc<EmbeddingServicePool>),
+    CpuFull {
+        pool: Arc<EmbeddingServicePool>,
+        boost: bool,
+    },
     Fresh,
 }
 
-/// Decide the embed source from the optional pool and whether this is a
-/// full-index pass (force rebuild / brand-new repo — every file embeds).
-/// Pure seam so the arm choice shared by both embed call sites is
-/// unit-testable without loading a model.
+/// Decide the embed source from the optional pool and the pass mode (see
+/// [`FullIndexPass`]). Pure seam so the arm choice shared by both embed
+/// call sites is unit-testable without loading a model.
 fn embed_service_choice(
     pool: Option<&Arc<EmbeddingServicePool>>,
-    full_index: bool,
+    pass: FullIndexPass,
 ) -> EmbeddingSource {
-    match pool {
-        Some(p) if full_index => EmbeddingSource::CpuFull(Arc::clone(p)),
-        Some(p) => EmbeddingSource::Pool(Arc::clone(p)),
-        None => EmbeddingSource::Fresh,
+    match (pool, pass) {
+        (Some(p), FullIndexPass::Twin) => EmbeddingSource::CpuFull {
+            pool: Arc::clone(p),
+            boost: false,
+        },
+        (Some(p), FullIndexPass::TwinBoosted) => EmbeddingSource::CpuFull {
+            pool: Arc::clone(p),
+            boost: true,
+        },
+        (Some(p), FullIndexPass::Off) => EmbeddingSource::Pool(Arc::clone(p)),
+        (None, _) => EmbeddingSource::Fresh,
     }
 }
 
@@ -812,7 +882,7 @@ impl IndexManager {
             cancel_token,
             embedding_pool,
             heartbeat,
-            false,
+            FullIndexPass::Off,
         )
         .await
     }
@@ -830,7 +900,7 @@ impl IndexManager {
         cancel_token: &CancellationToken,
         embedding_pool: Option<&Arc<EmbeddingServicePool>>,
         heartbeat: Option<&IndexingHeartbeat>,
-        full_index: bool,
+        pass: FullIndexPass,
     ) -> Result<()> {
         use crate::cache::FileMetaStore;
         use crate::file::FileWalker;
@@ -915,7 +985,13 @@ impl IndexManager {
         // wiped repo's first build is a full-index pass in everything but
         // name, so it takes the CPU twin like force rebuilds and branch
         // switches do. An existing index keeps the duty-capped GPU embedder.
-        let full_index = full_index || file_meta_store.is_empty();
+        // First builds take the default (cores - 2) budget — only an
+        // explicit boosted rebuild claims all cores.
+        let pass = if pass == FullIndexPass::Off && file_meta_store.is_empty() {
+            FullIndexPass::Twin
+        } else {
+            pass
+        };
 
         // Walk files.
         //
@@ -1030,7 +1106,7 @@ impl IndexManager {
                 cancel_token,
                 embedding_pool,
                 heartbeat,
-                full_index,
+                pass,
             )
             .await?;
         }
@@ -1096,7 +1172,7 @@ impl IndexManager {
         cancel_token: &CancellationToken,
         embedding_pool: Option<&Arc<EmbeddingServicePool>>,
         heartbeat: Option<&IndexingHeartbeat>,
-        full_index: bool,
+        pass: FullIndexPass,
     ) -> Result<usize> {
         use crate::chunker::SemanticChunker;
         use crate::embed::EmbeddingService;
@@ -1156,6 +1232,9 @@ impl IndexManager {
         let mut total_indexed = 0usize;
         let mut cursor = 0usize;
         let mut batch_idx = 0usize;
+        // Set once any batch of THIS pass ran boosted (a consumed hot-switch
+        // request); drives the end-of-pass `boost_clear` below.
+        let mut observed_boost = false;
 
         while cursor < changed_files.len() {
             let take = (changed_files.len() - cursor).min(batch_size);
@@ -1186,7 +1265,14 @@ impl IndexManager {
             // DURING the (long, core-saturating) embed pass is observed
             // per-file, not only once the whole batch returns.
             let batch_cancel = cancel_token.clone();
-            let embed_source = embed_service_choice(embedding_pool, full_index);
+            // Hot-switch seam: checked per batch, so a boost request pressed
+            // mid-rebuild lands within one batch — the remaining embed work
+            // moves to the all-cores CPU twin instead of restarting the pass.
+            let pass_now = effective_pass(pass, db_path);
+            if pass_now == FullIndexPass::TwinBoosted {
+                observed_boost = true;
+            }
+            let embed_source = embed_service_choice(embedding_pool, pass_now);
             // Per-file progress from inside the blocking closure: a batch can
             // run minutes, and the counter should move per file, not per batch.
             let progress_for_batch = progress.clone();
@@ -1255,10 +1341,11 @@ impl IndexManager {
                         EmbeddingSource::Pool(pool) => {
                             pool.embed_chunks_yielding(embed_model, all_chunks, embed_pause)?
                         }
-                        EmbeddingSource::CpuFull(pool) => {
+                        EmbeddingSource::CpuFull { pool, boost } => {
                             // Full-power CPU rebuild: no pause, no GPU duty —
-                            // the twin exists to use the whole machine.
-                            pool.embed_chunks_full_index(embed_model, all_chunks)?
+                            // the twin exists to use the whole machine. A
+                            // boosted pass skips the two-core reserve too.
+                            pool.embed_chunks_full_index(embed_model, all_chunks, boost)?
                         }
                         EmbeddingSource::Fresh => {
                             let mut embedding_service = EmbeddingService::with_cache_dir(
@@ -1398,6 +1485,14 @@ impl IndexManager {
             }
         }
 
+        // The pass that observed a boost request consumes it: the request
+        // never outlives the pass it upgraded. An error-exit skips this
+        // clear — the next pass would then consume it, at worst one small
+        // batch at full power, never a surprise restart.
+        if observed_boost {
+            boost_clear(db_path);
+        }
+
         // Build the HNSW index once, after every batch has been inserted.
         if total_indexed > 0 {
             progress.set_phase(crate::index::progress::PHASE_FINALIZING);
@@ -1476,6 +1571,9 @@ impl IndexManager {
     /// recommitted — see `FtsStore::commit_once`). Field incidents died on
     /// a single 5s redrive while the AV still held the file; the second,
     /// longer backoff covers that window.
+    /// `boost` picks the rebuild's core budget: the default twin reserves two
+    /// cores for the desktop; a boosted rebuild claims all of them (the
+    /// explicit operator override — see [`FullIndexPass`]).
     pub async fn force_reindex_with_stores(
         codebase_path: &Path,
         db_path: &Path,
@@ -1483,6 +1581,7 @@ impl IndexManager {
         model_override: Option<EmbeddingModel>,
         cancel_token: &CancellationToken,
         embedding_pool: Option<&Arc<EmbeddingServicePool>>,
+        boost: bool,
     ) -> Result<()> {
         Self::retry_on_transient_fts(&Self::FTS_TRANSIENT_BACKOFFS, || async {
             Self::force_reindex_with_stores_once(
@@ -1492,6 +1591,7 @@ impl IndexManager {
                 model_override,
                 cancel_token,
                 embedding_pool,
+                boost,
             )
             .await
         })
@@ -1543,6 +1643,7 @@ impl IndexManager {
         model_override: Option<EmbeddingModel>,
         cancel_token: &CancellationToken,
         embedding_pool: Option<&Arc<EmbeddingServicePool>>,
+        boost: bool,
     ) -> Result<()> {
         use crate::cache::FileMetaStore;
         use anyhow::Context;
@@ -1684,8 +1785,10 @@ impl IndexManager {
         info!("✅ Stores cleared, metadata preserved. Starting full reindex...");
 
         // ── Step 5: Reindex — all files treated as "changed" since metadata is empty ──
-        // full_index=true: every file embeds, so the pass runs on the CPU
+        // Full-index pass: every file embeds, so the pass runs on the CPU
         // twin at full power instead of the duty-capped GPU embedder.
+        // `boost` decides whether the twin keeps its two-core desktop
+        // reserve or claims all cores.
         Self::perform_incremental_refresh_inner(
             codebase_path,
             db_path,
@@ -1693,7 +1796,11 @@ impl IndexManager {
             cancel_token,
             embedding_pool,
             None,
-            true,
+            if boost {
+                FullIndexPass::TwinBoosted
+            } else {
+                FullIndexPass::Twin
+            },
         )
         .await
     }
@@ -3180,7 +3287,7 @@ impl IndexManager {
                     cancel_token,
                     embedding_pool,
                     None,
-                    false,
+                    FullIndexPass::Off,
                 )
                 .await
             };
@@ -3540,8 +3647,9 @@ impl IndexManager {
                         // it is a full-index pass in everything but name, so
                         // it embeds on the CPU twin at full power (with the
                         // pool absent — CLI/standalone — the Fresh arm keeps
-                        // the old behavior).
-                        true,
+                        // the old behavior). Two cores stay reserved: only
+                        // an explicit boosted rebuild claims all of them.
+                        FullIndexPass::Twin,
                     )
                     .await
                 };
@@ -4183,34 +4291,98 @@ mod tests {
 
     /// The pool arm must be taken exactly when a pool is present, carrying
     /// that same pool; `None` must select a fresh service; a full-index
-    /// pass (force / new-repo) must select the CPU twin arm. Pins the arm
+    /// pass (force / new-repo) must select the CPU twin arm — boosted or
+    /// not — and the boost flag must ride along to the twin. Pins the arm
     /// selection both embed call sites share — no model is loaded here
     /// (`EmbeddingServicePool::new` is a plain constructor).
     #[test]
     fn embed_service_choice_selects_pool_when_present_and_fresh_when_none() {
         let pool = Arc::new(EmbeddingServicePool::new(None));
-        match embed_service_choice(Some(&pool), false) {
+        match embed_service_choice(Some(&pool), FullIndexPass::Off) {
             EmbeddingSource::Pool(p) => assert!(Arc::ptr_eq(&p, &pool)),
-            EmbeddingSource::CpuFull(_) => {
-                panic!("Some(pool) with full_index=false must not select CpuFull")
+            EmbeddingSource::CpuFull { .. } => {
+                panic!("Some(pool) with an incremental pass must not select CpuFull")
             }
             EmbeddingSource::Fresh => panic!("Some(pool) must select Pool, got Fresh"),
         }
-        match embed_service_choice(Some(&pool), true) {
-            EmbeddingSource::CpuFull(p) => assert!(Arc::ptr_eq(&p, &pool)),
+        match embed_service_choice(Some(&pool), FullIndexPass::Twin) {
+            EmbeddingSource::CpuFull { pool: p, boost } => {
+                assert!(Arc::ptr_eq(&p, &pool));
+                assert!(!boost, "the default twin keeps the two-core reserve");
+            }
             EmbeddingSource::Pool(_) => panic!("full-index must select CpuFull, got Pool"),
             EmbeddingSource::Fresh => {
                 panic!("full-index with a pool must select CpuFull, got Fresh")
             }
         }
+        match embed_service_choice(Some(&pool), FullIndexPass::TwinBoosted) {
+            EmbeddingSource::CpuFull { pool: p, boost } => {
+                assert!(Arc::ptr_eq(&p, &pool));
+                assert!(boost, "a boosted pass must carry boost=true to the twin");
+            }
+            EmbeddingSource::Pool(_) => panic!("boosted must select CpuFull, got Pool"),
+            EmbeddingSource::Fresh => {
+                panic!("boosted with a pool must select CpuFull, got Fresh")
+            }
+        }
         assert!(matches!(
-            embed_service_choice(None, false),
+            embed_service_choice(None, FullIndexPass::Off),
             EmbeddingSource::Fresh
         ));
         assert!(matches!(
-            embed_service_choice(None, true),
+            embed_service_choice(None, FullIndexPass::TwinBoosted),
             EmbeddingSource::Fresh
         ));
+    }
+
+    /// The hot-switch registry round-trips request → requested → clear, and
+    /// one repo's request never leaks into another's path. Unique temp paths
+    /// + explicit cleanup because the registry is process-global.
+    #[test]
+    #[serial_test::serial]
+    fn boost_registry_round_trips_and_stays_scoped_per_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.codesearch.db");
+        let b = tmp.path().join("b.codesearch.db");
+        boost_clear(&a); // isolate from any earlier failed run
+        boost_request(&a);
+        assert!(boost_requested(&a), "request must be visible");
+        assert!(!boost_requested(&b), "no cross-repo leak");
+        boost_clear(&a);
+        assert!(!boost_requested(&a), "clear must consume the request");
+        boost_clear(&a); // double clear is a no-op
+    }
+
+    /// `effective_pass` is the hot-switch seam: a pending request upgrades
+    /// ANY pass to the all-cores twin (incremental GPU passes switch
+    /// mid-flight too); without one, the pass runs as it started.
+    #[test]
+    #[serial_test::serial]
+    fn effective_pass_upgrades_only_while_a_request_is_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("db.codesearch.db");
+        boost_clear(&db);
+        assert_eq!(effective_pass(FullIndexPass::Off, &db), FullIndexPass::Off);
+        assert_eq!(
+            effective_pass(FullIndexPass::Twin, &db),
+            FullIndexPass::Twin
+        );
+        boost_request(&db);
+        assert_eq!(
+            effective_pass(FullIndexPass::Off, &db),
+            FullIndexPass::TwinBoosted,
+            "a running incremental pass must switch to the all-cores twin"
+        );
+        assert_eq!(
+            effective_pass(FullIndexPass::Twin, &db),
+            FullIndexPass::TwinBoosted
+        );
+        boost_clear(&db);
+        assert_eq!(
+            effective_pass(FullIndexPass::Off, &db),
+            FullIndexPass::Off,
+            "after the pass consumes the request, later passes run normal"
+        );
     }
 
     /// Helper: create metadata.json in db_path with given dimensions
@@ -4638,6 +4810,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 None,
+                false,
             ),
         )
         .await
@@ -4761,6 +4934,7 @@ mod tests {
                 None,
                 &task_token,
                 None,
+                false,
             )
             .await
         });
@@ -4838,6 +5012,7 @@ mod tests {
             None,
             &CancellationToken::new(),
             None,
+            false,
         )
         .await
         .expect("force reindex on empty codebase should succeed");
@@ -5787,7 +5962,7 @@ mod tests {
             &CancellationToken::new(),
             Some(&pool),
             None,
-            false,
+            FullIndexPass::Off,
         )
         .await;
 
@@ -5861,7 +6036,7 @@ mod tests {
             &CancellationToken::new(),
             Some(&pool),
             None,
-            false,
+            FullIndexPass::Off,
         )
         .await
         .unwrap();
@@ -5883,7 +6058,7 @@ mod tests {
             &CancellationToken::new(),
             Some(&pool),
             None,
-            false,
+            FullIndexPass::Off,
         )
         .await
         .unwrap();

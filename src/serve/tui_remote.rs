@@ -299,6 +299,64 @@ async fn run_remote_tui_loop(
                                     tui_common::apply_copy_warnings(ov);
                                 }
                             }
+                            OverlayKeyAction::BoostRebuild => {
+                                if let Some(OverlayState::Info { alias, .. }) = overlay.take() {
+                                    let serve = serve_url.to_string();
+                                    let client = client.clone();
+                                    tokio::spawn(async move {
+                                        // /boost mirrors the local 'b':
+                                        // idle → boosted rebuild starts,
+                                        // busy → the running pass hot-switches
+                                        // to all-CPU instead of a 409.
+                                        let boost_url = format!(
+                                            "{}/repos/{}/boost",
+                                            serve.trim_end_matches('/'),
+                                            alias
+                                        );
+                                        match client
+                                            .post(&boost_url)
+                                            .timeout(Duration::from_secs(10))
+                                            .send()
+                                            .await
+                                        {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                // 202 = fresh boosted rebuild
+                                                // started; 200 = running rebuild
+                                                // switched to all-CPU.
+                                                let status = resp
+                                                    .json::<serde_json::Value>()
+                                                    .await
+                                                    .ok()
+                                                    .and_then(|v| {
+                                                        v.get("status")
+                                                            .and_then(|s| s.as_str())
+                                                            .map(str::to_string)
+                                                    })
+                                                    .unwrap_or_else(|| "ok".to_string());
+                                                tracing::info!(
+                                                    "Remote TUI: boost '{}' → {}",
+                                                    alias,
+                                                    status
+                                                );
+                                            }
+                                            Ok(resp) => {
+                                                tracing::warn!(
+                                                    "Remote TUI: boost '{}' returned HTTP {}",
+                                                    alias,
+                                                    resp.status()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "Remote TUI: boost '{}' failed: {}",
+                                                    alias,
+                                                    e
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                             OverlayKeyAction::ConfirmRemove => {
                                 if let Some(OverlayState::ConfirmRemove { alias }) = overlay.take()
                                 {

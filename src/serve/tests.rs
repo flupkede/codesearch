@@ -7660,6 +7660,124 @@ fn overlay_copy_key_only_fires_on_info_overlays() {
     ));
 }
 
+/// `b` boosts an Info overlay's repo — the all-cores rebuild override —
+/// and nothing else: other overlays ignore the key, and the key next to
+/// it stays unmapped (no accidental double-binding).
+#[test]
+fn overlay_boost_key_only_fires_on_info_overlays() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let info = crate::serve::tui_common::OverlayState::Info {
+        alias: "demo.app".to_string(),
+        path: String::new(),
+        chunks: 0,
+        files: 0,
+        max_chunk_id: 0,
+        db_size_human: String::new(),
+        model: String::new(),
+        dims: 0,
+        lock: "write".to_string(),
+        index_age: String::new(),
+        last_compact: "never".to_string(),
+        symbol_warnings: vec!["w1".to_string()],
+        symbol_index: Vec::new(),
+        indexing_progress: None,
+        copy_feedback: None,
+    };
+    let boost_key = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+    assert!(matches!(
+        crate::serve::tui_common::handle_overlay_key(boost_key, &info),
+        Some(crate::serve::tui_common::OverlayKeyAction::BoostRebuild)
+    ));
+
+    let doctor = crate::serve::tui_common::OverlayState::Doctor {
+        alias: "x".to_string(),
+        results: vec![],
+    };
+    assert!(
+        crate::serve::tui_common::handle_overlay_key(boost_key, &doctor).is_none(),
+        "'b' must not fire outside the Info overlay"
+    );
+    let confirm = crate::serve::tui_common::OverlayState::ConfirmRemove {
+        alias: "x".to_string(),
+    };
+    assert!(
+        crate::serve::tui_common::handle_overlay_key(boost_key, &confirm).is_none(),
+        "'b' must not confirm a removal"
+    );
+}
+
+/// The [b] hint is contextual: it appears only while an index is running
+/// (full or incremental) — the hot-switch moment — and stays away on an
+/// idle repo, where a bare keypress would wipe-and-rebuild unadvertised.
+/// Rendered through TestBackend so the footer title is asserted, not just
+/// the key mapping.
+#[test]
+fn overlay_footer_shows_boost_hint_only_while_indexing() {
+    use ratatui::backend::TestBackend;
+
+    let base = || crate::serve::tui_common::OverlayState::Info {
+        alias: "demo.app".to_string(),
+        // Long enough that the content-driven modal width fits the footer
+        // hint un-truncated — the assertion reads the full hint text.
+        path: "P".repeat(60),
+        chunks: 0,
+        files: 0,
+        max_chunk_id: 0,
+        db_size_human: String::new(),
+        model: String::new(),
+        dims: 0,
+        lock: "write".to_string(),
+        index_age: String::new(),
+        last_compact: "never".to_string(),
+        symbol_warnings: vec![],
+        symbol_index: Vec::new(),
+        indexing_progress: None,
+        copy_feedback: None,
+    };
+
+    let render = |overlay: &crate::serve::tui_common::OverlayState| {
+        let mut terminal =
+            ratatui::Terminal::new(TestBackend::new(110, 24)).expect("test terminal");
+        terminal
+            .draw(|f| {
+                crate::serve::tui_common::render_overlay(f, f.area(), overlay);
+            })
+            .expect("overlay must render");
+        let buf = terminal.backend().buffer();
+        buf.content.iter().map(|c| c.symbol()).collect::<String>()
+    };
+
+    let idle_text = render(&base());
+    assert!(
+        !idle_text.contains("[b]oost"),
+        "an idle repo must not advertise the boost key: {idle_text:?}"
+    );
+    assert!(
+        idle_text.contains("[c] copy warnings"),
+        "the always-valid hints must survive: {idle_text:?}"
+    );
+
+    let mut busy = base();
+    if let crate::serve::tui_common::OverlayState::Info {
+        indexing_progress, ..
+    } = &mut busy
+    {
+        *indexing_progress = Some(crate::index::progress::IndexProgressSnapshot {
+            phase: "embedding".to_string(),
+            files_done: 3,
+            files_total: 10,
+            chunks_done: 30,
+            elapsed_secs: 5,
+        });
+    }
+    let busy_text = render(&busy);
+    assert!(
+        busy_text.contains("[b]oost"),
+        "a running index (full or incremental) must advertise the boost key: {busy_text:?}"
+    );
+}
+
 /// The clipboard text is the full record: alias header naming the subject,
 /// then every stored warning line verbatim.
 #[test]
@@ -10214,7 +10332,7 @@ async fn finish_force_reindex_starts_fsw_and_keeps_guard_contract() {
     // Production order: the force path builds the index BEFORE the tail,
     // and the tail's IndexManager init needs a real (empty) index to open.
     let token = tokio_util::sync::CancellationToken::new();
-    IndexManager::force_reindex_with_stores(&project, &db_path, &stores, None, &token, None)
+    IndexManager::force_reindex_with_stores(&project, &db_path, &stores, None, &token, None, false)
         .await
         .expect("force reindex of an empty repo must succeed");
 

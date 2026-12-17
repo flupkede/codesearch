@@ -398,6 +398,24 @@ async fn run_tui_loop(
                                     tui_common::apply_copy_warnings(ov);
                                 }
                             }
+                            OverlayKeyAction::BoostRebuild => {
+                                // Close the overlay so the status column and
+                                // flash are visible while the rebuild runs.
+                                if let Some(OverlayState::Info { alias, .. }) = overlay.take() {
+                                    let msg = match boost_repo(&alias, &state) {
+                                        BoostOutcome::Started => format!(
+                                            "🚀 Boosted rebuild started for '{alias}' (all cores) …"
+                                        ),
+                                        BoostOutcome::Switched => format!(
+                                            "🚀 '{alias}' is rebuilding — remaining embed batches switch to all-CPU"
+                                        ),
+                                        BoostOutcome::Failed => format!(
+                                            "✗ Cannot boost '{alias}' — see logs"
+                                        ),
+                                    };
+                                    flash = Some((msg, std::time::Instant::now()));
+                                }
+                            }
                             OverlayKeyAction::ConfirmRemove => {
                                 if let Some(OverlayState::ConfirmRemove { alias }) = overlay.take()
                                 {
@@ -518,7 +536,7 @@ async fn run_tui_loop(
                     KeyAction::ForceReindex(idx) => match rows.get(idx) {
                         Some(row) if !row.is_remote => {
                             let alias = row.alias.clone();
-                            let msg = match spawn_force_reindex(alias.clone(), &state) {
+                            let msg = match spawn_force_reindex(alias.clone(), &state, false) {
                                 ReindexLaunch::Started => {
                                     format!("⟳ Reindex started for '{alias}' …")
                                 }
@@ -1651,9 +1669,64 @@ pub(crate) enum ReindexLaunch {
     Failed,
 }
 
+/// Outcome of the info overlay's 'b' key: a fresh boosted rebuild started,
+/// the running rebuild was hot-switched to all-CPU, or neither was possible.
+pub(crate) enum BoostOutcome {
+    /// No rebuild was running: a boosted force rebuild was spawned.
+    Started,
+    /// A rebuild was already running: its remaining embed batches were
+    /// switched to the all-cores CPU twin — no restart, no lost progress.
+    Switched,
+    /// Alias unresolvable or repo read-only — see logs.
+    Failed,
+}
+
+/// The info overlay's 'b' key and the HTTP `/repos/{alias}/boost` route:
+/// boost THIS repo's embedding to all cores. Idle repo → boosted force
+/// rebuild; busy repo → hot-switch the running pass's remaining batches to
+/// the all-cores CPU twin (a fresh spawn would be refused and restarting
+/// would discard the progress).
+pub(crate) fn boost_repo(alias: &str, state: &Arc<ServeState>) -> BoostOutcome {
+    match spawn_force_reindex(alias.to_string(), state, true) {
+        ReindexLaunch::Started => BoostOutcome::Started,
+        ReindexLaunch::AlreadyRunning => {
+            // The running rebuild owns the alias — no begin_indexing dance
+            // here, only its db dir is needed to address the hot-switch.
+            let db_path = state
+                .config
+                .read()
+                .ok()
+                .and_then(|c| c.resolve(alias))
+                .map(|p| p.join(DB_DIR_NAME));
+            match db_path {
+                Some(db) => {
+                    tracing::info!(
+                        "TUI: hot-switch — '{}' is rebuilding; its remaining embed \
+                         batches switch to the all-cores CPU twin",
+                        alias
+                    );
+                    crate::index::boost_request(&db);
+                    BoostOutcome::Switched
+                }
+                None => {
+                    tracing::error!("Cannot resolve alias '{}' for boost hot-switch", alias);
+                    BoostOutcome::Failed
+                }
+            }
+        }
+        ReindexLaunch::Failed => BoostOutcome::Failed,
+    }
+}
+
 /// Spawn a background force reindex task for the given repo alias.
-/// Follows the same flow as the HTTP `reindex_handler`.
-pub(crate) fn spawn_force_reindex(alias: String, state: &Arc<ServeState>) -> ReindexLaunch {
+/// Follows the same flow as the HTTP `reindex_handler`. `boost` claims all
+/// cores for the rebuild's CPU twin (the default keeps two free for the
+/// desktop) — the TUI info overlay's `b` key.
+pub(crate) fn spawn_force_reindex(
+    alias: String,
+    state: &Arc<ServeState>,
+    boost: bool,
+) -> ReindexLaunch {
     // Guard against concurrent reindex
     if !state.begin_indexing(&alias, IndexingOwner::Reindex) {
         tracing::warn!(
@@ -1744,8 +1817,9 @@ pub(crate) fn spawn_force_reindex(alias: String, state: &Arc<ServeState>) -> Rei
     let task_db_path = db_path.clone();
     let handle = tokio::spawn(async move {
         tracing::info!(
-            "TUI: Force reindex for '{}': clearing stores and reindexing",
-            alias_bg
+            "TUI: Force reindex for '{}': clearing stores and reindexing{}",
+            alias_bg,
+            if boost { " (boosted: all cores)" } else { "" }
         );
 
         match IndexManager::force_reindex_with_stores(
@@ -1755,6 +1829,7 @@ pub(crate) fn spawn_force_reindex(alias: String, state: &Arc<ServeState>) -> Rei
             None,
             &reindex_token_task,
             Some(&pool),
+            boost,
         )
         .await
         {

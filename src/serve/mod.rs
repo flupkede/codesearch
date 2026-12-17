@@ -1268,7 +1268,7 @@ impl ServeState {
             alias
         );
 
-        match tui::spawn_force_reindex(alias.to_string(), self) {
+        match tui::spawn_force_reindex(alias.to_string(), self, false) {
             tui::ReindexLaunch::Started => {
                 // Sequential guarantee: wait until this alias stops indexing
                 // before the worker loop picks the next one. Poll — the
@@ -7351,18 +7351,29 @@ async fn reindex_handler(
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
+    // Boosted rebuild: the same force rebuild, but the CPU twin claims ALL
+    // cores instead of keeping two free for the desktop — the operator's
+    // explicit "the machine is mine right now" override (TUI info overlay,
+    // key `b`). Ignored without `force`.
+    let boost = params
+        .get("boost")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
     let symbols = params
         .get("symbols")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
     // Audit: middleware logs caller+status, this records the flags — force
-    // clears the index, symbols adds the SCIP rebuild; both are worth a line.
+    // clears the index, boost claims all cores, symbols adds the SCIP
+    // rebuild; all are worth a line.
     tracing::info!(
         target: "audit",
-        "AUDIT reindex alias='{}' force={} symbols={}",
+        "AUDIT reindex alias='{}' force={} boost={} symbols={}",
         alias,
         force,
+        boost,
         symbols
     );
 
@@ -7532,6 +7543,7 @@ async fn reindex_handler(
                 None,
                 &reindex_token_task,
                 Some(&pool),
+                boost,
             )
             .await
             {
@@ -7682,6 +7694,70 @@ async fn reindex_handler(
             "message": "Reindex started in background"
         })),
     )
+}
+
+/// POST `/repos/{alias}/boost` — boost this repo's embedding to ALL cores.
+/// Same semantics as the TUI info overlay's `b` key (see [`tui::boost_repo`]):
+/// an idle repo starts a boosted force rebuild; a repo that is already
+/// rebuilding hot-switches its remaining embed batches to the all-cores CPU
+/// twin instead of refusing.
+async fn boost_handler(
+    axum::extract::Path(alias): axum::extract::Path<String>,
+    axum::extract::State(state): axum::extract::State<Arc<ServeState>>,
+) -> (
+    axum::http::StatusCode,
+    axum::response::Json<serde_json::Value>,
+) {
+    use axum::http::StatusCode;
+
+    tracing::info!(
+        target: "audit",
+        "AUDIT boost alias='{}'", alias
+    );
+
+    // 404 mirror of reindex_handler for unknown aliases.
+    {
+        let known = state
+            .config
+            .read()
+            .map(|c| c.resolve(&alias).is_some())
+            .unwrap_or(false);
+        if !known {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::response::Json(json!({
+                    "error": format!("Unknown alias '{}'", alias),
+                    "status": "not_found"
+                })),
+            );
+        }
+    }
+
+    match tui::boost_repo(&alias, &state) {
+        tui::BoostOutcome::Started => (
+            StatusCode::ACCEPTED,
+            axum::response::Json(json!({
+                "status": "started",
+                "alias": alias,
+                "message": "Boosted force rebuild started in background"
+            })),
+        ),
+        tui::BoostOutcome::Switched => (
+            StatusCode::OK,
+            axum::response::Json(json!({
+                "status": "switched",
+                "alias": alias,
+                "message": "Rebuild already running — remaining embed batches switched to all-CPU"
+            })),
+        ),
+        tui::BoostOutcome::Failed => (
+            StatusCode::CONFLICT,
+            axum::response::Json(json!({
+                "error": format!("Cannot boost '{}' — see serve logs", alias),
+                "status": "failed"
+            })),
+        ),
+    }
 }
 
 /// Request body for POST /repos
@@ -8203,6 +8279,7 @@ async fn add_repo_handler(
                                 None,
                                 &token_for_task,
                                 Some(&pool),
+                                false,
                             )
                             .await
                         };
@@ -8288,6 +8365,7 @@ async fn add_repo_handler(
                 model_override,
                 &token_for_task,
                 Some(&pool),
+                false,
             )
             .await
         };
@@ -8714,6 +8792,7 @@ async fn require_admin_auth(
         || path == SHUTDOWN_PATH
         || path.ends_with("/reindex")
         || path.ends_with("/compact")
+        || path.ends_with("/boost")
         || (path.starts_with("/repos/") && method == axum::http::Method::DELETE);
 
     if !is_management {
@@ -9604,6 +9683,7 @@ pub async fn run_serve(
             "/repos/{alias}/reindex",
             axum::routing::post(reindex_handler),
         )
+        .route("/repos/{alias}/boost", axum::routing::post(boost_handler))
         .route(
             "/repos/{alias}/compact",
             axum::routing::post(compact_repo_handler),

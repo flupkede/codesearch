@@ -365,7 +365,7 @@ impl FastEmbedder {
         model_type: ModelType,
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
-        Self::init(model_type, cache_dir, false, None)
+        Self::init(model_type, cache_dir, false, None, false)
     }
 
     /// Create a new embedder pinned to a specific device. The full-index
@@ -377,7 +377,27 @@ impl FastEmbedder {
         cache_dir: Option<&std::path::Path>,
         device: crate::limits::EmbedDevice,
     ) -> Result<Self> {
-        Self::init(model_type, cache_dir, false, Some(device))
+        Self::init(model_type, cache_dir, false, Some(device), false)
+    }
+
+    /// The CPU-pinned full-index twin with an explicit core budget.
+    /// `all_cores=false` is the historical default: full-power rebuild, but
+    /// two cores stay free for the desktop. `true` is the boosted rebuild —
+    /// the operator explicitly said the machine is theirs right now, so the
+    /// twin runs at ONNX's default all-cores placement. An explicit
+    /// `CODESEARCH_EMBED_THREADS` still wins over both.
+    pub fn with_full_index_twin(
+        model_type: ModelType,
+        cache_dir: Option<&std::path::Path>,
+        all_cores: bool,
+    ) -> Result<Self> {
+        Self::init(
+            model_type,
+            cache_dir,
+            false,
+            Some(crate::limits::EmbedDevice::Cpu),
+            all_cores,
+        )
     }
 
     /// Create a new embedder with the fastembed download progress bar visible.
@@ -390,7 +410,7 @@ impl FastEmbedder {
         cache_dir: Option<&std::path::Path>,
         show_download_progress: bool,
     ) -> Result<Self> {
-        Self::init(model_type, cache_dir, show_download_progress, None)
+        Self::init(model_type, cache_dir, show_download_progress, None, false)
     }
 
     fn init(
@@ -398,6 +418,7 @@ impl FastEmbedder {
         cache_dir: Option<&std::path::Path>,
         show_download_progress: bool,
         device_override: Option<crate::limits::EmbedDevice>,
+        twin_all_cores: bool,
     ) -> Result<Self> {
         super::ensure_onnx_runtime()?;
 
@@ -509,10 +530,18 @@ impl FastEmbedder {
         //
         // The CPU-pinned full-index twin defaults to cores - 2 instead of all
         // cores: full-power rebuilds are background work, and the historical
-        // behavior left two cores for the desktop. An explicit env value still
-        // wins for both placements.
+        // behavior left two cores for the desktop. The boosted twin (the
+        // explicit operator override) keeps ONNX's all-cores default. An
+        // explicit env value still wins for all placements.
         let options = match crate::limits::embed_threads() {
             Some(threads) => options.with_intra_threads(threads),
+            None if device_override.is_some() && twin_all_cores => {
+                tracing::info!(
+                    "full-index CPU twin using ALL cores (boosted rebuild; set \
+                     CODESEARCH_EMBED_THREADS to override)"
+                );
+                options
+            }
             None if device_override.is_some() => {
                 let free = std::thread::available_parallelism()
                     .map(|n| n.get().saturating_sub(2))

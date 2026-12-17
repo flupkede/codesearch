@@ -69,8 +69,13 @@ pub struct EmbeddingService {
     /// permanently for remote models (the "device" of an API embedder is
     /// the remote endpoint; there is nothing to offload). Shares this
     /// service's persistent cache — the twin exists to run inference on
-    /// all cores, not to open a second LMDB env.
+    /// the CPU at full power, not to open a second LMDB env.
     full_index_embedder: Option<BatchEmbedder>,
+    /// The core budget the cached twin was built with. An ONNX session's
+    /// intra-op thread count is fixed at creation, so a pass requesting a
+    /// different budget ([`Self::embed_chunks_full_index`]) rebuilds the
+    /// twin instead of silently running the old budget.
+    full_index_boost: bool,
 }
 
 impl EmbeddingService {
@@ -140,6 +145,7 @@ impl EmbeddingService {
             query_cache,
             persistent_cache,
             full_index_embedder: None,
+            full_index_boost: false,
         })
     }
 
@@ -157,12 +163,20 @@ impl EmbeddingService {
 
     /// Embed a batch of chunks for a FULL-INDEX pass (force / new-repo build):
     /// cache hits come from the shared persistent cache exactly as above, but
-    /// misses run on the CPU-pinned twin embedder — all cores, full adaptive
-    /// batch, no GPU involvement — so a rebuild does not compete with (or
-    /// throttle) interactive traffic on the pool's GPU embedder.
+    /// misses run on the CPU-pinned twin embedder — full adaptive batch, no
+    /// GPU involvement — so a rebuild does not compete with (or throttle)
+    /// interactive traffic on the pool's GPU embedder.
+    ///
+    /// `boost` picks the twin's core budget: `false` reserves two cores for
+    /// the desktop (the default for force/new/branch builds), `true` runs
+    /// ALL cores — the explicit "the machine is mine right now" override.
+    /// The twin caches its ONNX session (thread count is fixed at session
+    /// creation), so a pass whose budget differs from the cached twin's
+    /// drops and rebuilds it.
     pub fn embed_chunks_full_index(
         &mut self,
         chunks: Vec<crate::chunker::Chunk>,
+        boost: bool,
     ) -> Result<Vec<EmbeddedChunk>> {
         if chunks.is_empty() {
             return Ok(Vec::new());
@@ -171,23 +185,27 @@ impl EmbeddingService {
         if matches!(self.model_type, EmbeddingModel::ActiveRemote) {
             return self.embed_chunks(chunks);
         }
-        if self.full_index_embedder.is_none() {
+        if self.full_index_embedder.is_none() || self.full_index_boost != boost {
             let EmbeddingModel::Local(local) = &self.model_type else {
                 anyhow::bail!("full-index twin requires a local model");
             };
-            let embedder: Box<dyn Embedder> = Box::new(embedder::FastEmbedder::with_device(
-                *local,
-                None,
-                crate::limits::EmbedDevice::Cpu,
-            )?);
+            // Drop the previous twin BEFORE building the new one: an ONNX
+            // session holds its thread pool until dropped, and two live
+            // twins would briefly double that footprint.
+            self.full_index_embedder = None;
+            let embedder: Box<dyn Embedder> = Box::new(
+                embedder::FastEmbedder::with_full_index_twin(*local, None, boost)?,
+            );
             tracing::info!(
-                "full-index pass embedding on the CPU (all cores, adaptive batch); the GPU \
-                 embedder stays free for interactive traffic"
+                "full-index pass embedding on the CPU ({} cores; the GPU \
+                 embedder stays free for interactive traffic)",
+                if boost { "ALL" } else { "all minus two" }
             );
             self.full_index_embedder = Some(BatchEmbedder::with_batch_size(
                 Arc::new(Mutex::new(embedder)),
                 256,
             ));
+            self.full_index_boost = boost;
         }
         self.embed_chunks_with_sink(chunks, true)
     }
@@ -686,10 +704,13 @@ impl EmbeddingServicePool {
     /// query never waits behind more than one group), but the misses run
     /// on the service's CPU-pinned twin at full power — no `pause`, no GPU
     /// duty cycle. Cache hits still come from the shared persistent cache.
+    /// `boost` selects the twin's core budget (see
+    /// [`EmbeddingService::embed_chunks_full_index`]).
     pub fn embed_chunks_full_index(
         &self,
         model: impl Into<EmbeddingModel>,
         chunks: Vec<crate::chunker::Chunk>,
+        boost: bool,
     ) -> Result<Vec<EmbeddedChunk>> {
         if chunks.is_empty() {
             return Ok(Vec::new());
@@ -702,7 +723,7 @@ impl EmbeddingServicePool {
             let mut guard = service
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut embedded = guard.embed_chunks_full_index(group.to_vec())?;
+            let mut embedded = guard.embed_chunks_full_index(group.to_vec(), boost)?;
             out.append(&mut embedded);
         }
         Ok(out)
@@ -761,13 +782,18 @@ mod tests {
     }
 
     /// Same no-op contract for the full-index variant: an empty batch must
-    /// not lazily materialise the CPU twin (or load any model).
+    /// not lazily materialise the CPU twin (or load any model) — under both
+    /// core budgets.
     #[test]
     fn embed_chunks_full_index_empty_is_a_noop() {
         let pool = EmbeddingServicePool::new(None);
         let out = pool
-            .embed_chunks_full_index(ModelType::default(), Vec::new())
+            .embed_chunks_full_index(ModelType::default(), Vec::new(), false)
             .expect("empty full-index embed must succeed");
+        assert!(out.is_empty());
+        let out = pool
+            .embed_chunks_full_index(ModelType::default(), Vec::new(), true)
+            .expect("empty boosted full-index embed must succeed");
         assert!(out.is_empty());
         assert!(
             pool.get_if_cached(ModelType::default()).is_none(),
@@ -843,6 +869,7 @@ mod tests {
                 query_cache: QueryCache::new(),
                 persistent_cache: None,
                 full_index_embedder: None,
+                full_index_boost: false,
             })),
             last_used: Instant::now()
                 .checked_sub(idle)
