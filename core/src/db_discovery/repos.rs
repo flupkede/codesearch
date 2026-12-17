@@ -2044,13 +2044,40 @@ fn save_removed_aliases(file: &RemovedAliases) -> Result<()> {
 }
 
 /// RFC3339 timestamp at which `alias` was tombstoned, if it currently is.
+///
+/// Expired tombstones ([`REMOVED_ALIAS_TTL_DAYS`]) report `None` — lazy
+/// expiry: the registry file may still carry the entry until the next
+/// write prunes it, but it no longer blocks re-registration or discovery.
 pub fn tombstone_date(alias: &str) -> Option<String> {
-    load_removed_aliases().ok()?.aliases.get(alias).cloned()
+    let date = load_removed_aliases().ok()?.aliases.get(alias).cloned()?;
+    if tombstone_expired(&date) {
+        None
+    } else {
+        Some(date)
+    }
+}
+
+/// True when the RFC3339 tombstone date is at or past the TTL. An
+/// unparsable date counts as expired: a corrupt entry must not block a
+/// re-add forever, and the next write prunes it.
+fn tombstone_expired(rfc3339: &str) -> bool {
+    match chrono::DateTime::parse_from_rfc3339(rfc3339) {
+        Ok(removed_at) => {
+            (chrono::Utc::now()
+                .signed_duration_since(removed_at)
+                .num_days())
+                >= crate::constants::REMOVED_ALIAS_TTL_DAYS as i64
+        }
+        Err(_) => true,
+    }
 }
 
 /// Record `alias` in the tombstone registry (idempotent; refreshes the date).
+/// Expired entries are pruned on this write, so the registry only ever holds
+/// live tombstones plus ones younger than the TTL.
 pub fn tombstone_alias(alias: &str) -> Result<()> {
     let mut file = load_removed_aliases()?;
+    file.aliases.retain(|_, date| !tombstone_expired(date));
     file.aliases
         .insert(alias.to_string(), chrono::Utc::now().to_rfc3339());
     save_removed_aliases(&file)

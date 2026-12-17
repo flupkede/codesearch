@@ -159,6 +159,12 @@ pub const CODESEARCHINCLUDE_FILE: &str = ".codesearchinclude";
 /// with an explicit force. Lives in `<codesearch_home>/`.
 pub const REMOVED_ALIASES_FILE: &str = "removed_aliases.json";
 
+/// Tombstone time-to-live in days. After this a removed alias becomes
+/// re-addable and worktree-discoverable again: the registry self-cleans
+/// instead of growing forever, and a worktree recreated at the same path
+/// weeks later is picked up normally without a manual tombstone override.
+pub const REMOVED_ALIAS_TTL_DAYS: u64 = 30;
+
 /// Get the path to the global .codesearchignore file
 /// (`<codesearch_home>/.codesearchignore`).
 ///

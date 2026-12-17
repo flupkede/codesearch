@@ -2031,6 +2031,59 @@ fn tombstone_roundtrip_records_queries_and_clears() {
     );
 }
 
+/// Tombstones expire after [`REMOVED_ALIAS_TTL_DAYS`]: an old entry reports
+/// `None` (lazy expiry — re-add and discovery unblock) and the next write
+/// prunes it from the file. An unparsable date counts as expired: a corrupt
+/// entry must not block a re-add forever.
+#[test]
+#[serial_test::serial]
+fn tombstones_expire_after_ttl_and_are_pruned_on_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::testing::EnvRestore::set(&[(
+        crate::constants::CODESEARCH_HOME_ENV,
+        tmp.path().to_str().unwrap(),
+    )]);
+
+    let old = (chrono::Utc::now()
+        - chrono::Duration::days(crate::constants::REMOVED_ALIAS_TTL_DAYS as i64 + 1))
+    .to_rfc3339();
+    let fresh = chrono::Utc::now().to_rfc3339();
+    let path = crate::constants::removed_aliases_path().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!({ "aliases": {
+            "stale": old,
+            "fresh": fresh,
+            "corrupt": "not-a-date",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(
+        tombstone_date("stale").is_none(),
+        "a tombstone past the TTL must report as expired"
+    );
+    assert!(
+        tombstone_date("corrupt").is_none(),
+        "an unparsable tombstone date must not block re-add forever"
+    );
+    assert!(
+        tombstone_date("fresh").is_some(),
+        "a live tombstone stays tombstoned"
+    );
+
+    // The next write prunes the expired entries physically.
+    tombstone_alias("newcomer").expect("tombstone write must succeed");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !raw.contains("stale") && !raw.contains("corrupt"),
+        "expired entries must be pruned from the file on the next write"
+    );
+    assert!(raw.contains("fresh") && raw.contains("newcomer"));
+}
+
 // ─── Worktree listing (worktree discovery input) ───────────────────────
 
 /// `git worktree list --porcelain -z` shape: NUL-terminated lines, records

@@ -2897,19 +2897,16 @@ impl ServeState {
     ///
     /// This is the shared logic used by both the HTTP `DELETE /repos/{alias}` handler
     /// and the TUI confirmation flow.
-    pub(crate) async fn remove_repo(&self, alias: &str) -> Result<RepoRemovalOutcome> {
-        self.remove_repo_with_budget(
-            alias,
-            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
-            false,
-        )
-        .await
-    }
-
     /// [`Self::remove_repo`] with an injectable cooperative budget for the
     /// index-task wait (tests use a short one; production passes
     /// `BG_TASK_COOPERATIVE_TIMEOUT_SECS`).
     ///
+    /// NOTE: production callers (the HTTP DELETE handler, which the TUI and
+    /// remote TUI route through) call [`Self::remove_repo_with_budget`]
+    /// directly — the handler adds the removal tombstone on top. There is
+    /// deliberately no production `remove_repo` wrapper left: a caller that
+    /// skips the handler would skip the tombstone and resurrect the repo
+    /// via worktree discovery.
     /// `keep_config` skips only the unregister step: the files are deleted and
     /// the handles released exactly as in a full removal, but the repos.json
     /// entry survives — the CLI's `--keep-config` semantics. Before this flag
@@ -8566,6 +8563,34 @@ pub(crate) struct RemoveRepoParams {
     keep_config: Option<bool>,
 }
 
+/// Record a MANUAL removal in the tombstone registry: the alias plus the
+/// directory name (discovery candidates are keyed by file_name, which
+/// differs from the alias when the repo was registered under a custom one).
+///
+/// A manual removal must be sticky. Worktree discovery re-registers any
+/// path a registered sibling still lists (`git worktree list` from the
+/// main repo names every worktree), so without a tombstone the removed
+/// repo comes back — fresh index — within one discovery interval. The
+/// tombstone closes that: discovery skips it, and a later re-add refuses
+/// until force=true, which clears the tombstone. Auto-prune never calls
+/// this: a pruned stale entry whose path returns later must be
+/// re-registrable without ceremony.
+fn tombstone_manual_removal(alias: &str, project_path: &std::path::Path) {
+    let dir_name = project_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string());
+    for name in [Some(alias.to_string()), dir_name] {
+        let Some(name) = name else { continue };
+        if let Err(e) = crate::db_discovery::repos::tombstone_alias(&name) {
+            tracing::warn!(
+                "Failed to tombstone removed repo '{}': {} — worktree discovery may re-register it",
+                name,
+                e
+            );
+        }
+    }
+}
+
 async fn remove_repo_handler(
     axum::extract::Path(alias): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<RemoveRepoParams>,
@@ -8593,6 +8618,10 @@ async fn remove_repo_handler(
             // memory) but we say so honestly with a distinct status + reason.
             // Audit: middleware logs caller+status, this records the outcome.
             tracing::info!(target: "audit", "AUDIT remove alias='{}' db_deleted={} keep_config={}", alias, outcome.db_deleted, keep_config);
+            // A manual removal must be sticky — see tombstone_manual_removal.
+            if !keep_config {
+                tombstone_manual_removal(&alias, &outcome.project_path);
+            }
             // Mode-aware wording: keep_config deliberately keeps the
             // registration, so "unregistered" would be false in the body.
             let reg_state = if keep_config {

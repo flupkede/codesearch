@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::tui_common::{
     self, KeyAction, OverlayKeyAction, OverlayState, RemoteIndexStats, RemoteStatsState, RepoRow,
 };
-use super::{IndexTask, IndexingOwner, ServeState};
+use super::{remove_repo_handler, IndexTask, IndexingOwner, RemoveRepoParams, ServeState};
 use crate::cli::doctor;
 use crate::constants::{DB_DIR_NAME, LANG_CSHARP, LANG_PYTHON, LANG_RUST, LANG_TYPESCRIPT};
 use crate::index::IndexManager;
@@ -425,7 +425,27 @@ async fn run_tui_loop(
                                             "TUI: Removing repo '{}' after confirmation",
                                             alias
                                         );
-                                        let _ = state_bg.remove_repo(&alias).await;
+                                        // Routed through the HTTP handler, not
+                                        // ServeState::remove_repo: the handler
+                                        // tombstones the removal, which is what
+                                        // keeps worktree discovery from
+                                        // re-registering the path minutes later.
+                                        let (status, body) = remove_repo_handler(
+                                            axum::extract::Path(alias.clone()),
+                                            axum::extract::Query(RemoveRepoParams {
+                                                keep_config: None,
+                                            }),
+                                            axum::extract::State(state_bg.clone()),
+                                        )
+                                        .await;
+                                        if !status.is_success() {
+                                            tracing::warn!(
+                                                "TUI: remove of '{}' failed ({}): {}",
+                                                alias,
+                                                status,
+                                                body.0
+                                            );
+                                        }
                                     });
                                 }
                             }

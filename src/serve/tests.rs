@@ -498,7 +498,11 @@ async fn remove_repo_reports_db_deleted_when_delete_succeeds() {
     std::fs::write(db_path.join("data.mdb"), "fake").unwrap();
 
     let outcome = state
-        .remove_repo("somerepo")
+        .remove_repo_with_budget(
+            "somerepo",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
         .await
         .expect("remove_repo should succeed on the happy path");
 
@@ -542,7 +546,14 @@ async fn remove_repo_releases_cache_only_shared_env_before_delete() {
         "precondition: the cached env is alive before the removal"
     );
 
-    let outcome = state.remove_repo("cachewipe").await.expect("remove_repo");
+    let outcome = state
+        .remove_repo_with_budget(
+            "cachewipe",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
+        .await
+        .expect("remove_repo");
 
     assert!(
         outcome.db_deleted,
@@ -691,7 +702,11 @@ async fn remove_repo_reports_db_locked_when_delete_fails() {
     std::fs::write(&db_path, "not a directory").unwrap();
 
     let outcome = state
-        .remove_repo("somerepo")
+        .remove_repo_with_budget(
+            "somerepo",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
         .await
         .expect("remove_repo returns Ok(outcome); delete failure is non-fatal");
 
@@ -721,7 +736,11 @@ async fn remove_repo_quarantines_db_dir_when_delete_budget_expires() {
     std::fs::write(&db_path, "not a directory").unwrap();
 
     let outcome = state
-        .remove_repo("ghostrepo")
+        .remove_repo_with_budget(
+            "ghostrepo",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
         .await
         .expect("remove_repo returns Ok(outcome); delete failure is non-fatal");
 
@@ -903,7 +922,11 @@ async fn remove_repo_during_active_build_self_cleans_db_dir() {
 
     // remove_repo lands WHILE the spawn_blocking build is still sleeping.
     let outcome = state
-        .remove_repo("buildrepo")
+        .remove_repo_with_budget(
+            "buildrepo",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
         .await
         .expect("remove_repo should succeed");
     // Safety margin in case await_index_task's bounded join detached the task.
@@ -1721,6 +1744,90 @@ async fn add_repo_handler_refuses_tombstoned_alias_and_force_clears_it() {
     assert!(
         crate::db_discovery::repos::tombstone_date("custom").is_none(),
         "a successful forced add clears the tombstone"
+    );
+}
+
+/// A manual removal must be sticky: the handler tombstones BOTH the alias
+/// and the directory name — worktree discovery candidates are keyed by
+/// file_name, which differs from the alias when the repo was registered
+/// under a custom one — so discovery, which re-registers any path a
+/// registered sibling still lists, cannot resurrect the repo (fresh index)
+/// within one discovery interval. `keep_config=true` keeps the
+/// registration alive, so it is not a removal and must NOT tombstone.
+#[tokio::test]
+#[serial]
+async fn remove_repo_handler_tombstones_alias_and_directory_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Tombstone writes panic under test unless CODESEARCH_HOME is relocated.
+    let _home = crate::testing::EnvRestore::set(&[(
+        crate::constants::CODESEARCH_HOME_ENV,
+        tmp.path().join("home").to_str().unwrap(),
+    )]);
+    let _env = crate::testing::EnvRestore::remove(&[ALLOWED_ROOTS_ENV]);
+
+    // Dir name deliberately differs from the alias: the discovery key is
+    // the file_name, so both must end up tombstoned.
+    let repo_path = tmp.path().join("MyRepo");
+    std::fs::create_dir(&repo_path).unwrap();
+    let keep_path = tmp.path().join("KeptRepo");
+    std::fs::create_dir(&keep_path).unwrap();
+    let mut config = ReposConfig::default();
+    config
+        .repos
+        .insert("my-alias".to_string(), repo_path.clone());
+    config.repos.insert("kept".to_string(), keep_path.clone());
+    let state = Arc::new(state_with_config(config));
+
+    let (status, body) = remove_repo_handler(
+        axum::extract::Path("my-alias".to_string()),
+        axum::extract::Query(RemoveRepoParams { keep_config: None }),
+        axum::extract::State(state.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "manual removal must succeed, got {}: {}",
+        status,
+        body.0
+    );
+    assert!(
+        !state.config_snapshot().repos.contains_key("my-alias"),
+        "manual removal must unregister the alias"
+    );
+    assert!(
+        crate::db_discovery::repos::tombstone_date("my-alias").is_some(),
+        "the removed alias must be tombstoned"
+    );
+    assert!(
+        crate::db_discovery::repos::tombstone_date("MyRepo").is_some(),
+        "the directory name must be tombstoned — discovery candidates are keyed by file_name"
+    );
+
+    // keep_config=true preserves the registration: not a removal.
+    let (status, body) = remove_repo_handler(
+        axum::extract::Path("kept".to_string()),
+        axum::extract::Query(RemoveRepoParams {
+            keep_config: Some(true),
+        }),
+        axum::extract::State(state.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "keep-config removal must succeed, got {}: {}",
+        status,
+        body.0
+    );
+    assert!(
+        state.config_snapshot().repos.contains_key("kept"),
+        "keep_config must preserve the registration"
+    );
+    assert!(
+        crate::db_discovery::repos::tombstone_date("kept").is_none()
+            && crate::db_discovery::repos::tombstone_date("KeptRepo").is_none(),
+        "a keep_config removal is not a removal — nothing may be tombstoned"
     );
 }
 
@@ -4251,7 +4358,11 @@ async fn index_rm_delegates_to_running_serve_end_to_end() {
     // Later queries for the alias: a clean "Unknown alias", not a zombie
     // store resurrecting the repo (todo #48 L2 acceptance criterion 3).
     let err = state
-        .remove_repo(&alias)
+        .remove_repo_with_budget(
+            &alias,
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
         .await
         .expect_err("removing an unregistered alias must fail");
     assert!(
@@ -4345,7 +4456,11 @@ async fn index_rm_deletes_db_while_serve_holds_real_lmdb_env() {
     );
     // No zombie: the alias no longer resolves for later queries.
     let err = state
-        .remove_repo("heldenv")
+        .remove_repo_with_budget(
+            "heldenv",
+            std::time::Duration::from_secs(crate::constants::BG_TASK_COOPERATIVE_TIMEOUT_SECS),
+            false,
+        )
         .await
         .expect_err("removing an unregistered alias must fail");
     assert!(
