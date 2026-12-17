@@ -1251,6 +1251,7 @@ impl From<codesearch_core::federation::RemoteIndexingProgress>
     fn from(p: codesearch_core::federation::RemoteIndexingProgress) -> Self {
         crate::index::progress::IndexProgressSnapshot {
             phase: p.phase,
+            device: p.device,
             files_done: p.files_done,
             files_total: p.files_total,
             chunks_done: p.chunks_done,
@@ -1291,10 +1292,14 @@ pub(crate) fn apply_progress_update(
 }
 
 /// One overlay line for live indexing progress, e.g.
-/// "embedding · 3/120 files (3%) · 42 chunks · 1m 12s". Shared by the local
-/// info overlay and the remote-mount variant so the two cannot drift.
+/// "embedding [CPU·boost] · 3/120 files (3%) · 42 chunks · 1m 12s". The
+/// device tag shows which embedder the current batch runs on ([GPU] =
+/// duty-capped pool embedder, [CPU] = twin with the desktop reserve,
+/// [CPU·boost] = the all-cores twin); empty renders no tag. Shared by the
+/// local info overlay and the remote-mount variant so the two cannot drift.
 pub(crate) fn indexing_progress_text(
     phase: &str,
+    device: &str,
     files_done: usize,
     files_total: usize,
     files_percent: Option<u8>,
@@ -1309,8 +1314,13 @@ pub(crate) fn indexing_progress_text(
     let pct = files_percent
         .map(|p| format!(" ({p}%)"))
         .unwrap_or_default();
+    let dev = if device.is_empty() {
+        String::new()
+    } else {
+        format!(" [{device}]")
+    };
     format!(
-        "{phase} · {files}{pct} · {chunks_done} chunks · {}",
+        "{phase}{dev} · {files}{pct} · {chunks_done} chunks · {}",
         crate::output::format_elapsed_secs(elapsed_secs)
     )
 }
@@ -1398,6 +1408,7 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                     Span::styled(
                         indexing_progress_text(
                             &p.phase,
+                            &p.device,
                             p.files_done,
                             p.files_total,
                             p.files_percent(),
@@ -1539,6 +1550,7 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                             Span::styled(
                                 indexing_progress_text(
                                     &p.phase,
+                                    &p.device,
                                     p.files_done,
                                     p.files_total,
                                     p.files_percent(),

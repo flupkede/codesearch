@@ -10,6 +10,7 @@ fn clear_env() -> EnvRestore {
         INDEX_JOBS_ENV,
         EMBED_THREADS_ENV,
         EMBED_DEVICE_ENV,
+        FULL_INDEX_BOOST_ENV,
         EMBED_BATCH_SIZE_ENV,
         DIRECTML_DEVICE_ENV,
         GPU_DUTY_TARGET_ENV,
@@ -285,6 +286,47 @@ fn embed_device_rejects_unknown_values() {
     let err = embed_device().unwrap_err().to_string();
     assert!(
         err.contains(EMBED_DEVICE_ENV) && err.contains("cuda"),
+        "the error must name the env var and the bad value: {err}"
+    );
+}
+
+/// The full-index budget defaults OFF: the desktop's two-core reserve is
+/// respected everywhere; `1` claims all cores for unattended rebuilds.
+/// Truthy/falsy spellings follow the house `onnx_arena` convention.
+#[test]
+#[serial]
+fn full_index_boost_defaults_off_and_parses_spellings() {
+    let _env = clear_env();
+    assert!(
+        !full_index_boost().unwrap(),
+        "unset must mean the two-core desktop reserve is respected"
+    );
+    for (value, expected) in [
+        ("", false),
+        ("1", true),
+        ("true", true),
+        ("ON", true),
+        (" 0 ", false),
+        ("false", false),
+        ("Off", false),
+    ] {
+        let _env = EnvRestore::set(&[(FULL_INDEX_BOOST_ENV, value)]);
+        assert_eq!(
+            full_index_boost().unwrap(),
+            expected,
+            "CODESEARCH_FULL_INDEX_BOOST='{value}' must resolve to {expected}"
+        );
+    }
+}
+
+/// A typo must fail the pass, not silently pick a core budget.
+#[test]
+#[serial]
+fn full_index_boost_rejects_unknown_values() {
+    let _env = EnvRestore::set(&[(FULL_INDEX_BOOST_ENV, "yes")]);
+    let err = full_index_boost().unwrap_err().to_string();
+    assert!(
+        err.contains(FULL_INDEX_BOOST_ENV) && err.contains("yes"),
         "the error must name the env var and the bad value: {err}"
     );
 }

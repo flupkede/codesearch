@@ -513,8 +513,10 @@ impl SymbolRebuildQueue {
 enum FullIndexPass {
     /// Incremental pass — the pool's embedder (GPU when present, duty-capped).
     Off,
-    /// Full-index pass on the CPU twin, two cores reserved for the desktop:
-    /// force rebuilds, brand-new repos, branch switches.
+    /// Full-index pass on the CPU twin: force rebuilds, brand-new repos,
+    /// branch switches. Two cores reserved for the desktop — unless
+    /// `CODESEARCH_FULL_INDEX_BOOST=1` promotes it to
+    /// [`FullIndexPass::TwinBoosted`]; see [`resolve_pass_budget`].
     Twin,
     /// Boosted full-index pass on the CPU twin: all cores, no reserve.
     TwinBoosted,
@@ -561,6 +563,19 @@ fn effective_pass(pass: FullIndexPass, db_path: &Path) -> FullIndexPass {
         FullIndexPass::TwinBoosted
     } else {
         pass
+    }
+}
+
+/// Apply the `CODESEARCH_FULL_INDEX_BOOST` default to a pass: a default
+/// full-index pass (`Twin`) keeps the two-core desktop reserve unless the
+/// env says boost (`1` — all cores for unattended rebuilds). An explicit
+/// `TwinBoosted` (the `b` key, the branch-switch pass) is never demoted,
+/// and `Off` is untouched. Pure seam: the env is read once at the call
+/// site so a typo fails the pass before any work, not mid-batch.
+fn resolve_pass_budget(pass: FullIndexPass, env_boost: bool) -> FullIndexPass {
+    match pass {
+        FullIndexPass::Twin if env_boost => FullIndexPass::TwinBoosted,
+        other => other,
     }
 }
 
@@ -983,10 +998,11 @@ impl IndexManager {
 
         // An empty FileMetaStore means every file must embed: a brand-new or
         // wiped repo's first build is a full-index pass in everything but
-        // name, so it takes the CPU twin like force rebuilds and branch
-        // switches do. An existing index keeps the duty-capped GPU embedder.
-        // First builds take the default (cores - 2) budget — only an
-        // explicit boosted rebuild claims all cores.
+        // name, so it takes the CPU twin like force rebuilds do. An existing
+        // index keeps the duty-capped GPU embedder. First builds take the
+        // default budget — the two-core desktop reserve, unless
+        // CODESEARCH_FULL_INDEX_BOOST=1 promotes it; branch switches (the
+        // other full-index moment) run all-cores at their own call site.
         let pass = if pass == FullIndexPass::Off && file_meta_store.is_empty() {
             FullIndexPass::Twin
         } else {
@@ -1181,6 +1197,11 @@ impl IndexManager {
             return Ok(0);
         }
 
+        // Resolve the full-index core budget before any work: the env parse
+        // is fallible (fail-fast on a typo), and a pass must not discover
+        // that halfway through its first batch.
+        let pass = resolve_pass_budget(pass, crate::limits::full_index_boost()?);
+
         // Attach to the live progress registry. The refresh pass registered
         // the entry (and owns its lifecycle); the FSW-batch and branch-refresh
         // paths call this directly, so fall back to an owned entry spanning
@@ -1273,6 +1294,29 @@ impl IndexManager {
                 observed_boost = true;
             }
             let embed_source = embed_service_choice(embedding_pool, pass_now);
+            // Device tag for the live progress line ([GPU]/[CPU]/[CPU·boost]):
+            // decided per batch from the same arm that embeds, so a
+            // hot-switch flips the tag together with the placement.
+            let device = match &embed_source {
+                EmbeddingSource::Pool(_) => {
+                    if crate::embed::embedder_on_gpu() {
+                        crate::index::progress::DEVICE_GPU
+                    } else {
+                        crate::index::progress::DEVICE_CPU
+                    }
+                }
+                EmbeddingSource::CpuFull { boost, .. } => {
+                    if *boost {
+                        crate::index::progress::DEVICE_CPU_BOOSTED
+                    } else {
+                        crate::index::progress::DEVICE_CPU
+                    }
+                }
+                // A fresh service's placement is decided at its own init —
+                // not cheaply knowable here; the line renders without a tag.
+                EmbeddingSource::Fresh => crate::index::progress::DEVICE_UNKNOWN,
+            };
+            progress.set_device(device);
             // Per-file progress from inside the blocking closure: a batch can
             // run minutes, and the counter should move per file, not per batch.
             let progress_for_batch = progress.clone();
@@ -1571,9 +1615,11 @@ impl IndexManager {
     /// recommitted — see `FtsStore::commit_once`). Field incidents died on
     /// a single 5s redrive while the AV still held the file; the second,
     /// longer backoff covers that window.
-    /// `boost` picks the rebuild's core budget: the default twin reserves two
-    /// cores for the desktop; a boosted rebuild claims all of them (the
-    /// explicit operator override — see [`FullIndexPass`]).
+    /// `boost` picks the rebuild's core budget: `true` claims all cores (the
+    /// `b` key's explicit override, never demoted); `false` takes the default
+    /// full-index budget — the two-core desktop reserve, unless
+    /// `CODESEARCH_FULL_INDEX_BOOST=1` promotes it to all cores. See
+    /// [`FullIndexPass`] and [`resolve_pass_budget`].
     pub async fn force_reindex_with_stores(
         codebase_path: &Path,
         db_path: &Path,
@@ -3645,11 +3691,13 @@ impl IndexManager {
                         None,
                         // A branch switch can flip most of the tree at once;
                         // it is a full-index pass in everything but name, so
-                        // it embeds on the CPU twin at full power (with the
-                        // pool absent — CLI/standalone — the Fresh arm keeps
-                        // the old behavior). Two cores stay reserved: only
-                        // an explicit boosted rebuild claims all of them.
-                        FullIndexPass::Twin,
+                        // it embeds on the CPU twin (with the pool absent —
+                        // CLI/standalone — the Fresh arm keeps the old
+                        // behavior). ALL cores, no reserve: the operator just
+                        // switched branches and is blocked until search
+                        // answers — the one full-index moment where speed
+                        // beats the desktop reserve.
+                        FullIndexPass::TwinBoosted,
                     )
                     .await
                 };
@@ -4382,6 +4430,34 @@ mod tests {
             effective_pass(FullIndexPass::Off, &db),
             FullIndexPass::Off,
             "after the pass consumes the request, later passes run normal"
+        );
+    }
+
+    /// `resolve_pass_budget` applies the env default to DEFAULT full-index
+    /// passes only: `Twin` promotes when the env says boost, `Off` never
+    /// changes, and an explicit `TwinBoosted` (the `b` key) is never
+    /// demoted — even with the env set to `0`.
+    #[test]
+    fn resolve_pass_budget_promotes_only_the_default_twin() {
+        assert_eq!(
+            resolve_pass_budget(FullIndexPass::Twin, true),
+            FullIndexPass::TwinBoosted,
+            "env default on: a plain full-index pass claims all cores"
+        );
+        assert_eq!(
+            resolve_pass_budget(FullIndexPass::Twin, false),
+            FullIndexPass::Twin,
+            "env 0: the twin keeps its two-core desktop reserve"
+        );
+        assert_eq!(
+            resolve_pass_budget(FullIndexPass::TwinBoosted, false),
+            FullIndexPass::TwinBoosted,
+            "the explicit 'b' override is never demoted by the env"
+        );
+        assert_eq!(
+            resolve_pass_budget(FullIndexPass::Off, true),
+            FullIndexPass::Off,
+            "an incremental pass is never promoted by the env"
         );
     }
 
@@ -6073,6 +6149,193 @@ mod tests {
         assert_eq!(snap.phase, "embedding");
         drop(guard);
         assert!(crate::index::progress::snapshot(&db_path).is_none());
+    }
+
+    /// The device tag on the live progress line is wired from the SAME arm
+    /// that embeds (requirement: the tag can never claim a placement the
+    /// batch does not run on). A caller-owned entry survives the batch, so
+    /// each run's tag is readable after the call — no mid-flight polling.
+    /// All three arms are pinned: the boosted twin, the pool (whose
+    /// placement is whatever the process's primary embedder selected), and
+    /// the Fresh CLI-side service (no tag — its placement is decided at its
+    /// own init, not knowable here). Same CI-safety as the tests above:
+    /// 0-chunk files, no model load.
+    #[tokio::test]
+    async fn index_files_in_batches_tags_device_from_the_embedding_arm() {
+        use crate::embed::EmbeddingServicePool;
+
+        let temp = tempdir().unwrap();
+        let codebase_path = temp.path().join("codebase");
+        let db_path = temp.path().join("db");
+        std::fs::create_dir_all(&codebase_path).unwrap();
+        std::fs::create_dir_all(&db_path).unwrap();
+        create_metadata_json(&db_path, 4);
+
+        let empty = codebase_path.join("empty.rs");
+        std::fs::write(&empty, "").unwrap();
+        let files = vec![crate::file::FileInfo {
+            path: empty.clone(),
+            language: crate::file::Language::from_path(&empty),
+            size: 0,
+        }];
+        let stores = create_test_stores(&db_path, 4).await;
+        let pool = Arc::new(EmbeddingServicePool::new(Some(temp.path().join("models"))));
+
+        // Caller-owned entry per run: begin → run → read tag → drop. A plain
+        // nested async fn (no captures) — the future owns its args.
+        async fn run_one(
+            codebase_path: &Path,
+            db_path: &Path,
+            stores: &crate::index::SharedStores,
+            files: &[crate::file::FileInfo],
+            pass: FullIndexPass,
+            pool: Option<&Arc<EmbeddingServicePool>>,
+        ) -> String {
+            let guard = crate::index::progress::begin(db_path);
+            let mut file_meta = FileMetaStore::load_or_create(db_path, "test-model", 4).unwrap();
+            IndexManager::index_files_in_batches(
+                codebase_path,
+                db_path,
+                stores,
+                files,
+                &mut file_meta,
+                crate::embed::EmbeddingModel::Local(crate::embed::ModelType::AllMiniLML6V2Q),
+                &CancellationToken::new(),
+                pool,
+                None,
+                pass,
+            )
+            .await
+            .unwrap();
+            let device = crate::index::progress::snapshot(db_path)
+                .expect("caller-owned entry survives")
+                .device;
+            drop(guard);
+            device
+        }
+
+        // Boosted twin: all-cores CPU — the tag the 'b' hot-switch must show.
+        assert_eq!(
+            run_one(
+                &codebase_path,
+                &db_path,
+                &stores,
+                &files,
+                FullIndexPass::TwinBoosted,
+                Some(&pool)
+            )
+            .await,
+            "CPU·boost"
+        );
+        // Pool arm: whatever the process's primary embedder placement is —
+        // pinned as the consult itself, so a hardwired GPU/CPU claim fails.
+        let expected_pool = if crate::embed::embedder_on_gpu() {
+            "GPU"
+        } else {
+            "CPU"
+        };
+        assert_eq!(
+            run_one(
+                &codebase_path,
+                &db_path,
+                &stores,
+                &files,
+                FullIndexPass::Off,
+                Some(&pool)
+            )
+            .await,
+            expected_pool
+        );
+        // Fresh CLI-side service: no tag — its placement is not knowable
+        // from here, and the line must not claim one.
+        assert_eq!(
+            run_one(
+                &codebase_path,
+                &db_path,
+                &stores,
+                &files,
+                FullIndexPass::TwinBoosted,
+                None
+            )
+            .await,
+            ""
+        );
+    }
+
+    /// The branch-switch re-index pass runs ALL-cores: the operator just
+    /// switched and is blocked until search answers — the one full-index
+    /// moment where speed beats the desktop reserve (the call site passes
+    /// TwinBoosted; a revert to Twin would silently re-impose the two-core
+    /// reserve). The refresh owns and drops its progress entry, so the tag
+    /// is observed mid-flight by a poller task on the same current-thread
+    /// runtime: the pass sets the device before its first per-batch
+    /// spawn_blocking park, so the poller reads it there. CI-safe fixture:
+    /// one minified-guard-sized single-line file → 0 chunks → no model load.
+    #[tokio::test]
+    async fn branch_refresh_reindex_pass_runs_all_cores() {
+        use crate::embed::EmbeddingServicePool;
+
+        let temp = tempdir().unwrap();
+        let codebase_path = temp.path().join("codebase");
+        let db_path = temp.path().join("db");
+        std::fs::create_dir_all(&codebase_path).unwrap();
+        std::fs::create_dir_all(&db_path).unwrap();
+        // The refresh resolves the embed model from index metadata — a real
+        // model name/dims pair, resolved for identity only (no load).
+        let metadata = serde_json::json!({
+            "dimensions": 384,
+            "model_short_name": "minilm-l6-q"
+        });
+        std::fs::write(
+            db_path.join("metadata.json"),
+            serde_json::to_string_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+
+        // >20 KB single line: the minified guard skips the whole file (0
+        // chunks), but the walker still admits it — a new file drives the
+        // re-index phase without any embedding work.
+        let big = codebase_path.join("blob.rs");
+        std::fs::write(&big, "x".repeat(25_000)).unwrap();
+
+        let stores = create_test_stores(&db_path, 384).await;
+        let pool = Arc::new(EmbeddingServicePool::new(Some(temp.path().join("models"))));
+
+        let db_for_observer = db_path.clone();
+        let observer = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut seen = String::new();
+            while tokio::time::Instant::now() < deadline {
+                if let Some(s) = crate::index::progress::snapshot(&db_for_observer) {
+                    if !s.device.is_empty() {
+                        seen = s.device;
+                        break;
+                    }
+                }
+                // yield_now (not a timed sleep): the observer samples at
+                // EVERY refresh yield, so it cannot sleep through the window
+                // between set_device and the entry's drop — a timed poll
+                // could, on a fast machine, and would flake this pin.
+                tokio::task::yield_now().await;
+            }
+            seen
+        });
+
+        IndexManager::refresh_index_with_stores(
+            &codebase_path,
+            &db_path,
+            &stores,
+            &CancellationToken::new(),
+            Some(&pool),
+        )
+        .await
+        .expect("refresh over the 0-chunk fixture must succeed");
+
+        let seen = observer.await.expect("observer task must not panic");
+        assert_eq!(
+            seen, "CPU·boost",
+            "the branch-switch re-index pass must embed on the all-cores twin"
+        );
     }
 
     /// A removals-only FSW batch clears the tracked entries AND their chunks

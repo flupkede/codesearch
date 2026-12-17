@@ -11,6 +11,14 @@ pub use config::{active_config, configure, save_defaults, EmbedConfig};
 pub use identity::EmbeddingModel;
 pub use provider::Embedder;
 
+/// Whether the process's primary embedder placement selected a GPU execution
+/// provider at init (set-only-true, never flipped back). The indexing
+/// progress line shows [GPU]/[CPU] from this: the pool arm runs on whatever
+/// the primary embedder is, and only that placement knows.
+pub fn embedder_on_gpu() -> bool {
+    embedder::gpu_active()
+}
+
 /// Construct a provider without opening a local index or embedding cache.
 /// Model artifacts for local inference remain managed by FastEmbedder.
 pub fn create_embedder(config: EmbedConfig, local_model: ModelType) -> Result<Box<dyn Embedder>> {

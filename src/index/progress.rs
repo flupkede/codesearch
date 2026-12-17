@@ -41,8 +41,30 @@ pub fn phase_name(phase: u8) -> &'static str {
     }
 }
 
+/// Device `AtomicU8` encoding: unset (nothing embedded yet, or the arm is a
+/// fresh CLI-side service whose placement is not known cheaply).
+pub const DEVICE_UNKNOWN: u8 = 0;
+/// The pass embeds on the pool's GPU embedder (duty-capped mini-batches).
+pub const DEVICE_GPU: u8 = 1;
+/// The pass embeds on the CPU-pinned twin, two cores reserved for the desktop.
+pub const DEVICE_CPU: u8 = 2;
+/// The pass embeds on the all-cores twin — the boosted rebuild / hot-switch.
+pub const DEVICE_CPU_BOOSTED: u8 = 3;
+
+/// Human token for a device value; empty for [`DEVICE_UNKNOWN`] so the
+/// progress line renders without a tag rather than with a wrong one.
+pub fn device_name(device: u8) -> &'static str {
+    match device {
+        DEVICE_GPU => "GPU",
+        DEVICE_CPU => "CPU",
+        DEVICE_CPU_BOOSTED => "CPU·boost",
+        _ => "",
+    }
+}
+
 struct IndexProgress {
     phase: AtomicU8,
+    device: AtomicU8,
     files_done: AtomicUsize,
     files_total: AtomicUsize,
     chunks_done: AtomicUsize,
@@ -55,6 +77,10 @@ pub struct IndexProgressSnapshot {
     /// Human phase token ("scanning"/"embedding"/"finalizing"). A String so
     /// remote (serde) reports convert losslessly into the same type.
     pub phase: String,
+    /// Human device token ("GPU"/"CPU"/"CPU·boost"); empty when unset — the
+    /// pass has not embedded a batch yet, or the arm's placement is unknown.
+    /// A String for the same lossless-remote reason.
+    pub device: String,
     pub files_done: usize,
     pub files_total: usize,
     pub chunks_done: usize,
@@ -92,9 +118,16 @@ impl IndexProgressRef {
         self.0.chunks_done.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// Which embedder the current batch runs on. Set per batch (the hot-switch
+    /// can move a pass mid-flight), read per status request.
+    pub fn set_device(&self, device: u8) {
+        self.0.device.store(device, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> IndexProgressSnapshot {
         IndexProgressSnapshot {
             phase: phase_name(self.0.phase.load(Ordering::Relaxed)).to_string(),
+            device: device_name(self.0.device.load(Ordering::Relaxed)).to_string(),
             files_done: self.0.files_done.load(Ordering::Relaxed),
             files_total: self.0.files_total.load(Ordering::Relaxed),
             chunks_done: self.0.chunks_done.load(Ordering::Relaxed),
@@ -148,6 +181,7 @@ pub fn begin(db_path: &Path) -> IndexProgressGuard {
     let key = key_for(db_path);
     let inner = IndexProgressRef(Arc::new(IndexProgress {
         phase: AtomicU8::new(PHASE_SCANNING),
+        device: AtomicU8::new(DEVICE_UNKNOWN),
         files_done: AtomicUsize::new(0),
         files_total: AtomicUsize::new(0),
         chunks_done: AtomicUsize::new(0),
@@ -170,6 +204,7 @@ pub fn begin_if_absent(db_path: &Path) -> Option<IndexProgressGuard> {
     let key = key_for(db_path);
     let inner = IndexProgressRef(Arc::new(IndexProgress {
         phase: AtomicU8::new(PHASE_SCANNING),
+        device: AtomicU8::new(DEVICE_UNKNOWN),
         files_done: AtomicUsize::new(0),
         files_total: AtomicUsize::new(0),
         chunks_done: AtomicUsize::new(0),
@@ -254,6 +289,10 @@ mod tests {
         let snap = snapshot(&db).expect("entry live");
         assert_eq!(snap.phase, "scanning");
         assert_eq!(
+            snap.device, "",
+            "a pass that has not embedded yet must not claim a device"
+        );
+        assert_eq!(
             (snap.files_done, snap.files_total, snap.chunks_done),
             (2, 8, 7)
         );
@@ -264,6 +303,24 @@ mod tests {
         assert_eq!(snapshot(&db).unwrap().phase, "finalizing");
         guard.set_phase(PHASE_QUEUED);
         assert_eq!(snapshot(&db).unwrap().phase, "queued");
+    }
+
+    /// The device tag rides the snapshot: per-batch updates are visible to
+    /// the next status read (the hot-switch lands this way), and every
+    /// encoding maps to its display token.
+    #[test]
+    fn device_tag_round_trips_and_maps_display_names() {
+        let db = tmp_db("device");
+        let guard = begin(&db);
+        for (enc, name) in [
+            (DEVICE_GPU, "GPU"),
+            (DEVICE_CPU, "CPU"),
+            (DEVICE_CPU_BOOSTED, "CPU·boost"),
+            (DEVICE_UNKNOWN, ""),
+        ] {
+            guard.set_device(enc);
+            assert_eq!(snapshot(&db).unwrap().device, name);
+        }
     }
 
     #[test]

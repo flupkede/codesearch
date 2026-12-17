@@ -43,6 +43,11 @@ pub const INDEX_JOBS_ENV: &str = "CODESEARCH_INDEX_JOBS";
 pub const EMBED_THREADS_ENV: &str = "CODESEARCH_EMBED_THREADS";
 /// Embedding device selection: `auto` (default: GPU with CPU fallback), `cpu` or `gpu`.
 pub const EMBED_DEVICE_ENV: &str = "CODESEARCH_DEVICE";
+/// Default core budget for full-index passes (force / new-repo / branch
+/// builds): `1` = the CPU twin claims ALL cores, `0` (the default) = keep
+/// the two-core desktop reserve. The branch-switch pass and the explicit
+/// `b` boost always claim all cores and bypass this default.
+pub const FULL_INDEX_BOOST_ENV: &str = "CODESEARCH_FULL_INDEX_BOOST";
 /// Local ONNX embedding mini-batch size override (>= 16; smaller or invalid
 /// values fall back to the adaptive default — a batch below the floor defeats
 /// batching, and 0 would panic the chunker).
@@ -191,6 +196,37 @@ pub fn embed_device() -> anyhow::Result<EmbedDevice> {
         return Ok(EmbedDevice::Gpu);
     }
     anyhow::bail!("Invalid {EMBED_DEVICE_ENV}='{value}'; use cpu, gpu or auto")
+}
+
+/// Parse [`FULL_INDEX_BOOST_ENV`]: the default core budget for full-index
+/// passes (force / new-repo / first builds). Default OFF — the desktop's
+/// two-core reserve is respected; `1` claims all cores for unattended
+/// rebuilds. The branch-switch pass and the explicit `b` boost bypass this
+/// default entirely. An unrecognized value is an error, not a silent
+/// budget: a typo must not be the thing that decides whether the machine
+/// saturates.
+pub fn full_index_boost() -> anyhow::Result<bool> {
+    let Ok(value) = std::env::var(FULL_INDEX_BOOST_ENV) else {
+        return Ok(false);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        // Same as unset: the desktop's two-core reserve is respected.
+        return Ok(false);
+    }
+    if value.eq_ignore_ascii_case("1")
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("on")
+    {
+        return Ok(true);
+    }
+    if value.eq_ignore_ascii_case("0")
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("off")
+    {
+        return Ok(false);
+    }
+    anyhow::bail!("Invalid {FULL_INDEX_BOOST_ENV}='{value}'; use 1 or 0")
 }
 
 /// Environment variable pinning the DirectML adapter

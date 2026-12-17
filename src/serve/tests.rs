@@ -7225,20 +7225,30 @@ async fn phase_2_never_marks_a_missing_repo_indexing() {
 }
 
 /// The shared progress-line renderer both info overlays lean on: the
-/// composed line shape and its two shapes (with and without a known total)
-/// are pinned here so the TUI and CLI outputs cannot silently drift apart.
+/// composed line shape, its two shapes (with and without a known total) and
+/// the device tag are pinned here so the TUI and CLI outputs cannot silently
+/// drift apart.
 #[test]
 fn indexing_progress_text_composes_the_shared_line() {
     use crate::serve::tui_common::indexing_progress_text;
 
     assert_eq!(
-        indexing_progress_text("embedding", 3, 120, Some(3), 42, 72),
+        indexing_progress_text("embedding", "", 3, 120, Some(3), 42, 72),
         "embedding · 3/120 files (3%) · 42 chunks · 1m 12s"
     );
     // No total yet (scanning phase): bare count, no percent segment.
     assert_eq!(
-        indexing_progress_text("scanning", 0, 0, None, 0, 45),
+        indexing_progress_text("scanning", "", 0, 0, None, 0, 45),
         "scanning · 0 files · 0 chunks · 45s"
+    );
+    // Device tag rides right after the phase; boost shows its own token.
+    assert_eq!(
+        indexing_progress_text("embedding", "GPU", 3, 120, Some(3), 42, 72),
+        "embedding [GPU] · 3/120 files (3%) · 42 chunks · 1m 12s"
+    );
+    assert_eq!(
+        indexing_progress_text("embedding", "CPU·boost", 3, 120, Some(3), 42, 72),
+        "embedding [CPU·boost] · 3/120 files (3%) · 42 chunks · 1m 12s"
     );
 }
 
@@ -7249,6 +7259,7 @@ fn indexing_progress_text_composes_the_shared_line() {
 fn remote_progress_converts_into_the_shared_snapshot_shape() {
     let remote = codesearch_core::federation::RemoteIndexingProgress {
         phase: "embedding".to_string(),
+        device: "CPU".to_string(),
         files_done: 3,
         files_total: 120,
         files_percent: Some(3),
@@ -7257,6 +7268,7 @@ fn remote_progress_converts_into_the_shared_snapshot_shape() {
     };
     let snap: crate::index::progress::IndexProgressSnapshot = remote.into();
     assert_eq!(snap.phase, "embedding");
+    assert_eq!(snap.device, "CPU", "the device tag must survive the bridge");
     assert_eq!(snap.files_done, 3);
     assert_eq!(snap.files_total, 120);
     assert_eq!(snap.chunks_done, 42);
@@ -7274,6 +7286,7 @@ fn apply_progress_update_targets_only_the_matching_overlay() {
     };
     let snap = || crate::index::progress::IndexProgressSnapshot {
         phase: "embedding".to_string(),
+        device: "GPU".to_string(),
         files_done: 3,
         files_total: 10,
         chunks_done: 7,
@@ -7765,6 +7778,7 @@ fn overlay_footer_shows_boost_hint_only_while_indexing() {
     {
         *indexing_progress = Some(crate::index::progress::IndexProgressSnapshot {
             phase: "embedding".to_string(),
+            device: "CPU·boost".to_string(),
             files_done: 3,
             files_total: 10,
             chunks_done: 30,
@@ -7772,6 +7786,10 @@ fn overlay_footer_shows_boost_hint_only_while_indexing() {
         });
     }
     let busy_text = render(&busy);
+    assert!(
+        busy_text.contains("embedding [CPU·boost] · 3/10 files (30%)"),
+        "the live progress line must carry the device tag: {busy_text:?}"
+    );
     assert!(
         busy_text.contains("[b]oost"),
         "a running index (full or incremental) must advertise the boost key: {busy_text:?}"

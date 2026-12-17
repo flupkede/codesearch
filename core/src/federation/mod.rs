@@ -313,6 +313,8 @@ pub struct RemoteIndexingProgress {
     #[serde(default)]
     pub phase: String,
     #[serde(default)]
+    pub device: String,
+    #[serde(default)]
     pub files_done: usize,
     #[serde(default)]
     pub files_total: usize,

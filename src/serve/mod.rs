@@ -6322,6 +6322,7 @@ fn indexing_progress_json(
     state.indexing_progress_from(config, alias).map(|p| {
         json!({
             "phase": p.phase,
+            "device": p.device,
             "files_done": p.files_done,
             "files_total": p.files_total,
             "files_percent": p.files_percent(),
