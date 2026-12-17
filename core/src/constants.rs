@@ -1303,10 +1303,11 @@ pub const INCREMENTAL_REFRESH_BATCH_SIZE: usize = 200;
 pub const INCREMENTAL_REFRESH_BATCH_SIZE_ENV: &str = "CODESEARCH_INCREMENTAL_BATCH_SIZE";
 
 /// A single source line longer than this marks machine-generated minified or
-/// bundled output (no `.min` suffix needed): measured on BOIN, `pdf.worker.js`
-/// (one ~1 MB line) chunked into 8491 chunks — hundreds of MB of vector +
-/// text + FTS for content no search should index. Such files are tracked with
-/// 0 chunks, like other non-source assets.
+/// bundled output (no `.min` suffix needed): measured in the field on a
+/// customer repo — `pdf.worker.js` (one ~1 MB line) chunked into 8491
+/// chunks, hundreds of MB of vector + text + FTS for content no search
+/// should index. Such files are tracked with 0 chunks, like other
+/// non-source assets.
 pub const CHUNK_MINIFIED_LINE_CHARS: usize = 20_000;
 
 /// Safety cap on chunks produced by ONE file: a file yielding more than this
