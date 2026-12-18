@@ -530,6 +530,24 @@ async function main(): Promise<void> {
   })
   await denyOn.cleanup()
 
+  // The deny rules are independent of the grep-policy switches: a disabled
+  // bash guard does not whitelist a serve kill.
+  process.env.CODESEARCH_PLUGIN_BASH_GUARD = "0"
+  const denyBashOff = await setupPlugin("/work/my-service")
+  let bashOffErr = ""
+  try {
+    await denyBashOff.app.toolHooks["execute.before"][0]({
+      tool: "bash",
+      input: { command: "taskkill /F /IM codesearch.exe" },
+      sessionID: "dg5",
+    })
+  } catch (err) {
+    bashOffErr = String(err)
+  }
+  assert.match(bashOffErr, /deny-guard \(kill\)/, "deny rules ignore the bash kill switch")
+  await denyBashOff.cleanup()
+  delete process.env.CODESEARCH_PLUGIN_BASH_GUARD
+
   // Self-protection is independent of guards.mode: the hook registers even in
   // "off" mode and still denies, while ordinary greps stay untouched.
   process.env.CODESEARCH_PLUGIN_GUARDS = "off"

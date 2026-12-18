@@ -1682,18 +1682,19 @@ const DENY_GUARD_RULES: DenyGuardRule[] = [
 
 /**
  * The deny-guard rule `command` violates, if any. Quote characters and
- * backslash escapes are stripped before matching and the `unless` exemption
- * is evaluated per shell segment (`&&`, `;`, `|`, newline), anchored on the
- * segment start, mirroring the native hook: quoting cannot bypass the match,
- * and a sanctioned `codesearch index rm` elsewhere in a compound must not
- * whitelist an rm-db segment. Exported for test/unit.ts.
+ * backslash escapes are stripped before matching, each shell segment
+ * (`&`, `;`, `|`, newline) is whitespace-collapsed, and the `unless`
+ * exemption is evaluated per segment, anchored on the segment start,
+ * mirroring the native hook: quoting and whitespace variants cannot bypass
+ * the match, and a sanctioned `codesearch index rm` elsewhere in a compound
+ * must not whitelist an rm-db segment. Exported for test/unit.ts.
  */
 export function denyGuardViolation(command: string): string | null {
   const lower = String(command ?? "").toLowerCase().replace(/["'\\]/g, "")
   if (!lower) return null
   for (const rule of DENY_GUARD_RULES) {
     const hit = lower.split(/[&;|\n\r]/).some((raw) => {
-      const seg = raw.trim()
+      const seg = raw.trim().replace(/\s+/g, " ")
       if (rule.unless?.some((u) => seg.startsWith(u))) return false
       if (!rule.any.some((p) => seg.includes(p))) return false
       return !rule.also || seg.includes(rule.also)

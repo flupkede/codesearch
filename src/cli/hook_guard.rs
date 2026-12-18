@@ -1269,10 +1269,12 @@ fn deny_guards_enabled() -> bool {
 
 /// The deny-guard rule `cmd` violates, if any. Pure substring matching on the
 /// lowercased raw command with quote characters and backslash escapes
-/// stripped, so quoting cannot bypass the match. The `unless` exemption is
-/// evaluated per shell segment (`&&`, `;`, `|`, newline) and anchors on the
-/// segment start: a sanctioned `codesearch index rm` elsewhere in a compound
-/// must not whitelist an rm-db segment, while the sanctioned compound itself
+/// stripped, so quoting cannot bypass the match. Each shell segment
+/// (`&`, `;`, `|`, newline) is whitespace-collapsed before matching, so
+/// `codesearch  serve` with two spaces still names the bigram. The `unless`
+/// exemption is evaluated per segment and anchors on the segment start: a
+/// sanctioned `codesearch index rm` elsewhere in a compound must not
+/// whitelist an rm-db segment, while the sanctioned compound itself
 /// (index rm, then remove the directory) stays allowed because the directory
 /// operand does not name the db.
 fn deny_guard_violation(cmd: &str) -> Option<&'static str> {
@@ -1283,7 +1285,7 @@ fn deny_guard_violation(cmd: &str) -> Option<&'static str> {
             lower
                 .split(['&', ';', '|', '\n', '\r'])
                 .any(|seg| {
-                    let seg = seg.trim();
+                    let seg = seg.split_whitespace().collect::<Vec<_>>().join(" ");
                     if unless.iter().any(|u| seg.starts_with(u)) {
                         return false;
                     }
@@ -2735,6 +2737,9 @@ mod tests {
             "codesearch serve --quiet",
             "codesearch.exe serve",
             "CODESEARCH_SERVE_PORT=1 codesearch serve",
+            // Whitespace collapses before matching: the shell sees one word.
+            "codesearch  serve",
+            "codesearch\tserve",
         ] {
             assert!(deny_guard_violation(cmd).is_some(), "{cmd} must be denied");
         }

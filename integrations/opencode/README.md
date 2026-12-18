@@ -248,7 +248,7 @@ Precedence, lowest to highest:
 | `CODESEARCH_REPOS_CONFIG` | `$CODESEARCH_HOME/repos.json` (`~/.codesearch` when unset) | Registry path (shared with the hub and the Claude Code hooks). |
 | `CODESEARCH_MCP_SERVER` | `codesearch` | MCP entry name to mirror for URL/token. |
 | `CODESEARCH_PLUGIN_GUARDS` | `prune` | `off` / `nudge` / `prune` / `block`. |
-| `CODESEARCH_PLUGIN_BASH_GUARD` | `true` | Shell-grep handling through the bash tool (`guards.bash`): a tip in `nudge`, denied in `prune`/`block`, always scoped to the command's own target paths. `0` disables both. |
+| `CODESEARCH_PLUGIN_BASH_GUARD` | `true` | Shell-grep handling through the bash tool (`guards.bash`): a tip in `nudge`, denied in `prune`/`block`, always scoped to the command's own target paths. `0` disables the shell-grep tip and denial; the opt-in deny guards (`CODESEARCH_DENY_GUARDS`) stay active. |
 | `CODESEARCH_DENY_GUARDS` | `false` | Opt-in self-protection deny rules (`guards.deny`): deny a kill of the codesearch process, a `codesearch serve` start and a delete of a live `.codesearch.db`, in every `guards.mode`. See the deny-guards section. |
 | `CODESEARCH_PLUGIN_SCOPE` | `session` | `session` / `message` / `off`. |
 | `CODESEARCH_PLUGIN_RESCUE` | `true` | Zero-hit rescue on/off. |

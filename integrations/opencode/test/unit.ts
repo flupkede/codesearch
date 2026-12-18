@@ -502,6 +502,9 @@ function testDenyGuards(): void {
     ["serve", "codesearch serve --quiet"],
     ["serve", "codesearch.exe serve"],
     ["serve", "CODESEARCH_SERVE_PORT=1 codesearch serve"],
+    // Whitespace collapses before matching: the shell sees one word.
+    ["serve", "codesearch  serve"],
+    ["serve", "codesearch\tserve"],
     ["rm-db", 'rm ".codesearch.db"'],
     ["rm-db", "rm -rf /repo/.codesearch.db"],
     ["rm-db", "Remove-Item C:/x/.codesearch.db"],
