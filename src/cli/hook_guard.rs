@@ -1210,19 +1210,21 @@ fn filter_restricts_to_md_log(value: &str) -> bool {
 const DENY_GUARDS_ENV: &str = "CODESEARCH_DENY_GUARDS";
 
 /// A fixed self-protection rule: deny a Bash command when ANY `any` substring
-/// appears and, when non-empty, `also` appears, unless the sanctioned
-/// `unless` form appears. Shape: `(name, any, also, unless)`.
+/// appears and, when non-empty, `also` appears in the same shell segment,
+/// unless the segment starts with one of the sanctioned `unless` forms.
+/// Shape: `(name, any, also, unless)`.
 type DenyGuardRule = (
     &'static str,
     &'static [&'static str],
     &'static str,
-    &'static str,
+    &'static [&'static str],
 );
 
 /// The three fixed rules. Matched on the lowercased raw command with quote
-/// characters stripped, so neither whole-token nor mid-token quoting bypasses
-/// the match, while the token-stripping the grep detector needs would erase
-/// quoted operands entirely.
+/// characters and backslash escapes stripped, so neither whole-token nor
+/// mid-token quoting nor a trailing backslash bypasses the match, while the
+/// token-stripping the grep detector needs would erase quoted operands
+/// entirely.
 /// - `kill`: killing the serve process (taskkill/Stop-Process/pkill naming
 ///   codesearch) takes the index hub down for every session on the machine;
 /// - `serve`: starting the service is the operator's hand; a session-started
@@ -1234,19 +1236,19 @@ const DENY_GUARD_RULES: &[DenyGuardRule] = &[
         "kill",
         &["taskkill", "stop-process", "pkill"],
         "codesearch",
-        "",
+        &[],
     ),
     (
         "serve",
         &["codesearch serve", "codesearch.exe serve"],
         "",
-        "",
+        &[],
     ),
     (
         "rm-db",
         &["rm", "del", "rd", "erase", "unlink", "remove-item"],
         ".codesearch.db",
-        "codesearch index rm",
+        &["codesearch index rm", "codesearch.exe index rm"],
     ),
 ];
 
@@ -1266,21 +1268,23 @@ fn deny_guards_enabled() -> bool {
 }
 
 /// The deny-guard rule `cmd` violates, if any. Pure substring matching on the
-/// lowercased raw command with quote characters stripped, so quoting cannot
-/// bypass the match. The `unless` exemption is evaluated per shell segment
-/// (`&&`, `;`, `|`, newline): a sanctioned `codesearch index rm` elsewhere in
-/// a compound must not whitelist an rm-db segment, while the sanctioned
-/// compound itself (index rm, then remove the directory) stays allowed
-/// because the directory operand does not name the db.
+/// lowercased raw command with quote characters and backslash escapes
+/// stripped, so quoting cannot bypass the match. The `unless` exemption is
+/// evaluated per shell segment (`&&`, `;`, `|`, newline) and anchors on the
+/// segment start: a sanctioned `codesearch index rm` elsewhere in a compound
+/// must not whitelist an rm-db segment, while the sanctioned compound itself
+/// (index rm, then remove the directory) stays allowed because the directory
+/// operand does not name the db.
 fn deny_guard_violation(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_lowercase().replace(['"', '\''], "");
+    let lower = cmd.to_lowercase().replace(['"', '\'', '\\'], "");
     DENY_GUARD_RULES
         .iter()
         .find_map(|(name, any, also, unless)| {
             lower
                 .split(['&', ';', '|', '\n', '\r'])
                 .any(|seg| {
-                    if !unless.is_empty() && seg.contains(unless) {
+                    let seg = seg.trim();
+                    if unless.iter().any(|u| seg.starts_with(u)) {
                         return false;
                     }
                     any.iter().any(|p| seg.contains(p)) && (also.is_empty() || seg.contains(also))
@@ -1293,6 +1297,15 @@ fn deny_guard_violation(cmd: &str) -> Option<&'static str> {
 /// to do instead. Kept word-identical to the opencode plugin's
 /// `denyGuardMessage` (integrations/opencode/codesearch.ts).
 fn deny_guard_message(rule: &str, cmd: &str) -> String {
+    // The echoed command is trimmed and capped exactly like the opencode
+    // plugin's truncate(command.trim(), 120): past the cap, 119 chars plus an
+    // ellipsis, so the two integrations emit identical messages.
+    let trimmed = cmd.trim();
+    let shown: String = if trimmed.chars().count() > 120 {
+        trimmed.chars().take(119).collect::<String>() + "\u{2026}"
+    } else {
+        trimmed.to_string()
+    };
     let (what, why, instead) = match rule {
         "kill" => (
             "this command would kill the codesearch serve process.",
@@ -1311,7 +1324,7 @@ fn deny_guard_message(rule: &str, cmd: &str) -> String {
         ),
     };
     format!(
-        "codesearch deny-guard ({rule}): {what}\n{why}\n\nInstead: {instead}\n\nCommand: {cmd}\nThese guards are opt-in (CODESEARCH_DENY_GUARDS=1); unset the variable or set it to 0 to disable."
+        "codesearch deny-guard ({rule}): {what}\n{why}\n\nInstead: {instead}\n\nCommand: {shown}\nThese guards are opt-in (CODESEARCH_DENY_GUARDS=1); unset the variable or set it to 0 to disable."
     )
 }
 
@@ -2713,6 +2726,12 @@ mod tests {
             // A sanctioned phrase in another segment must not whitelist this one.
             "rm /repo/.codesearch.db && codesearch index rm /other/repo",
             "echo 'codesearch index rm' ; rm /repo/.codesearch.db",
+            // A backslash escape survives in PowerShell but not in bash: err
+            // on denial.
+            "rm .codesearch\\.db",
+            // The sanctioned phrase as a trailing operand does not exempt the
+            // segment: the rm still deletes the db as its first operand.
+            "rm .codesearch.db codesearch index rm",
             "codesearch serve --quiet",
             "codesearch.exe serve",
             "CODESEARCH_SERVE_PORT=1 codesearch serve",
@@ -2726,6 +2745,7 @@ mod tests {
         for cmd in [
             "codesearch index rm C:/work/repo",
             "codesearch index rm /repo/.codesearch.db",
+            "codesearch.exe index rm /repo/.codesearch.db",
             // The sanctioned compound: index rm first, then the directory
             // (whose operand does not name the db).
             "codesearch index rm /repo/.codesearch.db && rm -rf /repo",
@@ -2775,6 +2795,20 @@ mod tests {
         let _env = EnvRestore::remove(&[DENY_GUARDS_ENV]);
         let out = run_async(grep_guard(&bash_event("taskkill /F /IM codesearch.exe")));
         assert!(out.is_empty(), "switch off again: silent allow, got {out}");
+        // The echoed Command: line is capped the way the opencode plugin does
+        // it: past 120 chars, 119 chars plus an ellipsis.
+        let env_on = EnvRestore::set(&[(DENY_GUARDS_ENV, "1")]);
+        let long_cmd = format!("taskkill /F /IM codesearch.exe {}", "x".repeat(200));
+        let out = run_async(grep_guard(&bash_event(&long_cmd)));
+        let v: Value = serde_json::from_str(&out).expect("deny JSON");
+        let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains('\u{2026}'),
+            "long commands are capped with an ellipsis: {reason}"
+        );
+        drop(env_on);
     }
 
     // --- web-guard ---

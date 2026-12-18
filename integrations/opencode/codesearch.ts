@@ -116,6 +116,7 @@ interface CodeSearchSettings {
     mode: GuardMode
     tools: string[]
     bash: boolean
+    deny: boolean
     rescue: boolean
     rescueLimit: number
     rescueTimeoutMs: number
@@ -193,6 +194,7 @@ const DEFAULTS: CodeSearchSettings = {
     mode: "prune",
     tools: ["grep", "glob"],
     bash: true,
+    deny: false,
     rescue: true,
     rescueLimit: 5,
     rescueTimeoutMs: 3000,
@@ -542,6 +544,7 @@ function resolveSettings(ctx: PluginContext): CodeSearchSettings {
 
   if (env.CODESEARCH_PLUGIN_GUARDS) settings.guards.mode = env.CODESEARCH_PLUGIN_GUARDS as GuardMode
   if (env.CODESEARCH_PLUGIN_BASH_GUARD) settings.guards.bash = bool(env.CODESEARCH_PLUGIN_BASH_GUARD, settings.guards.bash)
+  if (env.CODESEARCH_DENY_GUARDS) settings.guards.deny = bool(env.CODESEARCH_DENY_GUARDS, settings.guards.deny)
   if (env.CODESEARCH_PLUGIN_SCOPE) settings.scope.inject = env.CODESEARCH_PLUGIN_SCOPE as CodeSearchSettings["scope"]["inject"]
   if (env.CODESEARCH_PLUGIN_RESCUE) settings.guards.rescue = bool(env.CODESEARCH_PLUGIN_RESCUE, settings.guards.rescue)
   if (env.CODESEARCH_PLUGIN_RECALL) settings.recall.enabled = bool(env.CODESEARCH_PLUGIN_RECALL, settings.recall.enabled)
@@ -1640,6 +1643,99 @@ export function filterRestrictsToMdLog(value: string): boolean {
   return !v.startsWith("!") && !last.startsWith("!") && (last.endsWith(".md") || last.endsWith(".log"))
 }
 
+/* ------------------------------------------------------------------ *
+ * Deny guards (CODESEARCH_DENY_GUARDS=1): codesearch protects itself
+ * ------------------------------------------------------------------ */
+
+interface DenyGuardRule {
+  name: string
+  /** Any of these raw substrings (lowercased) must appear. */
+  any: string[]
+  /** When set, this substring must ALSO appear in the same segment. */
+  also?: string
+  /** Sanctioned forms: a segment starting with one of these is exempt. */
+  unless?: string[]
+}
+
+/**
+ * The three fixed self-protection rules, identical to the native claude hook
+ * (`src/cli/hook_guard.rs`). Matched on the lowercased raw command with quote
+ * characters and backslash escapes stripped, so neither whole-token nor
+ * mid-token quoting nor a trailing backslash bypasses the match, while the
+ * shell tokenizer would erase quoted operands entirely.
+ * - `kill`: killing the serve process takes the index hub down for every
+ *   session on the machine;
+ * - `serve`: starting the service is the operator's hand;
+ * - `rm-db`: a live `.codesearch.db` is the running serve's LMDB index;
+ *   `codesearch index rm` releases the handle first and stays allowed.
+ */
+const DENY_GUARD_RULES: DenyGuardRule[] = [
+  { name: "kill", any: ["taskkill", "stop-process", "pkill"], also: "codesearch" },
+  { name: "serve", any: ["codesearch serve", "codesearch.exe serve"] },
+  {
+    name: "rm-db",
+    any: ["rm", "del", "rd", "erase", "unlink", "remove-item"],
+    also: ".codesearch.db",
+    unless: ["codesearch index rm", "codesearch.exe index rm"],
+  },
+]
+
+/**
+ * The deny-guard rule `command` violates, if any. Quote characters and
+ * backslash escapes are stripped before matching and the `unless` exemption
+ * is evaluated per shell segment (`&&`, `;`, `|`, newline), anchored on the
+ * segment start, mirroring the native hook: quoting cannot bypass the match,
+ * and a sanctioned `codesearch index rm` elsewhere in a compound must not
+ * whitelist an rm-db segment. Exported for test/unit.ts.
+ */
+export function denyGuardViolation(command: string): string | null {
+  const lower = String(command ?? "").toLowerCase().replace(/["'\\]/g, "")
+  if (!lower) return null
+  for (const rule of DENY_GUARD_RULES) {
+    const hit = lower.split(/[&;|\n\r]/).some((raw) => {
+      const seg = raw.trim()
+      if (rule.unless?.some((u) => seg.startsWith(u))) return false
+      if (!rule.any.some((p) => seg.includes(p))) return false
+      return !rule.also || seg.includes(rule.also)
+    })
+    if (hit) return rule.name
+  }
+  return null
+}
+
+/**
+ * The denial for one deny-guard rule: names the rule, why it exists and what
+ * to do instead. Kept word-identical to the native hook's `deny_guard_message`.
+ * Exported for test/unit.ts.
+ */
+export function denyGuardMessage(rule: string, command: string): string {
+  const [what, why, instead] =
+    rule === "kill"
+      ? [
+          "this command would kill the codesearch serve process.",
+          "codesearch serve is user-owned infrastructure: killing it, even to free a locked .codesearch.db, takes the index hub down for every session on this machine.",
+          "leave the process alone. To release a locked index, run `codesearch index rm <path>` (releases the LMDB handle and cleans the registry), or stop and tell the user exactly what is locked. Only they restart or unblock it.",
+        ]
+      : rule === "serve"
+        ? [
+            "this command would start `codesearch serve`.",
+            "starting the service is the operator's hand: a serve started from inside a session hides, squats the serve port and outlives the session.",
+            "if the hub is down, say so and let the user start it (`codesearch serve`); every guard fails open without it, so work proceeds normally.",
+          ]
+        : [
+            "this command would delete a live `.codesearch.db`, the running serve's LMDB index.",
+            "deleting it behind the process corrupts or orphans the index and leaves stale registry entries behind.",
+            "`codesearch index rm <path>` releases the LMDB handle AND removes the registry entry in one step; only then remove the directory itself.",
+          ]
+  return (
+    `codesearch deny-guard (${rule}): ${what}\n` +
+    `${why}\n\n` +
+    `Instead: ${instead}\n\n` +
+    `Command: ${truncate(command.trim(), 120)}\n` +
+    `These guards are opt-in (CODESEARCH_DENY_GUARDS=1); unset the variable or set it to 0 to disable.`
+  )
+}
+
 /**
  * Resolve a shell operand to an absolute, lexically normalized path.
  *
@@ -2173,31 +2269,42 @@ export default {
     async function onToolBefore(event: Loose): Promise<void> {
       let blocked: Error | null = null
       try {
-        if (settings.guards.mode === "off") return
         const tool = String(event?.tool ?? "").toLowerCase()
         if (tool === "bash" || tool === "shell") {
-          // Shell grep is the escape hatch around the native grep/glob guards.
-          // In `nudge` it runs and the after-hook appends the one-time tip:
-          // the goal is "try codesearch first", not "block grep". `prune`
-          // (the default) and `block` deny it, because allowing the shell
-          // bypass there would make hiding the native tools pointless.
-          // Kill switch: guards.bash=false.
-          if (!settings.guards.bash) return
           const command = bashToolCommand(event)
-          if (!command) return
-          // Scope follows the COMMAND, not the session: a grep in /tmp or in a
-          // sibling repo must not be denied because the session happens to sit
-          // in an indexed one. This was the reported misfire (kcharts session,
-          // /tmp target, audits target) — see CHANGELOG.
-          const workdir = bashToolWorkdir(event) || directory
-          const covered = coveredGrepTargets(command, workdir)
-          if (!covered.length) return
-          if (allMdLogTargets(covered.map((c) => c.target))) return // docs/logs: grep is the right tool
-          if (settings.guards.mode === "nudge") return
-          if (health.state !== "ok") return // fail open unless the hub is confirmed up
-          if (!(await guardRebuildSettled(covered[0].target))) return // still rebuilding at the cap: grep is all you have
-          blocked = new Error(bashBlockMessage(command, covered))
+          // Self-protection deny rules run first and independent of
+          // guards.mode: CODESEARCH_DENY_GUARDS=1 opts in even in "off" mode
+          // (default off). Killing the serve or deleting a live index db is
+          // never wanted, grep policy aside.
+          if (command && settings.guards.deny) {
+            const rule = denyGuardViolation(command)
+            if (rule) blocked = new Error(denyGuardMessage(rule, command))
+          }
+          if (blocked == null) {
+            if (settings.guards.mode === "off") return
+            // Shell grep is the escape hatch around the native grep/glob guards.
+            // In `nudge` it runs and the after-hook appends the one-time tip:
+            // the goal is "try codesearch first", not "block grep". `prune`
+            // (the default) and `block` deny it, because allowing the shell
+            // bypass there would make hiding the native tools pointless.
+            // Kill switch: guards.bash=false.
+            if (!settings.guards.bash) return
+            if (!command) return
+            // Scope follows the COMMAND, not the session: a grep in /tmp or in a
+            // sibling repo must not be denied because the session happens to sit
+            // in an indexed one. This was the reported misfire (kcharts session,
+            // /tmp target, audits target) — see CHANGELOG.
+            const workdir = bashToolWorkdir(event) || directory
+            const covered = coveredGrepTargets(command, workdir)
+            if (!covered.length) return
+            if (allMdLogTargets(covered.map((c) => c.target))) return // docs/logs: grep is the right tool
+            if (settings.guards.mode === "nudge") return
+            if (health.state !== "ok") return // fail open unless the hub is confirmed up
+            if (!(await guardRebuildSettled(covered[0].target))) return // still rebuilding at the cap: grep is all you have
+            blocked = new Error(bashBlockMessage(command, covered))
+          }
         } else {
+          if (settings.guards.mode === "off") return
           if (settings.guards.mode !== "block") return
           if (!settings.guards.tools.includes(tool)) return
           if (tool === "grep" && mdLogGrepEvent(event)) return // docs/logs: grep is the right tool
@@ -2582,13 +2689,19 @@ export default {
         disposables.push(await ctx.session!.hook("context", onContext))
       })
     }
-    if (ctx.tool?.hook && settings.guards.mode !== "off") {
-      await safeRegister("tool execute.before hook", async () => {
-        disposables.push(await ctx.tool!.hook("execute.before", onToolBefore))
-      })
-      await safeRegister("tool execute.after hook", async () => {
-        disposables.push(await ctx.tool!.hook("execute.after", onToolAfter))
-      })
+    if (ctx.tool?.hook) {
+      // The execute.before hook also carries the deny guards: with
+      // CODESEARCH_DENY_GUARDS=1 it registers even in "off" mode.
+      if (settings.guards.mode !== "off" || settings.guards.deny) {
+        await safeRegister("tool execute.before hook", async () => {
+          disposables.push(await ctx.tool!.hook("execute.before", onToolBefore))
+        })
+      }
+      if (settings.guards.mode !== "off") {
+        await safeRegister("tool execute.after hook", async () => {
+          disposables.push(await ctx.tool!.hook("execute.after", onToolAfter))
+        })
+      }
     }
     if (settings.compaction.enabled && ctx.session?.hook) {
       await safeRegister("compaction hook", async () => {

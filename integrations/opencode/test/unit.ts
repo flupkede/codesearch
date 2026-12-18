@@ -12,7 +12,18 @@
 import assert from "node:assert/strict"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
-import { allMdLogTargets, astGrepToolNames, filterRestrictsToMdLog, HealthRunner, isMdLogPath, shellGrepTargets, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
+import {
+  allMdLogTargets,
+  astGrepToolNames,
+  denyGuardMessage,
+  denyGuardViolation,
+  filterRestrictsToMdLog,
+  HealthRunner,
+  isMdLogPath,
+  shellGrepTargets,
+  stripJsonc,
+  waitRebuildSettled,
+} from "../codesearch.ts"
 
 type Loose = Record<string, any>
 
@@ -475,6 +486,74 @@ function testMdLogExemption(): void {
 }
 
 /* ------------------------------------------------------------------ *
+ * Deny guards: the fixed self-protection rules
+ * ------------------------------------------------------------------ */
+
+function testDenyGuards(): void {
+  // Each rule fires on its own shapes, case-insensitive and quote-proof.
+  const denied: Array<[string, string]> = [
+    ["kill", "taskkill /F /IM codesearch.exe"],
+    ["kill", "TASKKILL /F /IM CODESEARCH.EXE"],
+    ["kill", "Stop-Process -Name codesearch -Force"],
+    ["kill", "pkill -f 'codesearch serve'"],
+    // Mid-token quoting must not bypass either: the shell strips it.
+    ["kill", 'taskkill /F /IM code"search.exe"'],
+    ["serve", "codesearch serv\"e\""],
+    ["serve", "codesearch serve --quiet"],
+    ["serve", "codesearch.exe serve"],
+    ["serve", "CODESEARCH_SERVE_PORT=1 codesearch serve"],
+    ["rm-db", 'rm ".codesearch.db"'],
+    ["rm-db", "rm -rf /repo/.codesearch.db"],
+    ["rm-db", "Remove-Item C:/x/.codesearch.db"],
+    ["rm-db", "del /repo/.codesearch.db"],
+    ["rm-db", 'rm /repo/.codesearch."db"'],
+    // A backslash escape survives in PowerShell but not in bash: err on denial.
+    ["rm-db", "rm .codesearch\\.db"],
+    // A sanctioned phrase in another segment must not whitelist this one.
+    ["rm-db", "rm /repo/.codesearch.db && codesearch index rm /other/repo"],
+    ["rm-db", "echo 'codesearch index rm' ; rm /repo/.codesearch.db"],
+    // The sanctioned phrase as a trailing operand does not exempt the segment.
+    ["rm-db", "rm .codesearch.db codesearch index rm"],
+  ]
+  for (const [rule, cmd] of denied) {
+    assert.equal(denyGuardViolation(cmd), rule, `${cmd} must deny as ${rule}`)
+  }
+
+  // Sanctioned and unrelated commands stay allowed.
+  for (const cmd of [
+    "codesearch index rm C:/work/repo",
+    "codesearch index rm /repo/.codesearch.db",
+    "codesearch.exe index rm /repo/.codesearch.db",
+    // The sanctioned compound: index rm first, then the directory
+    // (whose operand does not name the db).
+    "codesearch index rm /repo/.codesearch.db && rm -rf /repo",
+    "codesearch index rm /x ; rm -rf /x",
+    "he rule show codesearch-serve-never-kill-or-start",
+    "cargo build --release",
+    "git status",
+    "grep -rn TODO src/",
+    "taskkill /F /IM notepad.exe",
+    "rm -rf /repo/target",
+    // The quote here REPLACES the dot: the target is ".codesearchdb",
+    // a different file, so the rule does not fire.
+    'rm ".codesearch"db',
+    'git commit -m "rm the db later"',
+    "",
+  ]) {
+    assert.equal(denyGuardViolation(cmd), null, `${cmd} must stay allowed`)
+  }
+
+  // Every denial names the rule, the instead path and the opt-out switch.
+  for (const rule of ["kill", "serve", "rm-db"]) {
+    const msg = denyGuardMessage(rule, "x")
+    assert.match(msg, new RegExp(`deny-guard \\(${rule}\\)`), msg)
+    assert.match(msg, /Instead:/, msg)
+    assert.match(msg, /CODESEARCH_DENY_GUARDS=1/, msg)
+  }
+  assert.match(denyGuardMessage("kill", "taskkill"), /codesearch index rm/, "the kill denial names the instead path")
+}
+
+/* ------------------------------------------------------------------ *
  * waitRebuildSettled — the rebuild-wait before a guard deny
  * ------------------------------------------------------------------ */
 
@@ -629,6 +708,7 @@ async function main(): Promise<void> {
   testShellGrepTargets()
   testShellGrepTargetsWin32()
   testMdLogExemption()
+  testDenyGuards()
   await testWaitRebuildSettled()
   await testWaitRebuildSettledLongPoll()
   await testHealthRunner()

@@ -496,6 +496,73 @@ async function main(): Promise<void> {
   await guardsOff.cleanup()
   delete process.env.CODESEARCH_PLUGIN_GUARDS
 
+  /* ---------------- deny guards (CODESEARCH_DENY_GUARDS=1) ---------------- */
+
+  // Off by default: the same kill command passes untouched.
+  const denyDefault = await setupPlugin("/work/my-service")
+  await denyDefault.app.toolHooks["execute.before"][0]({
+    tool: "bash",
+    input: { command: "taskkill /F /IM codesearch.exe" },
+    sessionID: "dg0",
+  })
+  await denyDefault.cleanup()
+
+  // Switched on: the kill is denied, naming the rule and the instead path.
+  process.env.CODESEARCH_DENY_GUARDS = "1"
+  const denyOn = await setupPlugin("/work/my-service")
+  let denyErr = ""
+  try {
+    await denyOn.app.toolHooks["execute.before"][0]({
+      tool: "bash",
+      input: { command: "taskkill /F /IM codesearch.exe" },
+      sessionID: "dg1",
+    })
+  } catch (err) {
+    denyErr = String(err)
+  }
+  assert.match(denyErr, /deny-guard \(kill\)/, "the kill rule denies and names itself")
+  assert.match(denyErr, /codesearch index rm/, "the denial names the instead path")
+  // The sanctioned removal stays allowed.
+  await denyOn.app.toolHooks["execute.before"][0]({
+    tool: "bash",
+    input: { command: "codesearch index rm /work/my-service" },
+    sessionID: "dg2",
+  })
+  await denyOn.cleanup()
+
+  // Self-protection is independent of guards.mode: the hook registers even in
+  // "off" mode and still denies, while ordinary greps stay untouched.
+  process.env.CODESEARCH_PLUGIN_GUARDS = "off"
+  const denyOffMode = await setupPlugin("/work/my-service")
+  assert.ok(
+    denyOffMode.app.toolHooks["execute.before"]?.length === 1,
+    "deny guards register execute.before even in mode off",
+  )
+  assert.equal(
+    denyOffMode.app.toolHooks["execute.after"],
+    undefined,
+    "mode off still registers no execute.after hook",
+  )
+  await denyOffMode.app.toolHooks["execute.before"][0]({
+    tool: "bash",
+    input: { command: "grep -rn x ." },
+    sessionID: "dg3",
+  })
+  let serveErr = ""
+  try {
+    await denyOffMode.app.toolHooks["execute.before"][0]({
+      tool: "bash",
+      input: { command: "codesearch serve --quiet" },
+      sessionID: "dg4",
+    })
+  } catch (err) {
+    serveErr = String(err)
+  }
+  assert.match(serveErr, /deny-guard \(serve\)/, "the serve rule denies in mode off too")
+  await denyOffMode.cleanup()
+  delete process.env.CODESEARCH_PLUGIN_GUARDS
+  delete process.env.CODESEARCH_DENY_GUARDS
+
   // Compaction assist: recently edited files become explore outlines, and the
   // target sent to the server must be project-relative. Regression guard: an
   // alias-prefix strip left absolute targets that could never match on
