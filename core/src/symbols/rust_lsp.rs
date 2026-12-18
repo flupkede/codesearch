@@ -24,18 +24,6 @@ use crate::lmdb_registry::open_named_db;
 use crate::symbols::SymbolReference;
 use heed::types::Str;
 
-/// Poll interval while waiting for the server to report quiescent.
-const QUIESCENT_POLL: Duration = Duration::from_millis(250);
-
-/// Per-request wait budget for an LSP round-trip once the server is
-/// quiescent. Generous: a cold `textDocument/references` on a large
-/// workspace can take seconds, but a hung server must never pin a query
-/// forever — the caller falls back to the stored index on error.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Wait budget for the `initialize` response.
-const INIT_TIMEOUT: Duration = Duration::from_secs(30);
-
 type PendingMap = Arc<Mutex<HashMap<i64, std::sync::mpsc::SyncSender<Value>>>>;
 
 pub(crate) struct RustAnalyzerClient {
@@ -233,7 +221,7 @@ impl RustAnalyzerClient {
                     "experimental": { "serverStatusNotification": true }
                 },
             }),
-            INIT_TIMEOUT,
+            Duration::from_secs(crate::constants::SCIP_RESIDENT_INIT_TIMEOUT_SECS),
         )?;
         self.notify("initialized", json!({}))
     }
@@ -250,7 +238,9 @@ impl RustAnalyzerClient {
                     timeout.as_secs()
                 );
             }
-            std::thread::sleep(QUIESCENT_POLL);
+            std::thread::sleep(Duration::from_millis(
+                crate::constants::SCIP_HELPER_WAIT_POLL_MS,
+            ));
         }
         Ok(())
     }
@@ -272,7 +262,7 @@ impl ClientLike for RustAnalyzerClient {
                 "position": { "line": line, "character": col },
                 "context": { "includeDeclaration": true },
             }),
-            REQUEST_TIMEOUT,
+            Duration::from_secs(crate::constants::SCIP_RESIDENT_REQUEST_TIMEOUT_SECS),
         )?;
         let locations = result.as_array().cloned().unwrap_or_default();
         let references = locations
@@ -310,7 +300,11 @@ impl ClientLike for RustAnalyzerClient {
             return;
         }
         // Graceful first, best-effort: a hung pipe must not block the kill.
-        let _ = self.request("shutdown", Value::Null, Duration::from_secs(2));
+        let _ = self.request(
+            "shutdown",
+            Value::Null,
+            Duration::from_secs(crate::constants::SCIP_RESIDENT_KILL_SHUTDOWN_SECS),
+        );
         let _ = self.notify("exit", Value::Null);
         let _ = self.stdin.lock().expect("lsp stdin poisoned").flush();
         if let Ok(mut guard) = self.child.lock() {
@@ -572,11 +566,61 @@ pub(crate) fn maybe_spawn_resident(workspace: &Path, helper: &Path) {
 /// could not be forwarded to a resident server: the stored batch index no
 /// longer reflects the working tree. The next successful batch rebuild
 /// rewrites the whole warnings array (clearing this); a forwarded flush
-/// clears it too — the live server is current again.
+/// clears this layer's entries too — the live server is current again. The
+/// batch path's own warnings stay: they describe the stored index, not the
+/// resident.
 pub const RUST_WATCHER_STALE_WARNING: &str =
     "working tree changed while no resident rust-analyzer was loaded — \
      index may lag uncommitted changes; run `codesearch index reindex --symbols` \
      to refresh";
+
+/// Files successfully forwarded to a resident rust-analyzer since the last
+/// batch rebuild, per repo root: repo-relative paths, `/`-normalized. The
+/// live half of a merged answer is authoritative for these files, so the
+/// stored half must not contribute ghost call sites from them (a site the
+/// index knows but the tree deleted or moved). Cleared when a batch rebuild
+/// makes the stored index fresh again.
+static FLUSHED_FILES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<PathBuf, std::collections::HashSet<String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Normalize one changed/deleted path to the registry's key shape:
+/// repo-relative, `/`-separated. Paths outside the repo keep their absolute
+/// normalized form — they can never match a stored ref's repo-relative file.
+fn flushed_key(repo: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(repo).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Record a successful flush: the resident now reflects the working tree
+/// for these files.
+fn record_flushed_files(repo: &Path, changed: &[PathBuf], deleted: &[PathBuf]) {
+    if changed.is_empty() && deleted.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = FLUSHED_FILES.lock() {
+        let set = map.entry(repo.to_path_buf()).or_default();
+        for path in changed.iter().chain(deleted.iter()) {
+            set.insert(flushed_key(repo, path));
+        }
+    }
+}
+
+/// The flushed-file set for `repo` (empty when nothing was flushed).
+pub(crate) fn flushed_files(repo: &Path) -> std::collections::HashSet<String> {
+    FLUSHED_FILES
+        .lock()
+        .map(|map| map.get(repo).cloned().unwrap_or_default())
+        .unwrap_or_default()
+}
+
+/// Drop the registry for `repo` — the batch rebuild made the stored index
+/// fresh, so flushed-file staleness resets.
+pub(crate) fn clear_flushed_files(repo: &Path) {
+    if let Ok(mut map) = FLUSHED_FILES.lock() {
+        map.remove(repo);
+    }
+}
 
 /// The watcher leg (todo #339 Part 3): forward buffered `.rs` changes to a
 /// resident rust-analyzer, or record index staleness when none is loaded.
@@ -622,7 +666,10 @@ pub fn watcher_flush(
     match outcome {
         Ok(UpdateOutcome::Applied(_)) => {
             // The resident now reflects the working tree; a previous
-            // staleness note no longer describes the merged answers.
+            // staleness note no longer describes the merged answers, and
+            // these files' stored refs must not surface as ghost call
+            // sites in a later merged answer.
+            record_flushed_files(repo_path, changed, deleted);
             set_rust_index_warning(db_path, None);
             tracing::debug!(
                 "forwarded {} change(s) to the resident rust-analyzer",
@@ -659,10 +706,13 @@ pub fn watcher_flush(
     }
 }
 
-/// Set or clear the Rust per-index warning in the shared meta. Read-
-/// modify-write on the JSON array so a burst of flushes cannot stack
-/// duplicates; `None` clears. Best-effort: a warning that cannot be
-/// persisted must not fail the flush that produced it.
+/// Set or clear the Rust watcher layer's staleness entries in the shared
+/// meta. Read-modify-write on the JSON array so a burst of flushes cannot
+/// stack duplicates; `None` removes ONLY this layer's entries — the batch
+/// path's own warnings ("exited non-zero, index may be incomplete") describe
+/// the stored index and must survive a flush that made the resident current.
+/// Best-effort: a warning that cannot be persisted must not fail the flush
+/// that produced it.
 fn set_rust_index_warning(db_path: &Path, warning: Option<&str>) {
     let Ok(env) = crate::symbols::get_shared_scip_env(db_path) else {
         return;
@@ -690,9 +740,23 @@ fn set_rust_index_warning(db_path: &Path, warning: Option<&str>) {
             let _ = meta_db.put(&mut wtxn, key, json.as_str());
         }
     } else {
-        // Clearing: an EMPTY array, not a delete — the rebuild always
-        // writes the key, and readers treat absence and [] alike.
-        let _ = meta_db.put(&mut wtxn, key, "[]");
+        // Clearing: drop only the staleness entries this layer wrote (the
+        // plain form and its "(last flush: ...)" variants), keep the rest —
+        // an explicit write of the filtered array, which readers treat the
+        // same as absence or [].
+        let list: Vec<String> = meta_db
+            .get(&wtxn, key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let kept: Vec<String> = list
+            .into_iter()
+            .filter(|entry| !entry.starts_with(RUST_WATCHER_STALE_WARNING))
+            .collect();
+        if let Ok(json) = serde_json::to_string(&kept) {
+            let _ = meta_db.put(&mut wtxn, key, json.as_str());
+        }
     }
     let _ = wtxn.commit();
 }

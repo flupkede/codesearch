@@ -509,6 +509,13 @@ fn rebuild_kills_a_helper_that_overruns_the_wall_clock_budget() {
         err.to_string().contains("timed out after 1s"),
         "got: {err:#}"
     );
+    // The stale index says why: the timeout persists on the index warnings
+    // array, the same channel the non-zero-exit path uses.
+    let warnings = ScipCliIndexer::rust().lookup_warnings(&root.join("db"), "any");
+    assert!(
+        warnings.iter().any(|w| w.contains("timed out after 1s")),
+        "timeout persisted on the index warnings: {warnings:?}"
+    );
 }
 
 /// The query path with nothing resident and the resident layer switched
@@ -578,6 +585,70 @@ fn merge_live_and_stored_dedups_on_normalized_paths() {
     assert_eq!(merged[0].file.to_str().unwrap(), r"src\lib.rs");
     assert_eq!(merged[1].file.to_str().unwrap(), r"vendor\x\y.rs");
     assert_eq!(merged[2].file.to_str().unwrap(), "src/new.rs");
+}
+
+/// Stored refs in files the watcher flushed since the batch rebuild are
+/// dropped from the merged answer: the live half is the current tree, the
+/// stored half would only add ghost call sites from deleted or moved code.
+#[test]
+fn drop_stored_in_flushed_removes_only_flushed_files() {
+    let flushed: std::collections::HashSet<String> = ["src/lib.rs".to_string()].into();
+    let stored = vec![
+        SymbolReference {
+            file: PathBuf::from(r"src\lib.rs"),
+            start_line: 10,
+            end_line: 10,
+            kind: "call".to_string(),
+        },
+        SymbolReference {
+            file: PathBuf::from("src/other.rs"),
+            start_line: 3,
+            end_line: 3,
+            kind: "call".to_string(),
+        },
+    ];
+    let kept = super::drop_stored_in_flushed(stored, &flushed);
+    assert_eq!(kept.len(), 1, "only the flushed file's refs drop: {kept:?}");
+    assert_eq!(kept[0].file.to_str().unwrap(), "src/other.rs");
+}
+
+/// Per-symbol and per-index warnings concatenate: a non-empty per-symbol
+/// list must not mask "index may be incomplete" or the watcher-stale note.
+#[test]
+#[serial_test::serial]
+fn lookup_warnings_concatenates_per_symbol_and_per_index() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let db = root.join("db");
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+
+    // A per-symbol fallback warning (the resident merge's failure note)...
+    let indexer = ScipCliIndexer::rust();
+    indexer.store_ref_warnings(
+        &db,
+        "rust-analyzer cargo probe 0.1.0 probe().",
+        &["resident fallback: answering from the stored index".to_string()],
+    );
+    // ...and a per-index staleness note from a flush with nothing resident.
+    crate::symbols::rust_lsp::watcher_flush(root, &db, &[root.join("src/lib.rs")], &[], false);
+
+    let warnings = indexer.lookup_warnings(&db, "rust-analyzer cargo probe 0.1.0 probe().");
+    assert_eq!(
+        warnings.len(),
+        2,
+        "neither layer masks the other: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("resident fallback")),
+        "per-symbol warning surfaced: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("no resident rust-analyzer")),
+        "per-index staleness surfaced: {warnings:?}"
+    );
 }
 
 /// The watcher flush with nothing resident records the staleness warning in

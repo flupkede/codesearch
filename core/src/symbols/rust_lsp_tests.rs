@@ -371,3 +371,75 @@ fn measure_rust_resident_cold_start() {
     );
     super::RUST_WORKSPACE_POOL.evict(&root);
 }
+
+/// Clearing the staleness after a successful flush keeps the batch path's
+/// own warnings: they describe the stored index, not the resident, and a
+/// partial index must not read as complete after the next edit flush.
+#[test]
+#[serial_test::serial]
+fn clearing_staleness_keeps_the_batch_warnings() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+
+    set_rust_index_warning(&db, Some(RUST_WATCHER_STALE_WARNING));
+    let batch = "rust-analyzer exited with exit code: 101 for /repo — index may be incomplete";
+    set_rust_index_warning(&db, Some(batch));
+    set_rust_index_warning(
+        &db,
+        Some(&format!(
+            "{RUST_WATCHER_STALE_WARNING} (last flush: dead pipe)"
+        )),
+    );
+
+    set_rust_index_warning(&db, None);
+
+    let env = crate::symbols::get_shared_scip_env(&db).unwrap();
+    let meta =
+        crate::lmdb_registry::open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME)
+            .unwrap()
+            .expect("meta db");
+    let rtxn = env.read_txn().unwrap();
+    let raw = meta
+        .get(&rtxn, crate::constants::SCIP_RUST_INDEX_WARNINGS_KEY)
+        .unwrap()
+        .expect("key always written");
+    let list: Vec<String> = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        list,
+        vec![batch.to_string()],
+        "only the batch warning stays"
+    );
+}
+
+/// A successful flush records the forwarded files; a batch rebuild clears
+/// the registry. The merge consults this set to drop ghost call sites.
+#[test]
+#[serial_test::serial]
+fn flushed_files_record_and_clear() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    clear_flushed_files(root);
+
+    record_flushed_files(
+        root,
+        &[root.join("src").join("lib.rs"), root.join("src\\back.rs")],
+        &[root.join("old.rs")],
+    );
+    let flushed = flushed_files(root);
+    assert!(flushed.contains("src/lib.rs"), "got: {flushed:?}");
+    assert!(
+        flushed.contains("src/back.rs"),
+        "backslashes normalize, got: {flushed:?}"
+    );
+    assert!(
+        flushed.contains("old.rs"),
+        "deleted files register too, got: {flushed:?}"
+    );
+
+    clear_flushed_files(root);
+    assert!(
+        flushed_files(root).is_empty(),
+        "rebuild resets the registry"
+    );
+}

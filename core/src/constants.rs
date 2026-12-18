@@ -1441,6 +1441,23 @@ pub fn scip_cli_batch_heap_cap() -> u64 {
     env_resolved(SCIP_CLI_BATCH_HEAP_CAP_ENV, DEFAULT_SCIP_CLI_BATCH_HEAP_CAP)
 }
 
+/// Per-request wait budget for an LSP round-trip once the server is
+/// quiescent. Generous: a cold `textDocument/references` on a large
+/// workspace can take seconds, but a hung server must never pin a query
+/// forever; the caller falls back to the stored index on error.
+pub const SCIP_RESIDENT_REQUEST_TIMEOUT_SECS: u64 = 60;
+
+/// Wait budget for the resident `initialize` handshake response.
+pub const SCIP_RESIDENT_INIT_TIMEOUT_SECS: u64 = 30;
+
+/// Grace period the resident kill path grants the LSP `shutdown` request
+/// before the hard process kill.
+pub const SCIP_RESIDENT_KILL_SHUTDOWN_SECS: u64 = 2;
+
+/// Poll interval while waiting on a helper or server state flip (resident
+/// quiescent flag, batch helper exit).
+pub const SCIP_HELPER_WAIT_POLL_MS: u64 = 250;
+
 /// How long a resident rust-analyzer reference query waits for the server
 /// to report quiescent (workspace indexing done) before falling back to the
 /// stored index labelled stale. Kept well under the find_impact budget.

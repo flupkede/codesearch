@@ -245,6 +245,37 @@ impl ScipCliIndexer {
         super::get_shared_scip_env(db_path)
     }
 
+    /// Best-effort append of one warning to this language's per-index
+    /// warnings array in the shared meta. Read-modify-write so concurrent
+    /// writers cannot stack duplicates; a failure here must not fail the
+    /// rebuild that produced it. The next successful rebuild rewrites the
+    /// whole array.
+    fn append_index_warning(&self, db_path: &Path, warning: &str) {
+        let Ok(env) = crate::symbols::get_shared_scip_env(db_path) else {
+            return;
+        };
+        let Ok(Some(meta_db)) = open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME) else {
+            return;
+        };
+        let Ok(mut wtxn) = env.write_txn() else {
+            return;
+        };
+        let mut list: Vec<String> = meta_db
+            .get(&wtxn, self.lang.meta_index_warnings())
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let warning = warning.to_string();
+        if !list.contains(&warning) {
+            list.push(warning);
+        }
+        if let Ok(json) = serde_json::to_string(&list) {
+            let _ = meta_db.put(&mut wtxn, self.lang.meta_index_warnings(), json.as_str());
+        }
+        let _ = wtxn.commit();
+    }
+
     /// Run the helper and return its index-level warning, if any. A
     /// non-zero exit is survived (partial output acceptable, mirroring the
     /// TypeScript adapter) but the warning travels to the caller, which
@@ -256,6 +287,7 @@ impl ScipCliIndexer {
         &self,
         invocation: &HelperInvocation,
         repo_path: &Path,
+        db_path: &Path,
         output_path: &Path,
     ) -> Result<Option<String>> {
         // The heaviest helpers in the process (a batch rust-analyzer holds a
@@ -312,7 +344,9 @@ impl ScipCliIndexer {
             match child.try_wait()? {
                 Some(status) => break Some(status),
                 None if Instant::now() >= deadline => break None,
-                None => std::thread::sleep(Duration::from_millis(250)),
+                None => std::thread::sleep(Duration::from_millis(
+                    crate::constants::SCIP_HELPER_WAIT_POLL_MS,
+                )),
             }
         };
 
@@ -326,6 +360,17 @@ impl ScipCliIndexer {
                     tracing::info!("[{}] {}", self.lang.helper_name(), line);
                 }
             }
+            // The old index stays live after an aborted rebuild: persist the
+            // timeout on ITS warnings array (best-effort) so the stale index
+            // says why, the same channel the non-zero-exit path uses.
+            self.append_index_warning(
+                db_path,
+                &format!(
+                    "{} timed out after {}s — rebuild killed, index may be stale",
+                    self.lang.helper_name(),
+                    timeout_secs
+                ),
+            );
             anyhow::bail!(
                 "{} timed out after {}s for {} — killed, no index written \
                  (raise {} to override)",
@@ -500,6 +545,17 @@ impl ScipCliIndexer {
             client.find_refs_at(&anchor_abs, anchor.line, anchor.col)
         }) {
             Ok(Some(resident)) => {
+                // The live half IS the current tree. Stored refs in files
+                // the watcher has flushed since the batch rebuild are
+                // redundant at best (the live answer covers them) and ghost
+                // call sites at worst (deleted or moved since the index was
+                // built) — drop them instead of unioning them back in.
+                let flushed = super::rust_lsp::flushed_files(&repo_root);
+                let stored = if flushed.is_empty() {
+                    stored
+                } else {
+                    drop_stored_in_flushed(stored, &flushed)
+                };
                 let merged = merge_live_and_stored(resident.references, stored);
                 // A live answer IS the current tree: clear any fallback
                 // warning a previous query left behind.
@@ -642,7 +698,8 @@ impl SymbolIndexer for ScipCliIndexer {
         }
         let _output_guard = TempFileGuard(output_path.clone());
 
-        let index_warning = self.invoke_index_helper(&invocation, repo_path, &output_path)?;
+        let index_warning =
+            self.invoke_index_helper(&invocation, repo_path, db_path, &output_path)?;
 
         let index_data = std::fs::read(&output_path)
             .with_context(|| format!("Failed to read SCIP index at {}", output_path.display()))?;
@@ -821,6 +878,12 @@ impl SymbolIndexer for ScipCliIndexer {
 
         wtxn.commit()?;
 
+        // The stored index is fresh: flushed-file staleness resets, so a
+        // later merged answer keeps the rebuilt refs for those files.
+        if matches!(self.lang, Lang::Rust) {
+            super::rust_lsp::clear_flushed_files(repo_path);
+        }
+
         let duration_ms = start.elapsed().as_millis() as u64;
 
         tracing::info!(
@@ -943,29 +1006,29 @@ impl SymbolIndexer for ScipCliIndexer {
         let Some(env) = self.open_scip_env(db_path).ok() else {
             return Vec::new();
         };
-        // Per-symbol warnings first: the resident merge writes a fallback
-        // warning there when the live answer failed (Rust only — the C#
-        // adapter owns the same db for its cache). Empty → the per-index
-        // warnings below.
-        let per_symbol = super::csharp::read_ref_warnings(&env, canonical);
-        if !per_symbol.is_empty() {
-            return per_symbol;
-        }
-        let raw = match open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME) {
+        // Per-symbol warnings first (the resident merge's fallback note),
+        // then the per-index ones: neither layer masks the other, or a
+        // non-empty per-symbol list would hide "index may be incomplete"
+        // and the watcher-stale note from the answer.
+        let mut out = super::csharp::read_ref_warnings(&env, canonical);
+        let per_index: Vec<String> = match open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME) {
             Ok(Some(meta)) => {
                 let Ok(rtxn) = env.read_txn() else {
-                    return Vec::new();
+                    return out;
                 };
                 match meta.get(&rtxn, self.lang.meta_index_warnings()) {
-                    // Owned: the txn ends with this arm, the value must not
-                    // borrow from it.
-                    Ok(Some(raw)) => raw.to_string(),
-                    _ => return Vec::new(),
+                    Ok(Some(raw)) => serde_json::from_str(raw).unwrap_or_default(),
+                    _ => Vec::new(),
                 }
             }
-            _ => return Vec::new(),
+            _ => Vec::new(),
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        for warning in per_index {
+            if !out.contains(&warning) {
+                out.push(warning);
+            }
+        }
+        out
     }
 
     fn index_age(&self, db_path: &Path) -> u64 {
@@ -1103,6 +1166,19 @@ fn count_source_files(repo_path: &Path, extensions: &[&str]) -> usize {
 /// Free fn because `Lang` itself is private.
 pub fn rust_applies_to(repo_path: &Path) -> bool {
     Lang::Rust.applies_to(repo_path)
+}
+
+/// Stored refs whose file the watcher flushed since the batch rebuild: the
+/// live answer covers those files as the tree is now, so the stored half
+/// only adds ghost call sites. Pure so the drop rule is unit-testable.
+fn drop_stored_in_flushed(
+    stored: Vec<SymbolReference>,
+    flushed: &std::collections::HashSet<String>,
+) -> Vec<SymbolReference> {
+    stored
+        .into_iter()
+        .filter(|r| !flushed.contains(&r.file.to_string_lossy().replace('\\', "/")))
+        .collect()
 }
 
 /// Union of the live (working-tree) and stored (indexed-commit) reference
