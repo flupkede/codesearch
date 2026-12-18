@@ -20,6 +20,18 @@ Major bump for the companion `codesearch-server` stage (upstream #384 stage 2): 
 
 ### Added
 
+- **Self-protection deny guards, opt-in (`CODESEARCH_DENY_GUARDS=1`).** Three
+  fixed rules, in the claude `grep-guard` hook's Bash path and the opencode
+  plugin's bash `execute.before` path with identical denial messages, protect
+  codesearch itself: a kill of the codesearch process
+  (`taskkill`/`Stop-Process`/`pkill` naming codesearch), a start of
+  `codesearch serve`, and a delete of a live `.codesearch.db` are denied with
+  a message naming the rule, why it exists and what to do instead
+  (`codesearch index rm` releases the LMDB handle; that sanctioned form stays
+  allowed, as does `he rule show`). Patterns match the raw command
+  case-insensitively, so quoting cannot bypass them; in the plugin the rules
+  work in every `guards.mode`, registering the hook even in `off` mode.
+  Default off: without the variable behaviour is unchanged.
 - **Idle repos wake on a branch switch.** A registered repo only polled its git HEAD while open in `Write` state, so a switch while the repo sat Warm/evicted stayed invisible until the next MCP call cold-opened it — observed as a 33-minute embedding run starting the moment a status query arrived. The serve now runs a throttled wake sweep (`CODESEARCH_WAKE_POLL_SECS`, default 15 s, `CODESEARCH_WAKE_ENABLED` kill-switch) that spawn-free reads each unwatched repo's HEAD file (worktree-resolved, same resolution the file watcher uses); a detected switch waits out the same 60 s quiet window the branch flush uses — repeated switches coalesce into one reindex, with a 10-min staleness cap — then the hub opens the repo exactly like a first call, converging both indexes with the restore gate riding along. Same-branch commits deliberately do not wake (they need a git spawn per poll; the cold-open refresh heals them as before), and federated peers are never polled.
 - Separate `codesearch-server` foundation for upstream #384 stage 2: loopback HTTP publication/search with PostgreSQL pgvector and pg_search 0.27.1, server-side embeddings and database embedding cache, persistent repository/file sync state, transactional replacement/deletion and stale-writer revision checks. The local CLI remains unchanged. This stage has no authentication and must not be exposed to untrusted callers; see `server/README.md`.
 

@@ -159,6 +159,35 @@ running/indexed, they get out of the way and let the tool call proceed
 untouched. They never block targets outside any git repo, or repos
 codesearch does not cover.
 
+## Deny guards (opt-in: `CODESEARCH_DENY_GUARDS=1`)
+
+`grep-guard`'s Bash path also carries three fixed self-protection rules,
+switched on with `CODESEARCH_DENY_GUARDS=1` (default off: without the
+variable behaviour is exactly as before). They protect codesearch itself,
+independent of repo registration or hub state:
+
+- **kill**: a `taskkill`, `Stop-Process` or `pkill` that also names
+  `codesearch`. Killing the serve process takes the index hub down for every
+  session on the machine; to release a locked index use `codesearch index rm`
+  instead.
+- **serve**: a `codesearch serve` start. Starting the service is the
+  operator's hand; a serve started from inside a session hides and squats the
+  serve port.
+- **rm-db**: a delete (`rm`, `del`, `Remove-Item`, ...) of a
+  `.codesearch.db`, the running serve's LMDB index. `codesearch index rm`
+  releases the handle first and stays allowed.
+
+Patterns are matched on the **raw command**, lowercased with quote and
+backslash characters stripped, so quoting cannot bypass them. Matching runs
+per shell segment (split on `&`, `;`, `|`, newline): the kill rule's killer
+verb and `codesearch` must appear in the same segment, and the
+`codesearch index rm` exemption applies only when a segment starts with it.
+A command that merely *mentions* a pattern (`grep -n "codesearch serve" ...`)
+is denied too; rephrase, or switch the guard off. Inspecting rules
+(`he rule show ...`) stays allowed. Each denial names the rule, why it exists
+and what to do instead. The OpenCode plugin enforces the same three rules
+with the same messages.
+
 ## Install
 
 ```bash

@@ -194,6 +194,10 @@ Precedence, lowest to highest:
     // Shell grep through the bash tool: denied in "prune"/"block", a one-time
     // tip in "nudge". "false" disables it everywhere.
     "bash": true,
+    // Opt-in self-protection deny rules (CODESEARCH_DENY_GUARDS=1): deny a
+    // kill of the codesearch process, a `codesearch serve` start and a delete
+    // of a live .codesearch.db, in every mode. See the deny-guards section.
+    "deny": false,
     "rescue": true,
     "rescueLimit": 5,
     "rescueTimeoutMs": 3000,
@@ -245,6 +249,7 @@ Precedence, lowest to highest:
 | `CODESEARCH_MCP_SERVER` | `codesearch` | MCP entry name to mirror for URL/token. |
 | `CODESEARCH_PLUGIN_GUARDS` | `prune` | `off` / `nudge` / `prune` / `block`. |
 | `CODESEARCH_PLUGIN_BASH_GUARD` | `true` | Shell-grep handling through the bash tool (`guards.bash`): a tip in `nudge`, denied in `prune`/`block`, always scoped to the command's own target paths. `0` disables both. |
+| `CODESEARCH_DENY_GUARDS` | `false` | Opt-in self-protection deny rules (`guards.deny`): deny a kill of the codesearch process, a `codesearch serve` start and a delete of a live `.codesearch.db`, in every `guards.mode`. See the deny-guards section. |
 | `CODESEARCH_PLUGIN_SCOPE` | `session` | `session` / `message` / `off`. |
 | `CODESEARCH_PLUGIN_RESCUE` | `true` | Zero-hit rescue on/off. |
 | `CODESEARCH_PLUGIN_RECALL` | `false` | Auto-recall on/off. |
@@ -331,6 +336,23 @@ target. Quoted mentions (`echo "grep"`) are not invocations.
 The native `grep`/`glob` guards follow the same rule: a call carrying its own
 `path` is resolved from that path, so a Grep aimed into another indexed repo is
 denied by that repo's alias, and a path outside every index is allowed.
+
+**Deny guards** (opt-in, `CODESEARCH_DENY_GUARDS=1` or
+`"guards": { "deny": true }`): three fixed self-protection rules on every bash
+tool call, independent of `guards.mode`. They register the `execute.before`
+hook even in `off` mode and protect codesearch itself rather than routing
+search. **kill** denies a `taskkill`/`Stop-Process`/`pkill` naming codesearch,
+**serve** denies a `codesearch serve` start, **rm-db** denies deleting a
+`.codesearch.db` (`codesearch index rm` stays allowed: it releases the LMDB
+handle first). Patterns match the raw command case-insensitively, with quote
+and backslash characters stripped, so quoting cannot bypass them. Matching
+runs per shell segment (split on `&`, `;`, `|`, newline): the kill rule's
+killer verb and `codesearch` must appear in the same segment, and the
+`codesearch index rm` exemption applies only when a segment starts with it.
+A command that merely mentions a pattern is denied too.
+Each denial names the rule, why and what to do instead: the same messages the
+native Claude hook emits. Default off: without the switch behaviour is
+unchanged.
 
 **md/log exemption**: grep on `.md` and `.log` files is allowed outright in
 every mode — docs and logs are not code, so the index adds nothing there. The
