@@ -182,11 +182,7 @@ impl CodesearchService {
             !user_set_regex && !user_set_phrase && looks_like_code_pattern(&request.query);
 
         let (effective_query, effective_regex) = if auto_promoted {
-            let escaped = regex::escape(&request.query);
-            // Relax whitespace to \s+ so "foo = null" → "foo\s+=\s+null"
-            // regex::escape does not escape spaces, so replace literal spaces.
-            let relaxed = escaped.replace(' ', r"\s+");
-            (relaxed, true)
+            (promote_literal_query(&request.query), true)
         } else {
             (request.query.clone(), user_set_regex)
         };
@@ -808,6 +804,14 @@ const LITERAL_STOPWORDS: &[&str] = &[
     "its",
     "there",
 ];
+
+/// Rewrite a literal query into the auto-promoted regex: escape everything
+/// regex-special, then relax literal spaces to `\s+` so formatting
+/// differences ("foo = null" vs "foo  =  null") still match. The result is
+/// always a compilable pattern — `regex::escape` neutralizes every metachar.
+pub(crate) fn promote_literal_query(query: &str) -> String {
+    regex::escape(query).replace(' ', r"\s+")
+}
 
 /// Split a query into deduplicated lowercase terms the same way the FTS
 /// analyzer would (SimpleTokenizer splits on non-alphanumeric boundaries),

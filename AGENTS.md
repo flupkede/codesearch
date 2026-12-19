@@ -361,7 +361,7 @@ Older entries: see `CHANGELOG.md`.
 First proptest layer for the three pure surfaces. cargo-fuzz targets are a
 deliberate follow-up (needs nightly/WSL plumbing), out of scope here.
 
-- [ ] Stage 1 — chunker properties (`core/src/chunker/property_tests.rs`):
+- [x] Stage 1 — chunker properties (`core/src/chunker/property_tests.rs`):
   no panic on arbitrary content, well-formed 1-based ranges inside the file,
   `hash == compute_hash(content)`, per-file chunk cap, minified-line guard,
   determinism, chunk bodies are source substrings (modulo the split header).

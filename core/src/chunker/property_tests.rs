@@ -66,6 +66,9 @@ proptest! {
         let mut chunker = SemanticChunker::new(100, 2000, 10);
         if let Ok(chunks) = chunker.chunk_semantic(language, &path, &content) {
             let total_lines = content.lines().count().max(1);
+            // Backstop only: generated files stay far below the cap — the
+            // guard itself is pinned by the example test
+            // `file_exceeding_the_per_file_chunk_cap_is_skipped_whole`.
             prop_assert!(chunks.len() <= CHUNK_MAX_CHUNKS_PER_FILE);
             for chunk in &chunks {
                 prop_assert!(chunk.start_line >= 1, "lines are 1-based");
@@ -147,4 +150,18 @@ proptest! {
         let dyn_chunker: &dyn Chunker = &chunker;
         let _ = dyn_chunker.chunk_file(&path, &content);
     }
+}
+
+/// Direct pin for the per-file cap guard: a file whose chunking exceeds
+/// CHUNK_MAX_CHUNKS_PER_FILE is skipped whole — 0 chunks, never a truncated
+/// set. The cap clause in the property above only backstops this.
+#[test]
+fn file_exceeding_the_per_file_chunk_cap_is_skipped_whole() {
+    let content = "x\n".repeat(CHUNK_MAX_CHUNKS_PER_FILE + 1);
+    let mut chunker = SemanticChunker::new(1, 1000, 0);
+    let path = PathBuf::from("data/blob.unknownext");
+    let chunks = chunker
+        .chunk_semantic(Language::from_path(&path), &path, &content)
+        .expect("the cap guard skips, never errors");
+    assert!(chunks.is_empty());
 }

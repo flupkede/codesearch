@@ -14,6 +14,10 @@
 #[path = "tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "property_tests.rs"]
+mod property_tests;
+
 pub mod serve_handle;
 pub use serve_handle::ServeHandle;
 pub use serve_handle::SymbolRefreshOutcome;
