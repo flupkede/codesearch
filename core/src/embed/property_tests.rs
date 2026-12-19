@@ -44,7 +44,7 @@ proptest! {
     /// Every nonzero vector is its own nearest neighbour.
     #[test]
     fn a_nonzero_vector_is_most_similar_to_itself(a in any_vector()) {
-        if a.iter().any(|x| *x > 0.0) {
+        if a.iter().any(|x| *x != 0.0) {
             let s = cosine_similarity(&a, &a);
             prop_assert!((s - 1.0).abs() < 1e-3, "got {s}");
         }
