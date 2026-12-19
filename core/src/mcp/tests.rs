@@ -2676,11 +2676,10 @@ fn test_mcp_mode_from_str_covers_all() {
 
 #[test]
 fn test_auto_promotion_escapes_and_relaxes_spaces() {
-    // "foo = null" → regex::escape → "foo = null" (spaces not escaped) → replace ' ' with \s+ → "foo\s+=\s+null"
-    let query = "foo = null";
-    let escaped = regex::escape(query);
-    let relaxed = escaped.replace(' ', r"\s+");
-    assert_eq!(relaxed, r"foo\s+=\s+null");
+    assert_eq!(
+        super::literal_search::promote_literal_query("foo = null"),
+        r"foo\s+=\s+null"
+    );
 }
 
 #[test]

@@ -249,6 +249,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — first proptest layer (128 generated cases per property): chunker contract (1-based ranges, hash consistency, minified/cap skip-whole guards, determinism, verbatim bodies), literal-query auto-promotion (promoted pattern always compiles, never loses a literal match, whitespace widening) and RRF/cosine scoring (formula + bookkeeping, single-list order, bounds, k-flattening, symmetry, scale-invariance, exact zero-vector score); the three drifting `cosine_similarity` copies consolidate into one zero-guarded `pub fn` in `embed`.
+
 - **Pending** — upstream #384 stage 2: separate loopback-only `codesearch-server` HTTP binary owns PostgreSQL pgvector/pg_search persistence, server-side embeddings, database cache and transactional revision-CAS file publication. Local CLI storage and behavior remain unchanged; authentication/federation/publication scheduling are deferred.
 
 - **Pending** — FSW start wedge fixed (todo #330): the debouncer drops the Windows/macOS FileIdMap for NoCache so `FileWatcher::start` no longer walks the whole tree following junctions; every watcher start (pre-start and the FSW task's own) runs cancellably via spawn_blocking + select! (a stuck start owns only the watcher Arc, the task's store Arcs drop on cancel); and a timed-out eviction join defers — the repo is re-inserted as Warm (stays open and queryable, the next query re-arms the watcher) and the join is retried on the next sweep — instead of leaving it removed, reopenable into the double-open guard and cached Conflicted.

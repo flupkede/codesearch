@@ -131,3 +131,5 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 ctor = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
+# property tests over the chunker/query/scoring invariants (generated input)
+proptest = "1"
