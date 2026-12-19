@@ -1,0 +1,55 @@
+# codesearch-server LAN test deployment (todo #355 stage 2) — home.lan.
+#
+# SECURITY: the server is unauthenticated by design; it is published on the
+# LAN deliberately via its explicit --allow-lan opt-in (server/README.md,
+# "LAN exposure"). Trusted, isolated network segment only — never route or
+# port-forward this service beyond it.
+#
+# sslmode=disable matches the README's isolated-test-database carve-out:
+# traffic stays on this compose's private bridge, with no TLS termination.
+name: codesearch-server
+services:
+  db:
+    image: paradedb/paradedb@sha256:8e5483653e2af1b904428dd025e4ac9564c01a4e10d3af196e73537f8cb94c3f
+    # Credentials live in docker/.env (gitignored, never committed); compose
+    # refuses to start without it instead of silently running a default.
+    environment:
+      POSTGRES_USER: codesearch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?create docker/.env with POSTGRES_PASSWORD=<secret>}
+      POSTGRES_DB: codesearch
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./paradedb-init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+    # Loopback-only on the host: the ignored `cargo test -p codesearch-server
+    # --lib -- --include-ignored` qualification run uses this as its admin URL.
+    # The DB itself is never published to the LAN — only the server is.
+    ports:
+      - "127.0.0.1:54329:5432"
+    # -h forces TCP: without it the probe answers via the unix socket during
+    # the entrypoint's temporary init server, releasing the server too early.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U codesearch -d codesearch"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+  server:
+    build:
+      context: ..
+      dockerfile: docker/server.Dockerfile
+    command:
+      ["--listen", "0.0.0.0:39726", "--allow-lan", "--model", "minilm-l6-q"]
+    environment:
+      CODESEARCH_DATABASE_URL: postgres://codesearch:${POSTGRES_PASSWORD}@db:5432/codesearch?sslmode=disable
+    restart: unless-stopped
+    volumes:
+      # fastembed resolves HOME-unset to /, so the ONNX artifacts land in
+      # /.fastembed_cache; persist them so restarts skip the ~100 MB download.
+      - modelcache:/.fastembed_cache
+    ports:
+      - "39726:39726"
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  pgdata:
+  modelcache:
