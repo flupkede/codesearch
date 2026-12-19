@@ -162,7 +162,7 @@ async fn server_http_postgres_transaction_cache_and_recovery() {
     let config = config(&boundary.url);
     let embedding = Embedding::new(config.clone(), ModelType::default()).unwrap();
     let store = Store::connect(&database_url, embedding).await.unwrap();
-    let service = serve(router(store.clone())).await;
+    let service = serve(router(store.clone(), false)).await;
     let client = reqwest::Client::new();
     for name in ["first", "second"] {
         request(
@@ -508,7 +508,7 @@ async fn server_http_postgres_transaction_cache_and_recovery() {
     )
     .await
     .unwrap();
-    let service = serve(router(restarted.clone())).await;
+    let service = serve(router(restarted.clone(), false)).await;
     let before = simulated.documents.load(Ordering::SeqCst);
     simulated.fail.store(true, Ordering::SeqCst);
     request(
