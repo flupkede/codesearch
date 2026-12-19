@@ -1,9 +1,10 @@
 #!/bin/sh
-# pre-push — three guards, run in order. Any one of them can block the push.
+# pre-push — four guards, run in order. Any one of them can block the push.
 #
 #   1. never push straight to master
-#   2. QC gate (mirrors CI) — skipped when the branch changes no Rust
-#   3. customer-reference leak scan
+#   2. red-CI gate — never push onto a failed CI run for origin/develop
+#   3. QC gate (mirrors CI) — skipped when the branch changes no Rust
+#   4. customer-reference leak scan
 #
 # Installed via `git config core.hooksPath .githooks` — see .githooks/README.md.
 # There is deliberately no second copy of this file anywhere: the previous
@@ -14,6 +15,8 @@
 
 REPO="$(git rev-parse --show-toplevel)"
 
+. "$REPO/.githooks/lib/red-ci-gate.sh"
+
 # --- 1. block direct pushes to master ---------------------------------------
 # master only ever advances via a squash-merged release PR (see RELEASING.md).
 # A direct `git push origin master` is either an accident — committing while
@@ -23,6 +26,11 @@ REPO="$(git rev-parse --show-toplevel)"
 # GitHub's ruleset also blocks this, but the repo owner can bypass rulesets,
 # which makes the server-side rule toothless against exactly this accident.
 # Hence a local, unconditional guard, checked before anything expensive runs.
+#
+# The loop also records whether this push advances develop (and to which
+# remote sha) for the red-CI gate below — stdin can only be read once.
+PUSH_DEVELOP=0
+REMOTE_DEVELOP_SHA=""
 while read -r _local_ref _local_sha remote_ref _remote_sha; do
     case "$remote_ref" in
         refs/heads/master)
@@ -33,10 +41,27 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
             echo ""
             exit 1
             ;;
+        refs/heads/develop)
+            PUSH_DEVELOP=1
+            REMOTE_DEVELOP_SHA=$_remote_sha
+            ;;
     esac
 done
 
-# --- 2. QC gate, only when Rust actually changed ----------------------------
+# --- 2. red-CI gate: never push onto a red develop --------------------------
+# The QC gate below proves the NEW commits build here; it says nothing about
+# the branch being pushed onto. A red CI run left sitting on origin/develop
+# while more work piles on top is how a broken branch stayed broken for days
+# with nobody looking — every push must land on green. The guard itself lives
+# in lib/red-ci-gate.sh (pinned by scripts/test-githooks.sh): fail-closed on
+# a known-red run, warn-only on every degraded path.
+if [ "$PUSH_DEVELOP" -eq 1 ]; then
+    if ! red_ci_gate "$REMOTE_DEVELOP_SHA"; then
+        exit 1
+    fi
+fi
+
+# --- 3. QC gate, only when Rust actually changed ----------------------------
 # Compared against origin/develop instead of the pushed ref range from stdin.
 # Two reasons: stdin is already consumed by guard 1 above, and "what does this
 # branch change relative to develop" answers the same question without the
@@ -78,7 +103,7 @@ else
     echo "QC gate passed."
 fi
 
-# --- 3. customer-reference leak scan ----------------------------------------
+# --- 4. customer-reference leak scan ----------------------------------------
 # The pattern list lives in an untracked file because the list *is* the thing
 # being hidden — committing it would leak exactly what it exists to catch.
 #

@@ -62,6 +62,7 @@ This repo uses a **`develop`-based** gitflow. The GitHub default branch is `mast
 - **Review requirement** is enforced by a repo ruleset. As repo owner, override with `gh pr merge <n> --merge --admin --delete-branch`.
 - Before creating a PR, **verify the base**: `gh pr view <n> --json baseRefName`. If it says `master`, retarget: `gh pr edit <n> --base develop`.
 - **Release squashes regress the merge-base** → a release PR may fail with "cannot be cleanly created" even when content is fine. Fix: cut `release/vX.Y.Z` off develop, run `git merge -s ours origin/master` in it, verify the diff vs master is the intended release delta, PR that into master. Never merge master into develop directly.
+- **CI follow-up is mandatory.** After every push to `develop`, watch the CI run to conclusion (`gh run list --branch develop` → `gh run watch <id> --exit-status`; two workflows per sha: "CI" and "CodeQL"). A failed run is fixed in the SAME session: `gh run view <id> --log-failed`, fix the errors at the root cause, push, watch again. Never push onto a red `origin/develop` — the pre-push hook blocks it — and never leave a red run "for later": a red linux CI sat unfixed for three days because every session pushed on top without looking.
 
 Common mistake: a subagent creates a PR with no explicit `--base`, the tooling picks `master` (GitHub default), and the PR lands against the wrong branch. Always specify `--base develop`.
 
