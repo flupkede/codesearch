@@ -68,6 +68,11 @@ while IFS= read -r -d '' rel; do
   if (( size > 0 )) && ! grep -Iq . "$repo/$rel"; then
     echo "skip (binary): $rel" >&2; continue
   fi
+  # grep -I only rejects NUL-bearing files; Latin-1/CP1252 text passes it but
+  # JSON cannot carry invalid UTF-8 (jq would substitute U+FFFD silently).
+  if (( size > 0 )) && ! iconv -f UTF-8 -t UTF-8 "$repo/$rel" >/dev/null 2>&1; then
+    echo "skip (non-UTF-8): $rel" >&2; continue
+  fi
   status=$(put_file "$rel" 0)
   if [[ "$status" == 409 ]]; then
     # Already published by an earlier walk: read current revision, retry once
