@@ -40,6 +40,11 @@ pub fn enumerate_adapters() -> Vec<(i32, String)> {
 /// enumerated adapters, returning the matching `(index, description)`.
 /// Case-insensitive substring match; zero matches and ambiguity are errors
 /// listing the candidates — never a silent pick.
+// Gated like its only caller (embedder.rs's DirectML block) and its sibling
+// above: without the gate the fn compiles on every platform/feature combo
+// while nothing references it there, and -D dead_code turns CI red (the
+// linux job never unifies the directml feature in).
+#[cfg(all(windows, feature = "directml"))]
 pub fn resolve_name(name: &str, adapters: &[(i32, String)]) -> anyhow::Result<(i32, String)> {
     let needle = name.to_lowercase();
     let matches: Vec<(i32, String)> = adapters
@@ -70,6 +75,8 @@ pub fn resolve_name(name: &str, adapters: &[(i32, String)]) -> anyhow::Result<(i
     }
 }
 
-#[cfg(test)]
+// Tests compile the fns above: same gate, or the module references fns that
+// do not exist on this platform/feature combo (linux CI, core-only builds).
+#[cfg(all(test, windows, feature = "directml"))]
 #[path = "adapter_tests.rs"]
 mod tests;

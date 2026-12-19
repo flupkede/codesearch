@@ -15,7 +15,11 @@
 
 use std::process::{Child, Command};
 
-use anyhow::{Context, Result};
+// `Context` is only consumed by the Windows Job Object arm; the Unix
+// RLIMIT_AS arm errors bare, and the import is -D unused-imports there.
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 
 /// Spawn `cmd` with a per-process memory cap of `heap_cap` bytes (0 =
 /// uncapped). Returns the child and the raw Job Object handle on Windows
