@@ -177,6 +177,10 @@ pub trait Chunker: Send + Sync {
 }
 
 #[cfg(test)]
+#[path = "property_tests.rs"]
+mod property_tests;
+
+#[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
     use super::*;
