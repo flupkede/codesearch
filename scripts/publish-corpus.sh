@@ -37,12 +37,16 @@ api_json() { # method path json-body -> body on stdout, status on stderr-free va
     -H 'Content-Type: application/json' -d "$3"
 }
 put_file() { # relpath expected_revision
-  local rel="$1" rev="$2" content status
-  content="$(jq -Rs . <"$repo/$rel")"
-  status=$(api_json PUT "/repositories/$name/files" \
-    "$(jq -n --arg p "$rel" --argjson r "$rev" --arg s "$source_revision" \
-      --argjson c "$content" \
-      '{path:$p, expected_revision:$r, source_revision:$s, content:$c}')")
+  local rel="$1" rev="$2" status
+  # --rawfile + curl -d @file: large sources must never travel as argv
+  # (E2BIG far below the 1 MiB contract limit).
+  jq -n --arg p "$rel" --argjson r "$rev" --arg s "$source_revision" \
+    --rawfile c "$repo/$rel" \
+    '{path:$p, expected_revision:$r, source_revision:$s, content:$c}' \
+    >"$scratch/body.json"
+  status=$(curl -sS -o "$scratch/last.json" -w '%{http_code}' -X PUT \
+    "$url/repositories/$name/files" -H 'Content-Type: application/json' \
+    -d @"$scratch/body.json")
   echo "$status"
 }
 scratch="$(mktemp -d /tmp/opencode/publish-corpus.XXXXXX)"
