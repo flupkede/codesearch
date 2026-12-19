@@ -365,7 +365,7 @@ deliberate follow-up (needs nightly/WSL plumbing), out of scope here.
   no panic on arbitrary content, well-formed 1-based ranges inside the file,
   `hash == compute_hash(content)`, per-file chunk cap, minified-line guard,
   determinism, chunk bodies are source substrings (modulo the split header).
-- [ ] Stage 2 — literal-query auto-promotion properties (`core/src/mcp/`):
+- [x] Stage 2 — literal-query auto-promotion properties (`core/src/mcp/`):
   arbitrary queries never panic, invalid regex degrades to literal, the
   promoted regex never matches less than the plain literal.
 - [ ] Stage 3 — RRF + cosine properties (`core/src/rerank/`, `core/src/embed/`):

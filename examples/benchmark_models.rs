@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use codesearch::chunker::{Chunk, SemanticChunker};
-use codesearch::embed::{FastEmbedder, ModelType};
+use codesearch::embed::{cosine_similarity, FastEmbedder, ModelType};
 use codesearch::file::FileWalker;
 use std::fs;
 use std::path::PathBuf;
@@ -318,11 +318,4 @@ fn save_results_to_markdown(results: &[BenchmarkResult]) -> Result<()> {
     println!("\n📄 Results saved to: {}", filename);
 
     Ok(())
-}
-
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    let mag_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let mag_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    dot / (mag_a * mag_b)
 }

@@ -7,6 +7,10 @@ mod identity;
 mod onnx_runtime;
 mod openai;
 mod provider;
+
+#[cfg(test)]
+#[path = "property_tests.rs"]
+mod property_tests;
 pub use config::{active_config, configure, save_defaults, EmbedConfig};
 pub use identity::EmbeddingModel;
 pub use provider::Embedder;
@@ -28,6 +32,20 @@ pub fn create_embedder(config: EmbedConfig, local_model: ModelType) -> Result<Bo
     } else {
         Ok(Box::new(FastEmbedder::with_model(local_model)?))
     }
+}
+
+/// Cosine similarity, zero-guarded: a zero vector has no direction, so any
+/// pair involving one scores 0.0 instead of NaN. Single source for the
+/// embedder/batch test helpers and the benchmark example, which had drifted
+/// between guarded and unguarded copies.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let mag_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let mag_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if mag_a == 0.0 || mag_b == 0.0 {
+        return 0.0;
+    }
+    dot / (mag_a * mag_b)
 }
 
 use anyhow::Result;

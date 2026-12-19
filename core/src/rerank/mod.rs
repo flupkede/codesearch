@@ -241,6 +241,10 @@ pub fn rrf_fusion_with_exact(
 }
 
 #[cfg(test)]
+#[path = "property_tests.rs"]
+mod property_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
