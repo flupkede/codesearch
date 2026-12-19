@@ -15,7 +15,8 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 
 use crate::mcp::types::{
-    ExploreRequest, FindImpactRequest, FindRequest, GetChunkRequest, SearchRequest,
+    ExploreRequest, FindImpactRequest, FindRequest, GetChunkRequest, RefreshSymbolsRequest,
+    SearchRequest,
 };
 use crate::mcp::{CodesearchService, McpError};
 use crate::serve::ServeState;
@@ -166,5 +167,23 @@ pub(crate) async fn rest_find_impact_handler(
     let result = service.find_impact(Parameters(req)).await;
     state.record_find_impact_latency(&alias, started.elapsed().as_millis() as u64);
     let result = result.map_err(mcp_err_to_http)?;
+    Ok(axum::Json(call_tool_result_to_json(result)))
+}
+
+/// REST mirror of the `refresh_symbol_index` MCP tool: POST a
+/// `RefreshSymbolsRequest` body, receive the tool's text payload wrapped as
+/// `{ "content", "is_error" }`. The one non-read-only mirror — it triggers
+/// the serve-orchestrated symbol rebuild (sha no-op, in-flight slot,
+/// per-language outcomes), so an HTTP client can start a refresh without an
+/// MCP session. Same auth class as the other REST mirrors.
+pub(crate) async fn rest_refresh_symbols_handler(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::serve::ServeState>>,
+    axum::Json(req): axum::Json<RefreshSymbolsRequest>,
+) -> Result<axum::response::Json<serde_json::Value>, RestError> {
+    let service = make_service(&state)?;
+    let result = service
+        .refresh_symbol_index(Parameters(req))
+        .await
+        .map_err(mcp_err_to_http)?;
     Ok(axum::Json(call_tool_result_to_json(result)))
 }

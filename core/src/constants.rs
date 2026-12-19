@@ -505,6 +505,14 @@ pub const CHUNK_PATH: &str = "/chunk/{id}";
 /// (busy envelope and index-freshness fields included).
 pub const FIND_IMPACT_PATH: &str = "/find-impact";
 
+/// REST refresh-symbols endpoint (HTTP mirror of the `refresh_symbol_index`
+/// MCP tool). POST a `RefreshSymbolsRequest` body; the tool's text payload
+/// comes back as `{ "content": ..., "is_error": ... }`. The one non-read-only
+/// mirror: it triggers the serve-orchestrated symbol rebuild (sha no-op,
+/// in-flight slot, per-language outcomes), so the audit harvest can start a
+/// refresh without an MCP session.
+pub const REFRESH_SYMBOLS_PATH: &str = "/refresh-symbols";
+
 /// How long an open repo may remain idle (no queries) before it is evicted.
 /// Eviction closes the DB handles, stops the FSW, and releases memory.
 /// The repo is automatically re-opened on the next query.

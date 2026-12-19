@@ -3170,6 +3170,10 @@ async fn rest_routes_are_registered() {
             crate::constants::FIND_IMPACT_PATH,
             axum::routing::post(crate::serve::rest_mirrors::rest_find_impact_handler),
         )
+        .route(
+            crate::constants::REFRESH_SYMBOLS_PATH,
+            axum::routing::post(crate::serve::rest_mirrors::rest_refresh_symbols_handler),
+        )
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3283,6 +3287,27 @@ async fn rest_routes_are_registered() {
         format!("http://{}/chunk/1?project=testalias", addr),
     )
     .await;
+
+    // POST /refresh-symbols — dispatches to rest_refresh_symbols_handler.
+    // The registered repo has no applicable symbol language, so the tool
+    // answers with its no-language text; the assert is route + handler
+    // wiring, same as the mirrors above.
+    let resp = client
+        .post(format!("http://{}/refresh-symbols", addr))
+        .json(&serde_json::json!({"project": "testalias"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status() == reqwest::StatusCode::OK
+            || resp.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "POST /refresh-symbols -> unexpected status {} (route not registered?)",
+        resp.status()
+    );
+    let _: serde_json::Value = resp
+        .json()
+        .await
+        .expect("POST /refresh-symbols should return JSON from our handler");
 }
 
 #[test]

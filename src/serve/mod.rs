@@ -52,8 +52,8 @@ use crate::constants::{
     HEALTH_PATH, INDEXING_MARKER_HEARTBEAT_SECS, INDEXING_PATH, LANG_CSHARP, LANG_PYTHON,
     LANG_RUST, LANG_TYPESCRIPT, MAX_INDEXING_SECS, MAX_INDEXING_SECS_ENV, MAX_INDEXING_WAIT_SECS,
     MCP_ENDPOINT_PATH, MCP_IDLE_SESSION_SECS, PERSIST_DEBOUNCE_SECS, REAPER_INTERVAL_SECS,
-    REMOTES_PATH, REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH, SERVE_API_KEY_ENV,
-    SERVE_PORT_ENV, SERVE_URL_FILE, SHUTDOWN_PATH, STATUS_PATH,
+    REFRESH_SYMBOLS_PATH, REMOTES_PATH, REPO_IDLE_TIMEOUT_ENV, REPO_IDLE_TIMEOUT_SECS, SEARCH_PATH,
+    SERVE_API_KEY_ENV, SERVE_PORT_ENV, SERVE_URL_FILE, SHUTDOWN_PATH, STATUS_PATH,
 };
 use crate::db_discovery::repos::{
     config_dir, git_common_dir_for, list_worktree_paths, ReposConfig,
@@ -9733,11 +9733,13 @@ pub async fn run_serve(
         // protected by require_auth_for_network on network binds. If doctor ever
         // gains a mutating mode, add it to `is_management` in require_admin_auth.
         .route("/repos/{alias}/doctor", axum::routing::post(doctor_handler))
-        // REST endpoints — federation-friendly HTTP+JSON mirror of the read-only
-        // MCP tools (search/find/explore/get_chunk). Lets a remote codesearch
-        // serve be queried WITHOUT an MCP session. Same auth layers as /mcp &
-        // /status (require_auth_for_network on network binds). Read-only by
-        // construction (the underlying tools never mutate the index).
+        // REST endpoints — federation-friendly HTTP+JSON mirror of the MCP
+        // tools (search/find/explore/get_chunk/find-impact/refresh-symbols).
+        // Lets a remote codesearch serve be queried WITHOUT an MCP session.
+        // Same auth layers as /mcp & /status (require_auth_for_network on
+        // network binds). All but refresh-symbols are read-only by
+        // construction (the underlying tools never mutate the index);
+        // refresh-symbols triggers the serve-orchestrated symbol rebuild.
         .route(
             SEARCH_PATH,
             axum::routing::post(rest_mirrors::rest_search_handler),
@@ -9757,6 +9759,10 @@ pub async fn run_serve(
         .route(
             FIND_IMPACT_PATH,
             axum::routing::post(rest_mirrors::rest_find_impact_handler),
+        )
+        .route(
+            REFRESH_SYMBOLS_PATH,
+            axum::routing::post(rest_mirrors::rest_refresh_symbols_handler),
         )
         .nest_service(MCP_ENDPOINT_PATH, mcp_service)
         .layer(axum::middleware::from_fn(require_admin_auth))
