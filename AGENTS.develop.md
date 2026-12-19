@@ -244,6 +244,7 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 | Branch | Description |
 |---|
 | `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
+| `features/proptest-properties` | first proptest layer: chunker, literal-query and RRF/cosine properties |
 
 ---
 
