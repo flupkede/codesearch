@@ -9,7 +9,8 @@ local embedding caches, the CLI registry, or client-side SQL integration.
 ## Security and supported capabilities
 
 **No authentication or authorization. Loopback only.** The binary refuses a
-non-loopback `--listen` address; default `127.0.0.1:39726`. Before all routes,
+non-loopback `--listen` address unless `--allow-lan` / `CODESEARCH_ALLOW_LAN`
+explicitly opts in (see below); default `127.0.0.1:39726`. Before all routes,
 the router requires a loopback IP or exact `localhost` HTTP authority (optional
 valid nonzero port) and rejects non-loopback/malformed browser Origins with HTTP
 403. Native clients may omit Origin. This blocks hostile Host/DNS-rebinding
@@ -22,6 +23,28 @@ navigation, working-copy namespaces and repository-wide snapshot publication
 are not implemented. Publication is explicit, per-file HTTP input; the server
 never reads a caller-supplied filesystem path. `/health` is process liveness,
 not a database-readiness claim.
+
+### LAN exposure (explicit opt-in)
+
+`--allow-lan` (or `CODESEARCH_ALLOW_LAN=1`) permits a non-loopback `--listen`
+address and disables the loopback Host/Origin boundary for the process. Those
+checks are an anti-DNS-rebinding guard, not authentication; once the service is
+bound to a reachable non-loopback address, the guard has no remaining value and
+is dropped entirely. Consequences, all deliberate:
+
+- **No authentication, no TLS.** Every process and person on the reachable
+  network can read and modify all repositories and publish or delete any file.
+- **Rebinding guard disabled.** Any Host/Origin header is accepted.
+- **No quotas or rate limits.** One client can saturate the embedding provider
+  and the database for everyone.
+
+Only opt in on a trusted, isolated network segment; never on shared or routed
+networks. The default remains loopback-only, and nothing else in the service
+changes with the flag:
+
+```sh
+cargo run -p codesearch-server -- --listen 0.0.0.0:39726 --allow-lan
+```
 
 ## Database prerequisites
 

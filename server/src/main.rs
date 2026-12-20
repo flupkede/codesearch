@@ -8,10 +8,22 @@ use std::net::SocketAddr;
 struct Args {
     #[arg(long, default_value = "127.0.0.1:39726")]
     listen: SocketAddr,
+    /// Allow a non-loopback listener. The service remains unauthenticated and
+    /// TLS-less; every reachable caller can read and modify all repositories.
+    #[arg(long, env = "CODESEARCH_ALLOW_LAN")]
+    allow_lan: bool,
     #[arg(long, default_value = "minilm-l6-q")]
     model: String,
     #[command(flatten)]
     embedding: EmbedConfig,
+}
+fn validate_listen(listen: SocketAddr, allow_lan: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        allow_lan || listen.ip().is_loopback(),
+        "the server is unauthenticated; only loopback listeners are supported \
+         unless --allow-lan / CODESEARCH_ALLOW_LAN explicitly opts in"
+    );
+    Ok(())
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -19,10 +31,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter("codesearch_server=info")
         .init();
     let args = Args::parse();
-    anyhow::ensure!(
-        args.listen.ip().is_loopback(),
-        "stage 2 has no authentication; only loopback listeners are supported"
-    );
+    validate_listen(args.listen, args.allow_lan)?;
     let mut config = args.embedding;
     config.model = args.model.clone();
     let local = if config.remote() {
@@ -38,13 +47,41 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::connect(&url, embedding).await?;
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!(
-        "codesearch-server stage 2: unauthenticated loopback only, listening on {}",
+        "codesearch-server stage 2: unauthenticated, {} listener on {}",
+        if args.allow_lan {
+            "LAN-allowed (no auth, no TLS, rebinding guard disabled)"
+        } else {
+            "loopback-only"
+        },
         listener.local_addr()?
     );
-    axum::serve(listener, router(store))
+    axum::serve(listener, router(store, args.allow_lan))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_is_allowed_without_opt_in() {
+        validate_listen("127.0.0.1:39726".parse().unwrap(), false).unwrap();
+        validate_listen("[::1]:39726".parse().unwrap(), false).unwrap();
+    }
+
+    #[test]
+    fn non_loopback_is_refused_without_opt_in() {
+        assert!(validate_listen("192.168.1.10:39726".parse().unwrap(), false).is_err());
+        assert!(validate_listen("0.0.0.0:39726".parse().unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn non_loopback_is_allowed_with_explicit_opt_in() {
+        validate_listen("192.168.1.10:39726".parse().unwrap(), true).unwrap();
+        validate_listen("0.0.0.0:39726".parse().unwrap(), true).unwrap();
+    }
 }

@@ -100,7 +100,7 @@ async fn long_function_rename_embeds_final_slices_and_reuses_identical_text() {
     let state = Simulated::default();
     let boundary = boundary(&state).await;
     let config = config(&boundary.url);
-    let service = serve(router(db.store(&config).await)).await;
+    let service = serve(router(db.store(&config).await, false)).await;
     let client = reqwest::Client::new();
     register(&client, &service, "first").await;
     register(&client, &service, "second").await;
@@ -162,7 +162,7 @@ async fn extracted_documentation_is_searchable_embedded_and_persisted() {
     let state = Simulated::default();
     let boundary = boundary(&state).await;
     let config = config(&boundary.url);
-    let service = serve(router(db.store(&config).await)).await;
+    let service = serve(router(db.store(&config).await, false)).await;
     let client = reqwest::Client::new();
     register(&client, &service, "docs").await;
     publish(
@@ -206,7 +206,7 @@ async fn extracted_documentation_is_searchable_embedded_and_persisted() {
         "BM25 persistence and provider input share one representation"
     );
     drop(service);
-    let service = serve(router(db.store(&config).await)).await;
+    let service = serve(router(db.store(&config).await, false)).await;
     state.fail.store(true, Ordering::SeqCst);
     let persisted = search(
         &client,

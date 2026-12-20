@@ -12,7 +12,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-pub fn router(store: Store) -> Router {
+pub fn router(store: Store, allow_non_loopback: bool) -> Router {
     Router::new()
         .route(
             "/health",
@@ -25,7 +25,11 @@ pub fn router(store: Store) -> Router {
         .route("/repositories/{name}/file", get(file))
         .route("/search", post(search))
         .layer(DefaultBodyLimit::max(MAX_FILE_BYTES * 2))
-        .layer(middleware::from_fn(loopback_boundary))
+        .layer(middleware::from_fn(
+            move |request: Request, next: Next| async move {
+                boundary(request, next, allow_non_loopback).await
+            },
+        ))
         .with_state(store)
 }
 // Parse an HTTP authority without URL normalization, DNS resolution, userinfo,
@@ -58,7 +62,24 @@ fn loopback_authority(value: &str) -> bool {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
-async fn loopback_boundary(request: Request, next: Next) -> Response {
+async fn boundary(request: Request, next: Next, allow_non_loopback: bool) -> Response {
+    if !boundary_allows(&request, allow_non_loopback) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"loopback Host and Origin required"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+// The authority checks are an anti-DNS-rebinding guard, not authentication. A
+// deliberate non-loopback bind (--allow-lan) disables them: with no shared
+// secret to steal, rebinding gains an attacker nothing the bind itself has not
+// already granted every reachable caller.
+pub(crate) fn boundary_allows(request: &Request, allow_non_loopback: bool) -> bool {
+    if allow_non_loopback {
+        return true;
+    }
     let mut hosts = request.headers().get_all(header::HOST).iter();
     let host = hosts.next();
     let valid_host = match host {
@@ -81,14 +102,7 @@ async fn loopback_boundary(request: Request, next: Next) -> Response {
             }) && origins.next().is_none()
         }
     };
-    if !valid_host || !valid_authority || !valid_origin {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error":"loopback Host and Origin required"})),
-        )
-            .into_response();
-    }
-    next.run(request).await
+    valid_host && valid_authority && valid_origin
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {

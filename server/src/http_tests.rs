@@ -1,4 +1,92 @@
 use super::*;
+use crate::http::boundary_allows;
+use axum::body::Body;
+use axum::extract::Request;
+
+fn request_with(headers: &[(&str, &str)]) -> Request {
+    let mut builder = Request::builder();
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+#[test]
+fn boundary_rejects_non_loopback_authority_by_default() {
+    assert!(!boundary_allows(
+        &request_with(&[("host", "untrusted.example")]),
+        false
+    ));
+    assert!(boundary_allows(
+        &request_with(&[("host", "127.0.0.1:39726")]),
+        false
+    ));
+    assert!(!boundary_allows(
+        &request_with(&[("origin", "http://untrusted.example")]),
+        false
+    ));
+}
+
+#[test]
+fn boundary_accepts_any_authority_when_non_loopback_is_allowed() {
+    for headers in [
+        vec![("host", "untrusted.example")],
+        vec![("host", "192.168.1.10:39726")],
+        vec![("host", "home.lan")],
+        vec![("origin", "http://untrusted.example")],
+        vec![("origin", "http://192.168.1.10:39726")],
+        vec![
+            ("host", "untrusted.example"),
+            ("origin", "http://untrusted.example"),
+        ],
+        vec![
+            ("host", "localhost"),
+            ("host", "untrusted.example"), // duplicate would 403 without the opt-in
+        ],
+    ] {
+        assert!(
+            boundary_allows(&request_with(&headers), true),
+            "allowed mode must accept {headers:?}"
+        );
+    }
+    // The opt-in must not silently re-enable checks for crafted inputs.
+    assert!(boundary_allows(&request_with(&[]), true));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PG18 with pg_search 0.27.1 + vector and CREATEDB"]
+async fn non_loopback_authority_is_accepted_when_explicitly_allowed() {
+    let db = document_tests::TestDatabase::new().await;
+    let state = Simulated::default();
+    let boundary = document_tests::boundary(&state).await;
+    let service = serve(router(db.store(&config(&boundary.url)).await, true)).await;
+    let client = reqwest::Client::new();
+    for host in ["untrusted.example:39726", "192.168.1.10:39726", "home.lan"] {
+        let response = client
+            .get(format!("{}/health", service.url))
+            .header("host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "allowed host {host}");
+    }
+    for origin in [
+        "http://192.168.1.10:39726",
+        "http://untrusted.example",
+        "https://home.lan",
+    ] {
+        let response = client
+            .get(format!("{}/health", service.url))
+            .header("origin", origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "allowed origin {origin}");
+    }
+    drop(service);
+    drop(boundary);
+    db.cleanup().await;
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PG18 with pg_search 0.27.1 + vector and CREATEDB"]
@@ -6,7 +94,7 @@ async fn loopback_authority_and_origin_are_checked_before_all_routes() {
     let db = document_tests::TestDatabase::new().await;
     let state = Simulated::default();
     let boundary = document_tests::boundary(&state).await;
-    let service = serve(router(db.store(&config(&boundary.url)).await)).await;
+    let service = serve(router(db.store(&config(&boundary.url)).await, false)).await;
     let client = reqwest::Client::new();
     for host in [
         "127.0.0.1",

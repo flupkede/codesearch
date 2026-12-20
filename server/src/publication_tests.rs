@@ -8,7 +8,7 @@ async fn setup() -> (
 ) {
     let db = document_tests::TestDatabase::new().await;
     let boundary = document_tests::boundary(&Simulated::default()).await;
-    let service = serve(router(db.store(&config(&boundary.url)).await)).await;
+    let service = serve(router(db.store(&config(&boundary.url)).await, false)).await;
     (db, boundary, service, reqwest::Client::new())
 }
 async fn register(client: &reqwest::Client, service: &Service, name: &str) {
