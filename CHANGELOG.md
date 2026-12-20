@@ -14,6 +14,22 @@ more PRs land; when the release is actually tagged, the same section is
 finalized in place with a date — no renaming/migration step needed.
 -->
 
+## [2.0.1]
+
+### Added
+
+- **LAN opt-in for `codesearch-server` (`--allow-lan` / `CODESEARCH_ALLOW_LAN`).** The server still
+  binds loopback only by default; opting in allows a non-loopback `--listen` and disables the
+  Host/Origin anti-rebinding guard for that bind (the guard is anti-rebinding, not auth — it is
+  meaningless on a chosen LAN address). An invalid combination (non-loopback listen without the
+  opt-in) fails fast at startup with a message naming the flag. README documents the LAN-exposure
+  security note.
+- **Docker deployment for the server**: `docker/server.Dockerfile` + `docker/compose.server.yml`
+  with a digest-pinned ParadeDB (pgvector/pg_search) and an init SQL for the schema.
+- **`scripts/publish-corpus.sh`**: generic corpus publisher — walks a git checkout and PUTs each
+  file to the server's document endpoint via curl `@file` (rawfile body), skipping non-UTF-8
+  files.
+
 ## [2.0.0]
 
 Major bump for the companion `codesearch-server` stage (upstream #384 stage 2): a second, **optional** binary with its own PostgreSQL storage. The major version marks the new stage, not a breaking change — the local CLI keeps its storage format, commands and behavior, and nothing about it changes. Running the server is an opt-in scenario: it requires PostgreSQL with pgvector/pg_search, listens on loopback only, and existing local indexing and searching work exactly as before without it.
