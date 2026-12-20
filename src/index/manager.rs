@@ -3272,8 +3272,9 @@ impl IndexManager {
         // old per-file loop paid that metadata I/O and one LMDB transaction
         // PER CHUNK on every file (35-87s per removal batch under load).
         // Failures warn + continue; the next pass re-removes whatever stayed.
+        let mut removed_from_index = 0usize;
         if !files_to_remove.is_empty() {
-            if let Err(e) = Self::remove_files_from_index_batched(
+            removed_from_index = match Self::remove_files_from_index_batched(
                 codebase_path,
                 db_path,
                 stores,
@@ -3281,18 +3282,28 @@ impl IndexManager {
             )
             .await
             {
-                warn!(
-                    "⚠️  Batched removal of {} path(s) failed: {e:#}",
-                    files_to_remove.len()
-                );
-            }
+                Ok(n) => n,
+                Err(e) => {
+                    warn!(
+                        "⚠️  Batched removal of {} path(s) failed: {e:#}",
+                        files_to_remove.len()
+                    );
+                    0
+                }
+            };
         }
 
         // Rebuild vector index after removals so deleted chunks are excluded from search results.
         // The batched index pass below builds the index once at its end — after the
         // deletions are already applied to storage — so a build here is only needed
-        // when the batch contains ONLY removals (no additions).
-        if !files_to_remove.is_empty() && files_to_index.is_empty() {
+        // when the batch contains ONLY removals (no additions) AND the removal
+        // actually removed something. Watcher removals arrive ungated (a Windows
+        // directory delete reports only the directory path, so a watchable gate
+        // there could drop tracked-file cleanup), which lets ignored-path churn
+        // reach this point with zero tracked targets — each such flush used to
+        // pay a full O(repo) HNSW rebuild for no change (observed as a
+        // permanent ~1 core on a repo whose sibling session churned scratch).
+        if removed_from_index > 0 && files_to_index.is_empty() {
             let mut store = stores.vector_store.write().await;
             store.build_index()?;
         }
@@ -6495,6 +6506,142 @@ mod tests {
                 "{child} must be untracked after the directory removal"
             );
         }
+    }
+
+    /// An all-untracked removal batch must NOT pay the O(repo) HNSW
+    /// rebuild: watcher removals arrive ungated (a Windows directory
+    /// delete reports only the directory path, so a watchable gate there
+    /// would drop tracked-file cleanup), and ignored-path churn therefore
+    /// reaches the flush with zero tracked targets. The old gate
+    /// (`!files_to_remove.is_empty()`) rebuilt the graph on every such
+    /// flush — a permanent ~1 core on a repo whose sibling session churned
+    /// build scratch. Observable: chunks are inserted WITHOUT building the
+    /// graph, and `is_indexed` only flips when `build_index` runs.
+    #[tokio::test]
+    async fn removal_only_batch_of_untracked_paths_skips_the_graph_rebuild() {
+        use crate::chunker::{Chunk, ChunkKind};
+        use crate::embed::EmbeddedChunk;
+
+        let temp = tempdir().unwrap();
+        let codebase_path = temp.path().join("codebase");
+        let db_path = codebase_path.join(DB_DIR_NAME);
+        std::fs::create_dir_all(&codebase_path).unwrap();
+        std::fs::create_dir_all(&db_path).unwrap();
+        create_metadata_json(&db_path, 4);
+
+        let tracked = codebase_path.join("tracked.rs");
+        std::fs::write(&tracked, "fn a() {}").unwrap();
+
+        let stores = create_test_stores(&db_path, 4).await;
+        let chunk = EmbeddedChunk::new(
+            Chunk::new(
+                "fn f() {}".to_string(),
+                0,
+                1,
+                ChunkKind::Function,
+                "tracked.rs".to_string(),
+            ),
+            vec![0.0, 1.0, 0.0, 0.0],
+        );
+        let mut meta = FileMetaStore::new("test-model".to_string(), 4);
+        let ids = {
+            let mut vs = stores.vector_store.write().await;
+            vs.insert_chunks_with_ids(vec![chunk]).unwrap()
+        };
+        meta.update_file(&tracked, "tracked.rs", ids).unwrap();
+        meta.save(&db_path).unwrap();
+        assert!(
+            !stores.vector_store.read().await.is_indexed(),
+            "fixture: chunks present, graph deliberately not built"
+        );
+
+        // A scratch path the watcher reported but the index never tracked.
+        let scratch = codebase_path.join(".tmp").join("cargo-stdout.log");
+        IndexManager::process_batch_with_stores(
+            &codebase_path,
+            &db_path,
+            &stores,
+            Vec::new(),
+            vec![scratch],
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !stores.vector_store.read().await.is_indexed(),
+            "an all-untracked removal batch must not rebuild the HNSW graph"
+        );
+        let reloaded = FileMetaStore::load_or_create(&db_path, "test-model", 4).unwrap();
+        assert!(
+            reloaded.file_chunk_ids("tracked.rs").is_some(),
+            "the tracked file must survive an untracked-path removal batch"
+        );
+    }
+
+    /// Positive control for the gate above: a removal batch that actually
+    /// removes a tracked file still rebuilds the graph (deleted chunks
+    /// must leave the search space).
+    #[tokio::test]
+    async fn removal_only_batch_of_tracked_paths_still_rebuilds_the_graph() {
+        use crate::chunker::{Chunk, ChunkKind};
+        use crate::embed::EmbeddedChunk;
+
+        let temp = tempdir().unwrap();
+        let codebase_path = temp.path().join("codebase");
+        let db_path = codebase_path.join(DB_DIR_NAME);
+        std::fs::create_dir_all(&codebase_path).unwrap();
+        std::fs::create_dir_all(&db_path).unwrap();
+        create_metadata_json(&db_path, 4);
+
+        let tracked = codebase_path.join("tracked.rs");
+        std::fs::write(&tracked, "fn a() {}").unwrap();
+
+        let stores = create_test_stores(&db_path, 4).await;
+        let chunk = EmbeddedChunk::new(
+            Chunk::new(
+                "fn f() {}".to_string(),
+                0,
+                1,
+                ChunkKind::Function,
+                "tracked.rs".to_string(),
+            ),
+            vec![0.0, 1.0, 0.0, 0.0],
+        );
+        let mut meta = FileMetaStore::new("test-model".to_string(), 4);
+        let ids = {
+            let mut vs = stores.vector_store.write().await;
+            vs.insert_chunks_with_ids(vec![chunk]).unwrap()
+        };
+        meta.update_file(&tracked, "tracked.rs", ids).unwrap();
+        meta.save(&db_path).unwrap();
+        assert!(
+            !stores.vector_store.read().await.is_indexed(),
+            "fixture: chunks present, graph deliberately not built"
+        );
+
+        IndexManager::process_batch_with_stores(
+            &codebase_path,
+            &db_path,
+            &stores,
+            Vec::new(),
+            vec![tracked.clone()],
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            stores.vector_store.read().await.is_indexed(),
+            "a batch that removed a tracked file must rebuild the graph"
+        );
+        let reloaded = FileMetaStore::load_or_create(&db_path, "test-model", 4).unwrap();
+        assert!(
+            reloaded.file_chunk_ids("tracked.rs").is_none(),
+            "the removed file must be untracked"
+        );
     }
 
     /// Phase 3.6: vector chunks not tracked by file_meta are deleted on the
