@@ -5192,6 +5192,19 @@ async fn reload_reports_removed_aliases_and_swaps_the_config() {
     ReposConfig::default()
         .save_to(&tmp.path().join("repos.json"))
         .unwrap();
+    // NTFS file times advance with the timer interrupt, so this save can land
+    // in the same tick as the warm-up save and the mtime diff reads "no edit"
+    // (the Windows CI flake). Pin a modified time the warmed cache can never
+    // hold.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp.path().join("repos.json"))
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)),
+        )
+        .unwrap();
 
     let removed = state.reload_if_changed().expect("reload must succeed");
     assert_eq!(removed, vec!["gone".to_string()]);
