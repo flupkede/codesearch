@@ -30,6 +30,16 @@ finalized in place with a date — no renaming/migration step needed.
   file to the server's document endpoint via curl `@file` (rawfile body), skipping non-UTF-8
   files.
 
+### Fixed
+
+- **Ignored-path churn no longer pays a full HNSW rebuild per flush.** Watcher removal events
+  arrive ungated by design (a Windows directory delete reports only the directory path, so a
+  watchable gate there could drop tracked-file cleanup), so delete waves for build scratch and
+  `.tmp` logs reached the flush with zero tracked targets — and a removal-only flush rebuilt the
+  vector graph anyway. The rebuild now runs only when the batched removal actually removed
+  something; observed as a permanent ~1 core on a repo whose sibling session churned scratch,
+  with every repo showing ready in the TUI.
+
 ## [2.0.0]
 
 Major bump for the companion `codesearch-server` stage (upstream #384 stage 2): a second, **optional** binary with its own PostgreSQL storage. The major version marks the new stage, not a breaking change — the local CLI keeps its storage format, commands and behavior, and nothing about it changes. Running the server is an opt-in scenario: it requires PostgreSQL with pgvector/pg_search, listens on loopback only, and existing local indexing and searching work exactly as before without it.
