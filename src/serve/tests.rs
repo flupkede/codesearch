@@ -4618,9 +4618,21 @@ fn readonly_fallback_recovers_once_the_writer_lock_releases() {
     );
 
     // Phase B — the holder exits: the sweep drops the readonly entry so the
-    // next query reopens in write mode.
+    // next query reopens in write mode. On Windows the OS lock release can
+    // lag the CloseHandle by a moment (observed once on a GH Actions runner:
+    // recover returned [] right after drop), so poll with a deadline instead
+    // of demanding the very first sweep see it — production recovery is
+    // eventual anyway (the periodic sweep), and the final assert still fails
+    // hard if recovery never happens.
     drop(held);
-    let recovered = state.recover_readonly_fallbacks();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let recovered = loop {
+        let recovered = state.recover_readonly_fallbacks();
+        if !recovered.is_empty() || std::time::Instant::now() > deadline {
+            break recovered;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     assert_eq!(recovered, vec!["rorec".to_string()]);
     assert!(
         !state.repos.contains_key("rorec"),
