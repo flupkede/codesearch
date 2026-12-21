@@ -691,15 +691,18 @@ impl SemanticChunker {
         let total_parts = split_chunks.len();
         for chunk in &mut split_chunks {
             if let Some(idx) = chunk.split_index {
-                let header = format!(
-                    "// [Part {}/{}] {}\n",
-                    idx + 1,
-                    total_parts,
-                    chunk
-                        .signature
-                        .as_ref()
-                        .unwrap_or(&"(continued)".to_string())
-                );
+                // The header must stay one line: a multi-line signature
+                // (real code splits params across lines, garbage input
+                // embeds raw newlines) would leak non-source text into
+                // the chunk body, breaking the content-is-source contract.
+                let signature = chunk
+                    .signature
+                    .as_deref()
+                    .unwrap_or("(continued)")
+                    .lines()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let header = format!("// [Part {}/{}] {}\n", idx + 1, total_parts, signature);
                 chunk.content = header + &chunk.content;
             }
         }
@@ -1222,6 +1225,47 @@ mixin Walker {
             assert!(
                 split.split_index.is_some(),
                 "Split chunks should have index"
+            );
+        }
+    }
+
+    #[test]
+    fn split_header_flattens_a_multiline_signature_to_one_line() {
+        // A signature spanning lines (real code or garbage input) must not
+        // leak its newlines into the [Part] header — the header is one line
+        // so the chunk body stays verbatim source text. Found by the
+        // chunk_content_is_a_substring_of_the_source property (Dart seed).
+        let chunker = SemanticChunker::new(3, 1000, 0);
+        let body = "line a\nline b\nline c\nline d";
+        let mut chunk = Chunk::new(
+            body.to_string(),
+            1,
+            4,
+            ChunkKind::Function,
+            "src/lib.rs".to_string(),
+        );
+        chunk.signature = Some("fn foo(\n    a: u32,\n)".to_string());
+
+        let splits = chunker.split_if_needed(chunk);
+        assert!(splits.len() > 1, "4 lines over a 3-line budget must split");
+        for split in &splits {
+            let mut lines = split.content.splitn(2, '\n');
+            let header = lines.next().unwrap();
+            assert!(
+                header.starts_with("// [Part "),
+                "split pieces carry the header, got {:?}",
+                header
+            );
+            assert_eq!(
+                header,
+                header.trim_end(),
+                "the header is exactly one line — no embedded newline"
+            );
+            let rest = lines.next().unwrap_or("");
+            assert!(
+                body.contains(rest),
+                "the body after the header is verbatim source text, got {:?}",
+                rest
             );
         }
     }
