@@ -32,6 +32,12 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Fixed
 
+- **Index progress no longer hits 100% while the last batch is still embedding.** The per-file
+  counter advanced the moment a file was read into the batch, so the TUI/status line showed
+  `262/262 files (100%)` with the elapsed clock still ticking for minutes while the CPU twin
+  finished the slow embed work. Files and chunks now advance together, per completed batch
+  embed — 100% means the embedding is done and only the publish + HNSW `finalizing` tail
+  remains after it.
 - **Ignored-path churn no longer pays a full HNSW rebuild per flush.** Watcher removal events
   arrive ungated by design (a Windows directory delete reports only the directory path, so a
   watchable gate there could drop tracked-file cleanup), so delete waves for build scratch and
