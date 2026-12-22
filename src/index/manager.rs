@@ -1317,9 +1317,6 @@ impl IndexManager {
                 EmbeddingSource::Fresh => crate::index::progress::DEVICE_UNKNOWN,
             };
             progress.set_device(device);
-            // Per-file progress from inside the blocking closure: a batch can
-            // run minutes, and the counter should move per file, not per batch.
-            let progress_for_batch = progress.clone();
             let (embedded_chunks, consumed, skipped_keys) = tokio::task::spawn_blocking(
                 move || -> Result<(Vec<crate::embed::EmbeddedChunk>, usize, Vec<String>)> {
                     let mut chunker = SemanticChunker::new(100, 2000, 10);
@@ -1345,7 +1342,6 @@ impl IndexManager {
                         // still advances the outer cursor, so the loop can
                         // never stall on an unreadable file.
                         consumed += 1;
-                        progress_for_batch.advance_files(1);
                         let content = match std::fs::read_to_string(&file.path) {
                             Ok(c) => c,
                             // One unreadable file must not fail the whole
@@ -1414,9 +1410,12 @@ impl IndexManager {
             let file_batch = &changed_files[cursor..cursor + consumed];
             cursor += consumed;
             batch_idx += 1;
-            // Embedded chunks are the "embeddings" counter: it advances once
-            // per completed batch embed, the unit the embedding work runs in.
+            // Both counters advance only after the batch's embed returned:
+            // counting files at read time showed 100% while the last (slowest)
+            // batch was still embedding, so the clock kept ticking on a
+            // "finished" pass for minutes.
             progress.add_chunks(embedded_chunks.len());
+            progress.advance_files(consumed);
 
             // A cancel arriving after embed completed but before we commit
             // the batch to the stores must skip the insert + the final
@@ -6154,7 +6153,7 @@ mod tests {
         assert_eq!(snap.files_total, 2, "files_total set from the batch size");
         assert_eq!(
             snap.files_done, 2,
-            "every file advances, including unreadable ones (counted before the read)"
+            "every file advances with its completed batch, unreadable ones included"
         );
         assert_eq!(snap.chunks_done, 0, "no embeddable chunks in this fixture");
         assert_eq!(snap.phase, "embedding");
