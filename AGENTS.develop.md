@@ -249,6 +249,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — C# helper tree-reaping: every scip-csharp spawn (index, find-refs, resident serve) runs in a kill-on-close Windows Job Object so MSBuild worker nodes left behind by a finished run are reaped at handle-close instead of idle-draining for minutes (19 runs on one busy worktree stacked ~1500 orphaned nodes ≈ 30 GB); restores use `-m:1 -nr:false`, the C# one-shot paths share the 900 s wall-clock budget, and helper descendants share one hidden console instead of a conhost each.
+
 - **Pending** — index progress counts files per completed batch embed instead of at read time: the live line no longer sits at 100% with the clock ticking while the last (slowest) batch is still embedding.
 
 - **Pending** — first proptest layer (128 generated cases per property): chunker contract (1-based ranges, hash consistency, minified/cap skip-whole guards, determinism, verbatim bodies), literal-query auto-promotion (promoted pattern always compiles, never loses a literal match, whitespace widening) and RRF/cosine scoring (formula + bookkeeping, single-list order, bounds, k-flattening, symmetry, scale-invariance, exact zero-vector score); the three drifting `cosine_similarity` copies consolidate into one zero-guarded `pub fn` in `embed`.

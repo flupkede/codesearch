@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::constants::{
     SCIP_DEF_POSITIONS_DB_NAME, SCIP_FILES_DB_NAME, SCIP_META_DB_NAME, SCIP_POSITION_DB_NAME,
@@ -339,16 +339,7 @@ impl ScipCliIndexer {
         });
 
         let timeout_secs = crate::constants::scip_helper_timeout_secs();
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let status = loop {
-            match child.try_wait()? {
-                Some(status) => break Some(status),
-                None if Instant::now() >= deadline => break None,
-                None => std::thread::sleep(Duration::from_millis(
-                    crate::constants::SCIP_HELPER_WAIT_POLL_MS,
-                )),
-            }
-        };
+        let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
 
         let Some(status) = status else {
             let _ = child.kill();
