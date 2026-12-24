@@ -1228,8 +1228,12 @@ impl CSharpSymbolIndexer {
 
         tracing::info!("Running scip-csharp index: {:?}", cmd);
 
-        let mut child = cmd
-            .spawn()
+        // Kill-on-close Job Object: a finished scip-csharp still leaves its
+        // MSBuild worker nodes behind (restore hosts, workspace evaluation)
+        // and they idle-drain for minutes after every run — 19 runs on one
+        // busy worktree stacked up to ~1500 orphaned nodes ≈ 30 GB. Closing
+        // the handle after the run reaps the whole tree in the kernel.
+        let (mut child, job) = super::proc_cap::spawn_capped(&mut cmd, 0)
             .with_context(|| format!("Failed to execute scip-csharp at {}", helper.display()))?;
         // Deregistered when the guard drops at the end of this fn (after
         // wait), so shutdown only ever kills genuinely in-flight helpers.
@@ -1263,9 +1267,27 @@ impl CSharpSymbolIndexer {
             })
         });
 
-        let status = child
-            .wait()
-            .with_context(|| format!("Failed to wait for scip-csharp at {}", helper.display()))?;
+        let timeout_secs = crate::constants::scip_helper_timeout_secs();
+        let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
+
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            // The helper died mid-run: sweep its tree before anything else.
+            super::proc_cap::close_job_handle(job);
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            anyhow::bail!(
+                "scip-csharp index timed out after {timeout_secs}s for {} — killed, no index \
+                 written (raise {} to override)",
+                solution.display(),
+                crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
+            );
+        };
 
         if let Some(h) = stderr_handle {
             let _ = h.join();
@@ -1273,6 +1295,9 @@ impl CSharpSymbolIndexer {
         if let Some(h) = stdout_handle {
             let _ = h.join();
         }
+        // Helper reaped and pipes drained — kill-on-close sweeps whatever
+        // the run left behind (MSBuild worker nodes, their conhosts).
+        super::proc_cap::close_job_handle(job);
 
         if status.code() == Some(HELPER_RESTORE_PENDING_EXIT) {
             // The helper printed [RESTORE-PENDING] and wrote nothing: map to
@@ -1343,7 +1368,9 @@ impl CSharpSymbolIndexer {
 
         tracing::info!("scip-csharp find-refs: resolving '{}'", symbol);
 
-        let mut child = cmd.spawn().with_context(|| {
+        // Same kill-on-close Job Object as the index path: a find-refs run
+        // loads the workspace and leaves the same MSBuild node residue.
+        let (mut child, job) = super::proc_cap::spawn_capped(&mut cmd, 0).with_context(|| {
             format!(
                 "Failed to spawn scip-csharp find-refs at {}",
                 helper.display()
@@ -1373,9 +1400,25 @@ impl CSharpSymbolIndexer {
             })
         });
 
-        let status = child
-            .wait()
-            .with_context(|| "Failed to wait for scip-csharp find-refs")?;
+        let timeout_secs = crate::constants::scip_helper_timeout_secs();
+        let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
+
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            super::proc_cap::close_job_handle(job);
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            anyhow::bail!(
+                "scip-csharp find-refs timed out after {timeout_secs}s for '{symbol}' — \
+                 killed (raise {} to override)",
+                crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
+            );
+        };
 
         if let Some(h) = stderr_handle {
             let _ = h.join();
@@ -1383,6 +1426,8 @@ impl CSharpSymbolIndexer {
         if let Some(h) = stdout_handle {
             let _ = h.join();
         }
+        // Helper reaped and pipes drained — kill-on-close sweeps the tree.
+        super::proc_cap::close_job_handle(job);
 
         if status.code() == Some(HELPER_RESTORE_PENDING_EXIT) {
             // Typed restore-pending outcome: no output file exists to read
@@ -3177,6 +3222,12 @@ pub(super) mod tests {
         println!("scip-csharp 0.0.0-fake");
         return;
     }
+    if std::env::var("CS_FAKE_HELPER_MODE").as_deref() == Ok("sleep") {
+        // Overrun fixture: outlives the 1 s wall-clock budget the deadline
+        // test sets, so only the hub's kill can end the run early.
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        return;
+    }
     let out = args
         .iter()
         .position(|a| a == "--output")
@@ -3969,6 +4020,45 @@ pub(super) mod tests {
         assert!(
             is_restore_pending(&err),
             "find-refs exit 75 must map to the typed outcome, got: {err:#}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rebuild_kills_a_csharp_helper_that_overruns_the_wall_clock_budget() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("db");
+        std::fs::write(dir.path().join("FakeSolution.sln"), "").unwrap();
+
+        let helper_dir = dir.path().join("helper");
+        std::fs::create_dir(&helper_dir).unwrap();
+        let helper = build_fake_csharp_helper(&helper_dir);
+        let _guard = crate::testing::EnvRestore::set(&[
+            (HELPER_ENV_VAR, helper.to_string_lossy().as_ref()),
+            ("CS_FAKE_HELPER_MODE", "sleep"),
+            (crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV, "1"),
+        ]);
+
+        let indexer = CSharpSymbolIndexer::new();
+        let started = std::time::Instant::now();
+        let err = indexer
+            .rebuild(dir.path(), &db, RebuildScope::Full)
+            .unwrap_err();
+        // The helper sleeps 6 s; the 1 s budget must fire first or this
+        // bound is the failure.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "the deadline must fire before the helper's sleep ends, took {:?}",
+            started.elapsed()
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("timed out after 1s"),
+            "deadline failure must name the budget, got: {msg}"
+        );
+        assert!(
+            msg.contains(crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV),
+            "deadline failure must name the override env var, got: {msg}"
         );
     }
 

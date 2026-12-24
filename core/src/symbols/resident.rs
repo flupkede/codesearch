@@ -70,15 +70,20 @@ pub(crate) type SpawnFn =
 /// runs, so release must not depend on the map.
 type Reservation = (Arc<dyn ClientLike>, Arc<AtomicUsize>, Arc<AtomicBool>);
 
-/// A live `scip-csharp serve` child: spawned with a heap cap, handshaken on
-/// the ready line, then strictly request-response. Kill-on-drop is the
-/// backstop; the pool kills explicitly on eviction.
+/// A live `scip-csharp serve` child: spawned in a kill-on-close Job Object
+/// (heap governed via the `DOTNET_GCHeapHardLimit` env), handshaken on the
+/// ready line, then strictly request-response. Kill-on-drop is the backstop;
+/// the pool kills explicitly on eviction — both sweep the helper's MSBuild
+/// worker-node tree via the job handle.
 pub(crate) struct ServeClient {
     /// Mutexes over the two pipe halves; request-response is strictly
     /// sequential so no condition variable is needed.
     stdin: Mutex<ChildStdin>,
     stdout: Mutex<BufReader<ChildStdout>>,
     child: Mutex<Child>,
+    /// Raw Job Object handle; 0 after the one-shot close in
+    /// [`ServeClient::kill_and_sweep`].
+    job: AtomicUsize,
 }
 
 impl ServeClient {
@@ -89,8 +94,8 @@ impl ServeClient {
     pub(crate) fn spawn(helper: &Path, solution: &Path, heap_cap_bytes: u64) -> Result<Self> {
         // DOTNET_GCHeapHardLimit is interpreted by the .NET runtime as hex.
         let heap_cap_hex = format!("{heap_cap_bytes:X}");
-        let mut child = Command::new(helper)
-            .arg("serve")
+        let mut cmd = Command::new(helper);
+        cmd.arg("serve")
             .arg("--solution")
             .arg(solution)
             .stdin(Stdio::piped())
@@ -100,14 +105,16 @@ impl ServeClient {
             // bypasses the file-only serve logger entirely and sprays raw
             // MSBuild output straight onto the TUI, scrambling it.
             .stderr(Stdio::piped())
-            .env("DOTNET_GCHeapHardLimit", heap_cap_hex)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "Failed to spawn resident scip-csharp serve at {}",
-                    helper.display()
-                )
-            })?;
+            .env("DOTNET_GCHeapHardLimit", heap_cap_hex);
+        // Job Object without a memory cap (the GC env var governs the
+        // heap): kill-on-close sweeps the resident's MSBuild worker nodes
+        // on evict and drop, like the one-shot paths.
+        let (mut child, job) = super::proc_cap::spawn_capped(&mut cmd, 0).with_context(|| {
+            format!(
+                "Failed to spawn resident scip-csharp serve at {}",
+                helper.display()
+            )
+        })?;
 
         let stdin = child
             .stdin
@@ -141,12 +148,25 @@ impl ServeClient {
             stdin: Mutex::new(stdin),
             stdout: Mutex::new(BufReader::new(stdout)),
             child: Mutex::new(child),
+            job: AtomicUsize::new(job),
         };
 
         client
             .wait_ready()
             .context("serve helper failed to become ready")?;
         Ok(client)
+    }
+
+    /// Kill the helper, then close the Job Object handle once: kill-on-close
+    /// reaps the resident's surviving tree (the MSBuild worker nodes its
+    /// workspace loads spawned). The swap makes the close exactly-once — a
+    /// closed raw handle value may be recycled by the kernel.
+    fn kill_and_sweep(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        super::proc_cap::close_job_handle(self.job.swap(0, Ordering::Relaxed));
     }
 
     /// Blocks until the ready handshake line arrives. No timeout: a large
@@ -294,10 +314,7 @@ impl ClientLike for ServeClient {
     }
 
     fn kill(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.kill_and_sweep();
     }
 }
 
@@ -305,10 +322,7 @@ impl Drop for ServeClient {
     fn drop(&mut self) {
         // Backstop: if the pool ever loses the last reference without an
         // explicit kill, the child must not outlive the host.
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.kill_and_sweep();
     }
 }
 

@@ -7,12 +7,72 @@ use std::process::Command;
 
 use serial_test::serial;
 
-use super::proc_cap::{close_job_handle, spawn_capped};
+use super::proc_cap::{close_job_handle, spawn_capped, wait_deadline};
 use crate::constants::{
     csharp_scip_concurrency, scip_cli_batch_heap_cap, scip_helper_concurrency,
     CSHARP_SCIP_CONCURRENCY_ENV, DEFAULT_SCIP_CLI_BATCH_HEAP_CAP, SCIP_CLI_BATCH_HEAP_CAP_ENV,
     SCIP_HELPER_CONCURRENCY_ENV,
 };
+
+/// The Windows Job Object is unconditional: an uncapped spawn (heap_cap 0)
+/// must still return a job handle, or the caller's close-handle sweep is a
+/// no-op and MSBuild worker nodes keep outliving finished helpers (the
+/// ~1500-orphaned-nodes leak this pins).
+#[test]
+fn uncapped_spawn_still_gets_windows_job() {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "exit", "0"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("true");
+
+    let (mut child, job) = spawn_capped(&mut cmd, 0).expect("uncapped spawn");
+    #[cfg(windows)]
+    assert_ne!(
+        job, 0,
+        "heap_cap 0 must still create the kill-on-close Job Object"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(job, 0, "Unix never returns a Job Object handle");
+
+    let status = wait_deadline(&mut child, 30).expect("wait");
+    assert!(
+        status.is_some(),
+        "a healthy child must exit before the deadline"
+    );
+    close_job_handle(job);
+}
+
+/// A hung child must hit the deadline, not wait forever — the shared
+/// one-shot helper wait is what bounds a wedged helper run.
+#[test]
+fn wait_deadline_fires_on_hanging_child() {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "ping", "-n", "30", "127.0.0.1"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sleep");
+        c.arg("30");
+        c
+    };
+
+    let (mut child, job) = spawn_capped(&mut cmd, 0).expect("spawn");
+    let status = wait_deadline(&mut child, 0).expect("wait");
+    assert!(
+        status.is_none(),
+        "a 0s deadline must fire while the child hangs"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    close_job_handle(job);
+}
 
 #[test]
 #[serial]

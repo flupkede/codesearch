@@ -4,16 +4,20 @@
 //! - Windows: a Job Object with `JOB_OBJECT_LIMIT_PROCESS_MEMORY` +
 //!   `KILL_ON_JOB_CLOSE` — the kernel turns a runaway helper into an
 //!   allocation failure (process dies → typed failure path, never an OOM
-//!   machine) and reaps the child when the parent dies without cleanup.
+//!   machine) and reaps the child's whole tree when the handle closes,
+//!   however the parent ended.
 //! - Unix: `RLIMIT_AS` via `pre_exec` — the closest portable equivalent;
 //!   the helper aborts at the address-space cap.
 //!
-//! `heap_cap == 0` means uncapped (documented escape hatch). The raw Job
-//! Object handle travels as `usize` (0 = none) so callers that keep the child
-//! alive long-term (the rust-analyzer resident client) can close it on drop
-//! via [`close_job_handle`]; short-lived callers close it after reaping.
+//! `heap_cap == 0` means no memory cap (documented escape hatch) — the
+//! Windows Job Object is still created, so tree-reaping is unconditional.
+//! The raw Job Object handle travels as `usize` (0 = none) so callers that
+//! keep the child alive long-term (the rust-analyzer resident client) can
+//! close it on drop via [`close_job_handle`]; short-lived callers close it
+//! after reaping.
 
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 // `Context` is only consumed by the Windows Job Object arm; the Unix
 // RLIMIT_AS arm errors bare, and the import is -D unused-imports there.
@@ -21,10 +25,11 @@ use std::process::{Child, Command};
 use anyhow::Context;
 use anyhow::Result;
 
-/// Spawn `cmd` with a per-process memory cap of `heap_cap` bytes (0 =
-/// uncapped). Returns the child and the raw Job Object handle on Windows
+/// Spawn `cmd` with a per-process memory cap of `heap_cap` bytes (0 = no
+/// memory cap). Returns the child and the raw Job Object handle on Windows
 /// (0 elsewhere) — close it with [`close_job_handle`] once the child has
-/// exited and its output was consumed.
+/// exited and its output was consumed: kill-on-close then reaps any
+/// surviving tree member (MSBuild worker nodes, conhosts).
 pub(crate) fn spawn_capped(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
     #[cfg(windows)]
     {
@@ -52,11 +57,31 @@ pub(crate) fn close_job_handle(raw: usize) {
     let _ = raw;
 }
 
+/// Poll-wait `child` until it exits or `timeout_secs` elapse: the shared
+/// one-shot helper wait (C# index/find-refs, batch adapters). Returns the
+/// exit status, or `None` on deadline — the caller owns the kill decision.
+pub(crate) fn wait_deadline(
+    child: &mut Child,
+    timeout_secs: u64,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None if Instant::now() >= deadline => return Ok(None),
+            None => std::thread::sleep(Duration::from_millis(
+                crate::constants::SCIP_HELPER_WAIT_POLL_MS,
+            )),
+        }
+    }
+}
+
 // ── Windows: Job Object ────────────────────────────────────────────────
 
 #[cfg(windows)]
 fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
@@ -66,19 +91,31 @@ fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
 
+    // One hidden console for the whole tree: without it every console-less
+    // descendant (dotnet restore hosts, MSBuild worker nodes) allocates its
+    // own conhost.exe — observed as ~1.5 k conhosts ≈ 7.5 GB in one leak.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {:?}", cmd))?;
-    if heap_cap == 0 {
-        return Ok((child, 0));
-    }
 
     unsafe {
         let job = CreateJobObjectW(None, PCWSTR::null()).context("CreateJobObjectW failed")?;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        info.ProcessMemoryLimit = heap_cap as usize;
+        // KILL_ON_JOB_CLOSE is unconditional: a helper that exits normally
+        // still leaves MSBuild worker nodes behind, and closing the handle
+        // is the only reliable reap (the 2026-12 ~1500-orphaned-nodes
+        // leak). The memory cap stays opt-in.
+        info.BasicLimitInformation.LimitFlags = if heap_cap > 0 {
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        } else {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        };
+        if heap_cap > 0 {
+            info.ProcessMemoryLimit = heap_cap as usize;
+        }
         SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,

@@ -502,7 +502,10 @@ public static class Program
                 FileName = "dotnet",
                 // --ignore-failed-sources: an unreachable private feed must not
                 // block indexing when the packages are already in the cache.
-                Arguments = $"restore \"{solutionPath}\" --nologo -v q --ignore-failed-sources",
+                // -m:1 -nr:false: restore in-proc — every MSBuild worker node
+                // is a dotnet.exe + conhost.exe pair that outlives this host
+                // by minutes (the 2026-12 node leak).
+                Arguments = $"restore \"{solutionPath}\" --nologo -v q --ignore-failed-sources -m:1 -nr:false",
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
                 UseShellExecute = false,
@@ -649,7 +652,7 @@ public static class Program
                 // per-project failures are reported below either way.
                 Console.Error.WriteLine(
                     "[INFO] " + header +
-                    " Every project failed its own restore; continuing with a degraded index.");
+                    $" {fallback.Count} project(s) failed their own restore; continuing with a degraded index.");
                 foreach (var failure in fallback)
                 {
                     Console.Error.WriteLine(
@@ -704,7 +707,7 @@ public static class Program
             var psi = new ProcessStartInfo
             {
                 FileName = "dotnet",
-                Arguments = $"restore \"{solutionPath}\" --nologo -v q --ignore-failed-sources " +
+                Arguments = $"restore \"{solutionPath}\" --nologo -v q --ignore-failed-sources -m:1 -nr:false " +
                             $"-p:CustomBeforeMicrosoftCommonTargets=\"{targetsPath}\"",
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
@@ -805,7 +808,7 @@ public static class Program
             var psi = new ProcessStartInfo
             {
                 FileName = msbuildPath,
-                Arguments = $"\"{solutionPath}\" -t:restore -nologo -v:q -nr:false",
+                Arguments = $"\"{solutionPath}\" -t:restore -nologo -v:q -m:1 -nr:false",
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
                 UseShellExecute = false,
@@ -896,7 +899,7 @@ public static class Program
                 var psi = new ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = $"restore \"{projectPath}\" --nologo -v q --ignore-failed-sources",
+                    Arguments = $"restore \"{projectPath}\" --nologo -v q --ignore-failed-sources -m:1 -nr:false",
                     RedirectStandardError = true,
                     RedirectStandardOutput = true,
                     UseShellExecute = false,
