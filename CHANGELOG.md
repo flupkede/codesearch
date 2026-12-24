@@ -34,8 +34,8 @@ finalized in place with a date — no renaming/migration step needed.
 
 - **C# helper runs no longer leave MSBuild worker nodes behind.** Every `scip-csharp` spawn
   (index, find-refs, resident serve) now runs in a Windows Job Object with
-  `KILL_ON_JOB_CLOSE`, and the hub closes the handle once the child is reaped and its pipes
-  drained — the kernel then sweeps the whole process tree. Before, every run orphaned its
+  `KILL_ON_JOB_CLOSE`, and the hub closes the handle once the child is reaped
+  — the kernel then sweeps the whole process tree. Before, every run orphaned its
   `dotnet.exe MSBuild.dll /nodemode:1` nodes plus one conhost each, which idle-drain for
   minutes: 19 runs on one busy worktree stacked ~1500 nodes ≈ 30 GB RAM. Restores now run
   with `-m:1 -nr:false` (no worker-node fleet per restore), the one-shot C# paths share the
@@ -43,6 +43,10 @@ finalized in place with a date — no renaming/migration step needed.
   helper-gate slot forever), a resident whose handshake fails no longer leaks a half-ready
   helper, and all helper descendants share one hidden console instead of one conhost per
   process.
+- **A slow `dotnet restore` no longer blocks the hub.** When the C# helper leaves a restore
+  running in the background (exit 75), the hub kept waiting on the output pipes that restore had
+  inherited: no time limit, helper slot occupied, and the restore-pending state only visible once
+  the restore was over. It now returns at once and lets the restore finish on its own.
 - **Index progress no longer hits 100% while the last batch is still embedding.** The per-file
   counter advanced the moment a file was read into the batch, so the TUI/status line showed
   `262/262 files (100%)` with the elapsed clock still ticking for minutes while the CPU twin

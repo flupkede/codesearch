@@ -379,5 +379,7 @@ Fix (this branch):
 - [x] `helpers/csharp/Program.cs`: all four restore sites use `-m:1 -nr:false`;
       degraded-restore message reports the real count instead of "Every project"
 - [x] pin tests: `uncapped_spawn_still_gets_windows_job`, `wait_deadline_fires_on_hanging_child`
+- [x] exit 75: hub returns at once and releases the job instead of closing it, so the
+      background restore neither blocks the hub nor gets killed
 - [ ] reviewer pass, then PR to develop; deploy via `..\copy-to-common.ps1` is the
       operator's hand (running hub stays 2.0.5 until then)

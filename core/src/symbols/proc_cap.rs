@@ -28,8 +28,8 @@ use anyhow::Result;
 /// Spawn `cmd` with a per-process memory cap of `heap_cap` bytes (0 = no
 /// memory cap). Returns the child and the raw Job Object handle on Windows
 /// (0 elsewhere) — close it with [`close_job_handle`] once the child has
-/// exited and its output was consumed: kill-on-close then reaps any
-/// surviving tree member (MSBuild worker nodes, conhosts).
+/// exited: kill-on-close then reaps any surviving tree member (MSBuild
+/// worker nodes, conhosts).
 pub(crate) fn spawn_capped(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
     #[cfg(windows)]
     {
@@ -57,6 +57,24 @@ pub(crate) fn close_job_handle(raw: usize) {
     let _ = raw;
 }
 
+/// Close a Job Object handle WITHOUT killing its surviving processes: for a
+/// child that exits on purpose while its own background work continues.
+/// No-op for 0 and on non-Windows.
+pub(crate) fn release_job_handle(raw: usize) {
+    #[cfg(windows)]
+    if raw != 0 {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+
+        let job = HANDLE(raw as *mut core::ffi::c_void);
+        // Zeroed limits drop kill-on-close, the only way to disarm it.
+        if let Err(e) = set_job_limits(job, &JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default()) {
+            tracing::warn!("could not lift kill-on-close, background work is killed: {e}");
+        }
+    }
+    close_job_handle(raw);
+}
+
 /// Poll-wait `child` until it exits or `timeout_secs` elapse: the shared
 /// one-shot helper wait (C# index/find-refs, batch adapters). Returns the
 /// exit status, or `None` on deadline — the caller owns the kill decision.
@@ -79,6 +97,24 @@ pub(crate) fn wait_deadline(
 // ── Windows: Job Object ────────────────────────────────────────────────
 
 #[cfg(windows)]
+fn set_job_limits(
+    job: windows::Win32::Foundation::HANDLE,
+    info: &windows::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+) -> windows::core::Result<()> {
+    use windows::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(info) as u32,
+        )
+    }
+}
+
+#[cfg(windows)]
 fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -86,8 +122,7 @@ fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
 
@@ -116,13 +151,7 @@ fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
         if heap_cap > 0 {
             info.ProcessMemoryLimit = heap_cap as usize;
         }
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-        .context("SetInformationJobObject failed")?;
+        set_job_limits(job, &info).context("SetInformationJobObject failed")?;
         AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))
             .context("AssignProcessToJobObject failed")?;
         Ok((child, job.0 as usize))

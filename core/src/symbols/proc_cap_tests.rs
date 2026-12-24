@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serial_test::serial;
 
-use super::proc_cap::{close_job_handle, spawn_capped, wait_deadline};
+use super::proc_cap::{close_job_handle, release_job_handle, spawn_capped, wait_deadline};
 use crate::constants::{
     csharp_scip_concurrency, scip_cli_batch_heap_cap, scip_helper_concurrency,
     CSHARP_SCIP_CONCURRENCY_ENV, DEFAULT_SCIP_CLI_BATCH_HEAP_CAP, SCIP_CLI_BATCH_HEAP_CAP_ENV,
@@ -50,20 +50,7 @@ fn uncapped_spawn_still_gets_windows_job() {
 /// one-shot helper wait is what bounds a wedged helper run.
 #[test]
 fn wait_deadline_fires_on_hanging_child() {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/c", "ping", "-n", "30", "127.0.0.1"]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("sleep");
-        c.arg("30");
-        c
-    };
-
-    let (mut child, job) = spawn_capped(&mut cmd, 0).expect("spawn");
+    let (mut child, job) = spawn_capped(&mut hanging_command(), 0).expect("spawn");
     let status = wait_deadline(&mut child, 0).expect("wait");
     assert!(
         status.is_none(),
@@ -72,6 +59,24 @@ fn wait_deadline_fires_on_hanging_child() {
     let _ = child.kill();
     let _ = child.wait();
     close_job_handle(job);
+}
+
+#[cfg(windows)]
+#[test]
+fn closing_a_job_kills_its_processes_and_releasing_it_does_not() {
+    let (mut swept, job) = spawn_capped(&mut hanging_command(), 0).expect("spawn");
+    close_job_handle(job);
+    assert!(
+        wait_deadline(&mut swept, 10).expect("wait").is_some(),
+        "closing the job must kill the child"
+    );
+
+    let (mut released, job) = spawn_capped(&mut hanging_command(), 0).expect("spawn");
+    release_job_handle(job);
+    let status = wait_deadline(&mut released, 1).expect("wait");
+    let _ = released.kill();
+    let _ = released.wait();
+    assert!(status.is_none(), "a released child must keep running");
 }
 
 #[test]
@@ -123,8 +128,23 @@ fn spawn_capped_runs_a_healthy_process() {
 }
 
 #[test]
-fn close_job_handle_zero_is_a_noop() {
+fn job_handle_zero_is_a_noop() {
     close_job_handle(0);
+    release_job_handle(0);
+}
+
+#[cfg(windows)]
+fn hanging_command() -> Command {
+    let mut cmd = Command::new("ping");
+    cmd.args(["-n", "30", "127.0.0.1"]);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn hanging_command() -> Command {
+    let mut cmd = Command::new("sleep");
+    cmd.arg("30");
+    cmd
 }
 
 #[cfg(windows)]

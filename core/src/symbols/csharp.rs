@@ -338,6 +338,33 @@ pub(super) fn is_restore_pending(e: &anyhow::Error) -> bool {
     e.downcast_ref::<RestorePendingError>().is_some()
 }
 
+/// Kills whatever a finished helper left running and drains its output. The
+/// sweep comes first: a survivor holds the pipes open, and a reader only ends
+/// once the last holder is gone.
+fn sweep_helper_run(job: usize, readers: [Option<thread::JoinHandle<()>>; 2]) {
+    super::proc_cap::close_job_handle(job);
+    for reader in readers.into_iter().flatten() {
+        let _ = reader.join();
+    }
+}
+
+/// Ends a helper run that exited by itself. Restore-pending becomes its typed
+/// error (nothing was written, so nothing may be read or cached) and leaves the
+/// restore alive with its readers detached: it inherited the pipes, so joining
+/// them would block this caller for as long as the restore runs.
+fn settle_helper_run(
+    status: &std::process::ExitStatus,
+    job: usize,
+    readers: [Option<thread::JoinHandle<()>>; 2],
+) -> Result<()> {
+    if status.code() == Some(HELPER_RESTORE_PENDING_EXIT) {
+        super::proc_cap::release_job_handle(job);
+        return Err(anyhow::Error::new(RestorePendingError));
+    }
+    sweep_helper_run(job, readers);
+    Ok(())
+}
+
 /// Typed marker for the restore retry cap being exhausted: the previous
 /// index stays live and LMDB is untouched, so callers render a warning
 /// (stale-but-usable index), never a red error.
@@ -1273,14 +1300,7 @@ impl CSharpSymbolIndexer {
         let Some(status) = status else {
             let _ = child.kill();
             let _ = child.wait();
-            // The helper died mid-run: sweep its tree before anything else.
-            super::proc_cap::close_job_handle(job);
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
+            sweep_helper_run(job, [stderr_handle, stdout_handle]);
             anyhow::bail!(
                 "scip-csharp index timed out after {timeout_secs}s for {} — killed, no index \
                  written (raise {} to override)",
@@ -1289,21 +1309,7 @@ impl CSharpSymbolIndexer {
             );
         };
 
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = stdout_handle {
-            let _ = h.join();
-        }
-        // Helper reaped and pipes drained — kill-on-close sweeps whatever
-        // the run left behind (MSBuild worker nodes, their conhosts).
-        super::proc_cap::close_job_handle(job);
-
-        if status.code() == Some(HELPER_RESTORE_PENDING_EXIT) {
-            // The helper printed [RESTORE-PENDING] and wrote nothing: map to
-            // the typed outcome, never a generic failure (issue #225).
-            return Err(anyhow::Error::new(RestorePendingError));
-        }
+        settle_helper_run(&status, job, [stderr_handle, stdout_handle])?;
 
         if !status.success() {
             tracing::warn!(
@@ -1406,13 +1412,7 @@ impl CSharpSymbolIndexer {
         let Some(status) = status else {
             let _ = child.kill();
             let _ = child.wait();
-            super::proc_cap::close_job_handle(job);
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
+            sweep_helper_run(job, [stderr_handle, stdout_handle]);
             anyhow::bail!(
                 "scip-csharp find-refs timed out after {timeout_secs}s for '{symbol}' — \
                  killed (raise {} to override)",
@@ -1420,20 +1420,7 @@ impl CSharpSymbolIndexer {
             );
         };
 
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = stdout_handle {
-            let _ = h.join();
-        }
-        // Helper reaped and pipes drained — kill-on-close sweeps the tree.
-        super::proc_cap::close_job_handle(job);
-
-        if status.code() == Some(HELPER_RESTORE_PENDING_EXIT) {
-            // Typed restore-pending outcome: no output file exists to read
-            // and nothing may be cached from this run (issue #225).
-            return Err(anyhow::Error::new(RestorePendingError));
-        }
+        settle_helper_run(&status, job, [stderr_handle, stdout_handle])?;
 
         if !status.success() {
             tracing::warn!(
@@ -3205,6 +3192,26 @@ pub(super) mod tests {
     if std::env::var("CS_FAKE_HELPER_MODE").as_deref() == Ok("exit75") {
         std::process::exit(75);
     }
+    if std::env::var("CS_FAKE_HELPER_MODE").as_deref() == Ok("exit75-restoring") {
+        // The restore inherits stdout/stderr, as `dotnet restore` does.
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CS_FAKE_HELPER_MODE", "restore")
+            .spawn()
+            .unwrap();
+        std::process::exit(75);
+    }
+    if std::env::var("CS_FAKE_HELPER_MODE").as_deref() == Ok("restore") {
+        // Completes only once the test says so, i.e. after the hub returned.
+        let dir = std::path::PathBuf::from(std::env::var("CS_FAKE_RESTORE_DIR").unwrap());
+        for _ in 0..100 {
+            if dir.join("go").exists() {
+                std::fs::write(dir.join("done"), "").unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        return;
+    }
     if std::env::var("CS_FAKE_HELPER_MODE").as_deref() == Ok("pend-then-fail") {
         // First invocation pends (75), every later one fails generically (2):
         // drives a mid-retry non-pending failure through the real loop.
@@ -4021,6 +4028,50 @@ pub(super) mod tests {
             is_restore_pending(&err),
             "find-refs exit 75 must map to the typed outcome, got: {err:#}"
         );
+    }
+
+    /// The restore behind an exit 75 holds the helper's pipes and sits in its
+    /// job: the hub must neither wait for it nor kill it.
+    #[test]
+    #[serial_test::serial]
+    fn a_pending_restore_outlives_the_helper_run_without_blocking_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let helper = build_fake_csharp_helper(dir.path());
+        let indexer = CSharpSymbolIndexer::new();
+        let solution = dir.path().join("FakeSolution.sln");
+        let output = dir.path().join("out.json");
+
+        for entry in ["index", "find-refs"] {
+            let restore_dir = dir.path().join(entry);
+            std::fs::create_dir(&restore_dir).unwrap();
+            let _env = crate::testing::EnvRestore::set(&[
+                ("CS_FAKE_HELPER_MODE", "exit75-restoring"),
+                (
+                    "CS_FAKE_RESTORE_DIR",
+                    restore_dir.to_string_lossy().as_ref(),
+                ),
+            ]);
+            let err = match entry {
+                "index" => indexer
+                    .invoke_index_helper(&helper, &solution, &output, None)
+                    .unwrap_err(),
+                _ => indexer
+                    .invoke_find_refs_helper(&helper, &solution, "csharp Ns . V#V().")
+                    .unwrap_err(),
+            };
+            assert!(is_restore_pending(&err), "{entry}: {err:#}");
+
+            std::fs::write(restore_dir.join("go"), "").unwrap();
+            let done = restore_dir.join("done");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done.exists() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(
+                done.exists(),
+                "{entry}: the restore must still be running when the hub returns"
+            );
+        }
     }
 
     #[test]
