@@ -144,6 +144,123 @@ pub(crate) fn summarize_index_warnings(lines: &[String], cap: usize) -> Vec<Stri
     out
 }
 
+/// Wire prefix of the helper's degraded-restore lines (todo #377). Typed,
+/// deliberately not `[WARN]`: a dead private feed is environment state,
+/// not a symbol-index defect, and must not drive the caller-facing
+/// warning icon. The helper bounds the set (count line + ≤3 project
+/// lines + overflow); see `RestorePolicy.RestoreDegradedLines` in
+/// helpers/csharp.
+pub(crate) const RESTORE_DEGRADED_PREFIX: &str = "[RESTORE-DEGRADED] ";
+
+/// One project whose own `dotnet restore` failed while the helper still
+/// produced an index (name + first error line, from the helper's wire).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreDegradedProject {
+    pub name: String,
+    /// First error line of that project's restore; the helper sends a
+    /// placeholder when the restore printed none.
+    pub error: String,
+}
+
+/// Per-repo record of a degraded C# restore (todo #377): the projects
+/// whose individual `dotnet restore` failed while the helper still
+/// produced an index from the surviving assets. Persisted in
+/// `scip_meta[restore_degraded]` (write-or-clear, like the index
+/// warnings) and rendered by [`RestoreDegraded::hint`] on every
+/// surface. Environment state — never drives the ⚠ icon or the classify
+/// ladder.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RestoreDegraded {
+    /// Projects that failed their own restore.
+    pub failed: usize,
+    /// The bounded project list the helper sent (≤3 entries).
+    pub projects: Vec<RestoreDegradedProject>,
+    /// Failing projects beyond the helper's wire cap.
+    pub overflow: usize,
+}
+
+impl RestoreDegraded {
+    /// One-line agent-facing rendering, shared by every surface (status
+    /// clause, doctor Warn, routing note) so the three cannot drift.
+    /// Project names shorten to their file name — the count beside them
+    /// keeps the message honest even when two names collide.
+    pub fn hint(&self) -> String {
+        let mut names: Vec<String> = self
+            .projects
+            .iter()
+            .map(|p| {
+                p.name
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&p.name)
+                    .to_string()
+            })
+            .collect();
+        if self.overflow > 0 {
+            names.push(format!("+{} more", self.overflow));
+        }
+        let list = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", names.join(", "))
+        };
+        let failed = self.failed;
+        format!(
+            "{failed} project(s) failed their own restore{list} — C# index degraded; \
+             run 'dotnet restore' on the solution to fix"
+        )
+    }
+}
+
+/// Parse the helper's `[RESTORE-DEGRADED]` wire lines into a record.
+/// `None` on absent or unparseable lines — a record that fails to parse
+/// reads as clean, the same never-blocks-an-answer discipline as
+/// [`CSharpSymbolIndexer::index_warnings`].
+pub(crate) fn parse_restore_degraded(lines: &[String]) -> Option<RestoreDegraded> {
+    let stripped: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix(RESTORE_DEGRADED_PREFIX))
+        .collect();
+    // Count line: "N project(s) failed their own restore — …".
+    let failed: usize = stripped.first()?.split_whitespace().next()?.parse().ok()?;
+    let mut projects = Vec::new();
+    let mut overflow = 0usize;
+    for line in stripped.iter().skip(1) {
+        if let Some(rest) = line.strip_prefix('+') {
+            if let Ok(k) = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .parse::<usize>()
+            {
+                overflow = k;
+                continue;
+            }
+        }
+        if let Some((name, error)) = line.split_once(": ") {
+            projects.push(RestoreDegradedProject {
+                name: name.to_string(),
+                error: error.to_string(),
+            });
+        }
+    }
+    (failed > 0).then_some(RestoreDegraded {
+        failed,
+        projects,
+        overflow,
+    })
+}
+
+/// What one helper index run captured on stderr: caller-facing
+/// completeness warnings (persisted as index warnings, they drive the
+/// ⚠ icon) and the typed degraded-restore wire lines (never warnings —
+/// environment state, todo #377).
+#[derive(Debug)]
+struct HelperIndexOutput {
+    warnings: Vec<String>,
+    restore_degraded: Vec<String>,
+}
+
 /// The `refs_coverage` stamp for one rebuild. A run with index warnings may
 /// have resolved too few references, so its zero-reference symbols stay lazy.
 pub(crate) fn refs_coverage_for(precomputed: bool, clean: bool) -> &'static str {
@@ -248,6 +365,9 @@ const META_KEY_FORMAT: &str = crate::constants::SCIP_KEY_FORMAT_KEY;
 /// completeness warnings from the last rebuild (see
 /// [`summarize_index_warnings`]).
 const META_INDEX_WARNINGS: &str = crate::constants::SCIP_INDEX_WARNINGS_KEY;
+/// Key holding the JSON degraded-restore record from the last rebuild
+/// (todo #377) — see [`RestoreDegraded`].
+const META_RESTORE_DEGRADED: &str = crate::constants::SCIP_RESTORE_DEGRADED_KEY;
 const META_BUILDER_VERSION: &str = crate::constants::SCIP_INDEX_BUILDER_VERSION_KEY;
 const META_REFS_COVERAGE: &str = crate::constants::SCIP_REFS_COVERAGE_KEY;
 
@@ -977,6 +1097,7 @@ impl CSharpSymbolIndexer {
         meta_db: &Database<'static, Str, Str>,
         wtxn: &mut heed::RwTxn,
         index_warnings: &[String],
+        restore_degraded: Option<&RestoreDegraded>,
         refs_coverage: &str,
     ) -> Result<()> {
         meta_db.put(wtxn, META_REFS_COVERAGE, refs_coverage)?;
@@ -992,6 +1113,18 @@ impl CSharpSymbolIndexer {
         } else {
             let json = serde_json::to_string(&stored_warnings).unwrap_or_else(|_| "[]".to_string());
             meta_db.put(wtxn, META_INDEX_WARNINGS, json.as_str())?;
+        }
+        // Degraded-restore record (todo #377) — written or cleared on
+        // every rebuild exactly like the warnings above, so meta always
+        // describes the newest build. A zero-failed or unserializable
+        // record clears instead of persisting a nonsense hint.
+        let degraded_json = restore_degraded
+            .filter(|record| record.failed > 0)
+            .and_then(|record| serde_json::to_string(record).ok());
+        if let Some(json) = degraded_json {
+            meta_db.put(wtxn, META_RESTORE_DEGRADED, json.as_str())?;
+        } else {
+            meta_db.delete(wtxn, META_RESTORE_DEGRADED)?;
         }
         // Stamp the producing build: the rebuild gate treats an index from
         // another (or an unknown) build as stale, so a deployed binary
@@ -1222,8 +1355,10 @@ impl CSharpSymbolIndexer {
 
     /// Invoke `scip-csharp index` and stream stderr to tracing.
     ///
-    /// Returns the raw warning-severity stderr lines of the run — the input
-    /// to [`summarize_index_warnings`]. A helper that survives MSBuild
+    /// Returns the run's captured stderr signals ([`HelperIndexOutput`]):
+    /// the warning-severity lines (input to [`summarize_index_warnings`])
+    /// and the typed `[RESTORE-DEGRADED]` lines (input to
+    /// [`parse_restore_degraded`]). A helper that survives MSBuild
     /// project-load failures exits 0 with a syntactically valid but
     /// semantically partial index (definitions without cross-project
     /// references); those failures land HERE so the rebuild can persist them
@@ -1234,7 +1369,7 @@ impl CSharpSymbolIndexer {
         solution: &Path,
         output_path: &Path,
         project_filter: Option<&Path>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<HelperIndexOutput> {
         let solution_short = solution
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1268,14 +1403,23 @@ impl CSharpSymbolIndexer {
 
         let captured_warnings: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_restore_degraded: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_handle = child.stderr.take().map(|stderr| {
             let label = solution_short.clone();
             let sink = std::sync::Arc::clone(&captured_warnings);
+            let degraded_sink = std::sync::Arc::clone(&captured_restore_degraded);
             thread::spawn(move || {
                 drain_pipe_to_tracing(stderr, |line| {
                     if !line.is_empty() {
                         if is_helper_warning_line(line) {
                             sink.lock().map(|mut v| v.push(line.to_string())).ok();
+                        }
+                        if line.starts_with(RESTORE_DEGRADED_PREFIX) {
+                            degraded_sink
+                                .lock()
+                                .map(|mut v| v.push(line.to_string()))
+                                .ok();
                         }
                         emit_helper_stderr_line("scip-csharp", &label, line);
                     }
@@ -1322,11 +1466,18 @@ impl CSharpSymbolIndexer {
 
         // A poisoned lock still holds every line pushed before the panic —
         // recover rather than drop honesty signals on the floor.
-        let raw = match captured_warnings.lock() {
+        let warnings = match captured_warnings.lock() {
             Ok(mut v) => std::mem::take(&mut *v),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
         };
-        Ok(raw)
+        let restore_degraded = match captured_restore_degraded.lock() {
+            Ok(mut v) => std::mem::take(&mut *v),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        Ok(HelperIndexOutput {
+            warnings,
+            restore_degraded,
+        })
     }
 
     /// Invoke `scip-csharp find-refs` for a single symbol and return its
@@ -1851,7 +2002,7 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         // LMDB untouched: every LMDB write below sits after this loop.
         let mut attempts: u32 = 0;
         let mut marked_pending = false;
-        let raw_index_warnings = loop {
+        let helper_output = loop {
             // Per attempt: the slot must not be held through the backoff sleep.
             let attempt = helper_gate::global()
                 .acquire(HelperPurpose::Rebuild, repo_path)
@@ -1914,7 +2065,11 @@ impl SymbolIndexer for CSharpSymbolIndexer {
                 }
             }
         };
-        let index_warnings = summarize_index_warnings(&raw_index_warnings, INDEX_WARNINGS_CAP);
+        let index_warnings = summarize_index_warnings(&helper_output.warnings, INDEX_WARNINGS_CAP);
+        // The degraded-restore record (todo #377): per-run environment
+        // state from the helper's typed wire lines, persisted in the
+        // rebuild's meta txn below — never the [WARN] channel.
+        let restore_degraded = parse_restore_degraded(&helper_output.restore_degraded);
 
         // Parse the JSON output
         let index_data = std::fs::read(&output_path)
@@ -2391,7 +2546,13 @@ impl SymbolIndexer for CSharpSymbolIndexer {
         if let Some(sha) = super::current_git_head(repo_path) {
             meta_db.put(&mut wtxn, META_HEAD_SHA, sha.as_str())?;
         }
-        Self::write_rebuild_meta(&meta_db, &mut wtxn, &index_warnings, refs_coverage)?;
+        Self::write_rebuild_meta(
+            &meta_db,
+            &mut wtxn,
+            &index_warnings,
+            restore_degraded.as_ref(),
+            refs_coverage,
+        )?;
 
         wtxn.commit()?;
 
@@ -2583,6 +2744,23 @@ impl SymbolIndexer for CSharpSymbolIndexer {
             _ => return Vec::new(),
         };
         serde_json::from_str(json).unwrap_or_default()
+    }
+
+    /// Degraded-restore record from the last rebuild (todo #377): the
+    /// projects whose individual `dotnet restore` failed while the
+    /// helper still produced an index. Same read discipline as
+    /// [`index_warnings`] one method up: absent or unreadable metadata
+    /// reads as clean (`None`) and never blocks an answer.
+    fn restore_degraded(&self, db_path: &Path) -> Option<RestoreDegraded> {
+        let env = self.open_scip_env(db_path).ok()?;
+        let meta_db: Database<'static, Str, Str> =
+            open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)
+                .ok()
+                .flatten()?;
+        // Open the named DB before the read txn (the open commits its own).
+        let rtxn = env.read_txn().ok()?;
+        let json = meta_db.get(&rtxn, META_RESTORE_DEGRADED).ok().flatten()?;
+        serde_json::from_str(json).ok()
     }
 
     /// Which codesearch build produced this index — `None` when the stamp is
@@ -3287,6 +3465,12 @@ pub(super) mod tests {
         };
         if flavour == "2.1-warn" {
             eprintln!("[WARN] Workspace error: project Broken could not be loaded");
+        }
+        if flavour == "2.1-degraded" {
+            eprintln!("[WARN] Workspace error: project Broken could not be loaded");
+            eprintln!("[RESTORE-DEGRADED] 3 project(s) failed their own restore — C# index degraded; run 'dotnet restore' on the solution to fix");
+            eprintln!("[RESTORE-DEGRADED] Src/Broken.csproj: error NU1101: Unable to find package Dlw.Private.Feed");
+            eprintln!("[RESTORE-DEGRADED] +2 more project(s) failed restore");
         }
         let json = format!(
             r#"{{"metadata": {{"version": "{version}", "tool_info": "fake"}}, "documents": {docs}, "external_symbols": []{refs}}}"#
@@ -4163,6 +4347,55 @@ pub(super) mod tests {
         assert!(
             !indexer.restore_pending(&db),
             "the pending flag must be cleared when the retry loop gives up"
+        );
+    }
+
+    /// The degraded-restore wire (todo #377), producer side end to end: a
+    /// helper run that prints the typed `[RESTORE-DEGRADED]` lines still
+    /// succeeds, the record persists in scip_meta, and the typed lines
+    /// never leak into the index-warnings channel (the `[WARN]` line still
+    /// does) — the two stderr sinks stay separate.
+    #[test]
+    #[serial_test::serial]
+    fn rebuild_persists_the_degraded_restore_record_from_helper_stderr() {
+        use super::SymbolIndexer as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("db");
+        std::fs::write(dir.path().join("FakeSolution.sln"), "").unwrap();
+
+        let helper_dir = dir.path().join("helper");
+        std::fs::create_dir(&helper_dir).unwrap();
+        let helper = build_fake_csharp_helper(&helper_dir);
+        let _guard = crate::testing::EnvRestore::set(&[
+            (HELPER_ENV_VAR, helper.to_string_lossy().as_ref()),
+            ("CS_FAKE_INDEX", "2.1-degraded"),
+        ]);
+
+        let indexer = CSharpSymbolIndexer::new();
+        indexer
+            .rebuild(dir.path(), &db, RebuildScope::Full)
+            .expect("a degraded helper run still produces an index");
+
+        let record = indexer
+            .restore_degraded(&db)
+            .expect("the typed lines must persist as the record");
+        assert_eq!(record.failed, 3);
+        assert_eq!(record.projects.len(), 1);
+        assert_eq!(record.projects[0].name, "Src/Broken.csproj");
+        assert!(record.projects[0].error.contains("NU1101"));
+        assert_eq!(record.overflow, 2);
+
+        let warnings = indexer.index_warnings(&db);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Broken could not be loaded")),
+            "the [WARN] line must still reach the index warnings, got: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("RESTORE-DEGRADED")),
+            "the typed degraded lines must never become index warnings, got: {warnings:?}"
         );
     }
 

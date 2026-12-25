@@ -965,6 +965,15 @@ pub const SCIP_KEY_FORMAT_KEY: &str = "key_format";
 /// list out of a partially loaded solution may be missing callers.
 pub const SCIP_INDEX_WARNINGS_KEY: &str = "index_warnings";
 
+/// LMDB metadata key holding the JSON degraded-restore record from the
+/// last C# rebuild (todo #377): the projects whose individual
+/// `dotnet restore` failed while the helper still produced an index from
+/// surviving assets. Environment state — rendered as an agent-facing
+/// hint on status, doctor and scopeable answers, never as a ⚠/ladder
+/// state. Written-or-cleared on every rebuild, like
+/// [`SCIP_INDEX_WARNINGS_KEY`].
+pub const SCIP_RESTORE_DEGRADED_KEY: &str = "restore_degraded";
+
 /// LMDB metadata key stamping which index-builder generation produced the
 /// index (chunk file-meta cache and SCIP symbol meta alike).
 /// The rebuild gates treat an index whose stamp is absent or differs from

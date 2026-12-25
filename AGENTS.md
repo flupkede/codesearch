@@ -378,13 +378,13 @@ state, not a symbol-index defect; it must not drive the ⚠ icon). dup-385
 
 Fix (this branch) — a typed wire record, not the index_warnings channel:
 
-- [ ] helper: the fallback reporting emits bounded `[RESTORE-DEGRADED]`
+- [x] helper: the fallback reporting emits bounded `[RESTORE-DEGRADED]`
       lines (count line + ≤3 project lines + overflow) from a testable fn
-- [ ] hub capture: `invoke_index_helper` captures the typed lines, parses a
+- [x] hub capture: `invoke_index_helper` captures the typed lines, parses a
       `RestoreDegraded` record, persists it in `scip_meta[restore_degraded]`
       (write-or-clear, threaded like index_warnings)
-- [ ] status clause (no ⚠ icon, no ladder change) + doctor Warn check with
+- [x] status clause (no ⚠ icon, no ladder change) + doctor Warn check with
       the fix hint; one shared message fn renders the record everywhere
-- [ ] scopeable answers: `resolve_routing` reads the record per queried repo
+- [x] scopeable answers: `resolve_routing` reads the record per queried repo
       and attaches a once-per-process routing note (`as_routing_note`)
 - [ ] reviewer pass, then PR to develop; deploy stays the operator's hand

@@ -622,6 +622,15 @@ pub trait SymbolIndexer: Send + Sync {
         Vec::new()
     }
 
+    /// Per-repo degraded-restore record (todo #377): the projects whose
+    /// individual `dotnet restore` failed while the language helper still
+    /// produced an index. Environment state surfaced as a hint — never a
+    /// ⚠/ladder state. `None` is the default for adapters without a
+    /// restore concept.
+    fn restore_degraded(&self, _db_path: &Path) -> Option<csharp::RestoreDegraded> {
+        None
+    }
+
     /// True while this index's rebuild is waiting out a still-running NuGet
     /// restore (C# restore gate, issue #225). Callers attach one
     /// caller-facing warning to answers served from the previous index;

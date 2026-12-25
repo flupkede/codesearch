@@ -106,6 +106,10 @@ pub struct RepoStatusInfo {
     pub tool_call_count: u64,
     pub csharp_index: CSharpIndexStatus,
     pub csharp_error: Option<String>,
+    /// Rendered degraded-restore hint for the C# index (todo #377) —
+    /// environment state, so a hint on the row, never a ⚠/ladder state.
+    /// `None` until a rebuild records failing per-project restores.
+    pub restore_degraded: Option<String>,
     pub typescript_index: CSharpIndexStatus,
     /// Rust (rust-analyzer scip) index status — the on-demand backends read
     /// the trait's classify ladder (Stale/Degraded read as Partial: the ⚠
@@ -134,6 +138,7 @@ impl Default for RepoStatusInfo {
             tool_call_count: 0,
             csharp_index: CSharpIndexStatus::None,
             csharp_error: None,
+            restore_degraded: None,
             typescript_index: CSharpIndexStatus::None,
             rust_index: CSharpIndexStatus::None,
             python_index: CSharpIndexStatus::None,

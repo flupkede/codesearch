@@ -6858,6 +6858,38 @@ fn repo_statuses_lightweight_carries_partial_with_detail() {
     );
 }
 
+/// The degraded-restore record (todo #377) rides the /status row as a
+/// rendered hint — environment state beside the ladder fields, never a ⚠
+/// state. Pins the row computation: registry → applies_to → meta read →
+/// `hint()`.
+#[test]
+fn repo_statuses_lightweight_carries_the_degraded_restore_hint() {
+    let (_tmp, repo_path, bare) = state_with_repo("degradedrow");
+    std::fs::write(repo_path.join("FakeSolution.sln"), "").unwrap();
+    seed_scip_meta(
+        &repo_path.join(DB_DIR_NAME),
+        &[(
+            crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+            r#"{"failed":3,"projects":[{"name":"Src/Broken.csproj","error":"error NU1101"}],"overflow":2}"#,
+        )],
+    );
+
+    let statuses = bare.repo_statuses_lightweight();
+    let (_, info) = statuses
+        .iter()
+        .find(|(alias, _)| alias == "degradedrow")
+        .expect("degradedrow row");
+    let hint = info
+        .restore_degraded
+        .as_deref()
+        .expect("a seeded record must render as the row hint");
+    assert!(
+        hint.contains("3 project(s) failed their own restore (Broken.csproj, +2 more)"),
+        "got: {hint}"
+    );
+    assert!(hint.contains("dotnet restore"), "got: {hint}");
+}
+
 /// The on-demand (Rust/Python) classify ladder → wire-vocabulary mapping:
 /// Stale/Degraded read as Partial (the ⚠ is the "answers may lag" caution),
 /// RestorePending as Indexing, everything else as None.
@@ -10407,6 +10439,76 @@ async fn mcp_status_unknown_project_falls_through_to_routing() {
     assert!(
         !text.contains("not_indexed") && !text.contains("status snapshot"),
         "unknown alias must fall through to resolve_routing, not answer from the snapshot, got: {text}"
+    );
+}
+
+/// The degraded-restore note (todo #377) on a scopeable answer: a seeded
+/// record rides the first `find` as an advisory NOTE (alias → cfg.resolve →
+/// applies_to → meta read → routing warnings → the answer text), and the
+/// once-per-process discipline keeps it off later answers.
+#[tokio::test]
+async fn scopeable_answer_carries_the_degraded_restore_note_once() {
+    let (_tmp, repo_path, bare) = state_with_repo("degradednote");
+    std::fs::write(repo_path.join("FakeSolution.sln"), "").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    seed_scip_meta(
+        &db,
+        &[(
+            crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+            r#"{"failed":3,"projects":[{"name":"Src/Broken.csproj","error":"error NU1101"}],"overflow":2}"#,
+        )],
+    );
+    // Minimal store so resolve_routing's store resolution succeeds without
+    // a real index (same shape as the missing_db recreate step).
+    std::fs::write(db.join("metadata.json"), "{\"dimensions\":384}").unwrap();
+
+    let state = std::sync::Arc::new(bare);
+    let service = crate::mcp::CodesearchService::new_for_serve(state).unwrap();
+
+    let first = service
+        .find(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::FindRequest {
+                kind: Some("definition".to_string()),
+                symbol: "Nothing".to_string(),
+                definition_kind: None,
+                limit: Some(5),
+                project: Some("degradednote".to_string()),
+                group: None,
+                cwd: None,
+            },
+        ))
+        .await
+        .expect("find must not error");
+    let first_text = match first.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got: {other:?}"),
+    };
+    assert!(
+        first_text.contains("3 project(s) failed their own restore"),
+        "the first scopeable answer must carry the degraded note, got: {first_text}"
+    );
+
+    let second = service
+        .find(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::FindRequest {
+                kind: Some("definition".to_string()),
+                symbol: "Nothing".to_string(),
+                definition_kind: None,
+                limit: Some(5),
+                project: Some("degradednote".to_string()),
+                group: None,
+                cwd: None,
+            },
+        ))
+        .await
+        .expect("find must not error");
+    let second_text = match second.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got: {other:?}"),
+    };
+    assert!(
+        !second_text.contains("failed their own restore"),
+        "the note fires once per process, got: {second_text}"
     );
 }
 
