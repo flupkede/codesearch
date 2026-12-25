@@ -29,6 +29,17 @@ finalized in place with a date — no renaming/migration step needed.
 - **`scripts/publish-corpus.sh`**: generic corpus publisher — walks a git checkout and PUTs each
   file to the server's document endpoint via curl `@file` (rawfile body), skipping non-UTF-8
   files.
+- **Agent-facing hint for degraded C# restores (todo #377).** A dead private feed can fail each
+  project's own `dotnet restore` while the helper still produces an index from surviving
+  assets — and the agent working in the repo never learned: the helper's own policy forbids
+  `[WARN]` for environment state, so the failures vanished as `[INFO]` lines the hub drops. The
+  helper now emits bounded typed `[RESTORE-DEGRADED]` stderr lines (a count line, ≤3 project
+  lines with the first error, an overflow line); the hub captures them beside the index
+  warnings, parses a `RestoreDegraded` record and persists it in
+  `scip_meta[restore_degraded]` (write-or-clear on every rebuild). One shared rendering surfaces
+  it everywhere: a clause on the `status` message, a `doctor` Warn row, and a once-per-process
+  advisory note on scopeable answers — never a ⚠ icon, never a classify-ladder state, never a
+  store failure in `qualify_empty_result`.
 
 ### Fixed
 
