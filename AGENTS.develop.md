@@ -249,6 +249,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending** — degraded C# restores surface as an agent-facing hint (todo #377): the helper emits bounded typed `[RESTORE-DEGRADED]` stderr lines (count + ≤3 projects with their first error + overflow), the hub persists a `RestoreDegraded` record in `scip_meta[restore_degraded]` (write-or-clear per rebuild) and one shared rendering surfaces it on `status`, a `doctor` Warn row and a once-per-process advisory note on scopeable answers — environment state, never a ⚠ icon or ladder state.
+
 - **Pending** — C# helper tree-reaping: every scip-csharp spawn (index, find-refs, resident serve) runs in a kill-on-close Windows Job Object so MSBuild worker nodes left behind by a finished run are reaped at handle-close instead of idle-draining for minutes (19 runs on one busy worktree stacked ~1500 orphaned nodes ≈ 30 GB); restores use `-m:1 -nr:false`, the C# one-shot paths share the 900 s wall-clock budget, and helper descendants share one hidden console instead of a conhost each.
 
 - **Pending** — index progress counts files per completed batch embed instead of at read time: the live line no longer sits at 100% with the clock ticking while the last (slowest) batch is still embedding.

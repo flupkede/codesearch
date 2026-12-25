@@ -688,6 +688,24 @@ fn check_embedding_cache(db_path: &Path, model_name: &str) -> CheckResult {
 /// Returns `Err` only when `find_best_database` itself fails (e.g. permission
 /// denied on a directory). A missing database is a normal `DoctorReport` with
 /// one `Fail` result, not an `Err`.
+/// Degraded-restore record from the last C# rebuild (todo #377): a Warn,
+/// not a Fail — the index exists and answers, but the named projects'
+/// own `dotnet restore` failed, so their cross-project references may be
+/// missing. The message IS the shared hint, fix command included.
+/// `None` (no row at all) for repos without a C# index or without a
+/// record — a clean repo must not show a "restore OK" row either.
+fn check_csharp_restore_degraded(project_path: &Path, db_path: &Path) -> Option<CheckResult> {
+    use crate::symbols::SymbolIndexer as _;
+
+    let indexer = crate::symbols::csharp::CSharpSymbolIndexer::new();
+    if !indexer.applies_to(project_path) || !indexer.has_index(db_path) {
+        return None;
+    }
+    indexer
+        .restore_degraded(db_path)
+        .map(|record| CheckResult::warn("C# restore state", record.hint()))
+}
+
 pub fn diagnose(project_path: &Path) -> Result<DoctorReport> {
     // Find database (single call)
     let db_info = match find_best_database(Some(project_path))? {
@@ -725,6 +743,9 @@ pub fn diagnose(project_path: &Path) -> Result<DoctorReport> {
         check_git_root_placement(&db_path, &project_path),
         check_file_integrity(&db_path, &project_path),
     ];
+    // Degraded-restore record (todo #377): a Warn row only where a C#
+    // index carries the record — no row for clean repos.
+    results.extend(check_csharp_restore_degraded(&project_path, &db_path));
 
     // Checks that need VectorStore
     match &vector_store {
@@ -786,6 +807,9 @@ pub fn diagnose_with_store(project_path: &Path, store: &VectorStore) -> Result<D
         check_git_root_placement(&db_path, &project_path),
         check_file_integrity(&db_path, &project_path),
     ];
+    // Degraded-restore record (todo #377): a Warn row only where a C#
+    // index carries the record — no row for clean repos.
+    results.extend(check_csharp_restore_degraded(&project_path, &db_path));
 
     // Use the provided VectorStore (no double-open risk)
     results.push(check_chunk_integrity(store));
@@ -1007,6 +1031,61 @@ mod tests {
         create_file_meta_json(dir, model);
         create_lmdb_file(dir);
         create_fts_dir(dir);
+    }
+
+    /// The degraded-restore check (todo #377): a seeded record renders a
+    /// Warn carrying the shared hint (fix command included); a repo
+    /// without a C# index gets no row at all.
+    #[test]
+    fn doctor_csharp_restore_check_warns_from_seeded_record() {
+        let temp_dir = tempdir().unwrap();
+        let project_path = temp_dir.path();
+        std::fs::write(project_path.join("FakeSolution.sln"), "").unwrap();
+        let db_path = project_path.join(".codesearch.db");
+
+        // No index yet → no row (not even a Pass).
+        assert!(check_csharp_restore_degraded(project_path, &db_path).is_none());
+
+        // Seed exactly what rebuild stamps (timestamp + key format) plus a
+        // degraded-restore record.
+        let env = crate::symbols::get_shared_scip_env(&db_path).unwrap();
+        let meta = crate::lmdb_registry::open_named_db::<heed::types::Str, heed::types::Str>(
+            &env,
+            crate::constants::SCIP_META_DB_NAME,
+        )
+        .unwrap()
+        .unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        meta.put(&mut wtxn, crate::constants::SCIP_REBUILD_TIMESTAMP_KEY, "0")
+            .unwrap();
+        meta.put(
+            &mut wtxn,
+            crate::constants::SCIP_KEY_FORMAT_KEY,
+            crate::constants::SCIP_KEY_FORMAT,
+        )
+        .unwrap();
+        meta.put(
+            &mut wtxn,
+            crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+            r#"{"failed":2,"projects":[{"name":"A.csproj","error":"error NU1101"}],"overflow":0}"#,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let result = check_csharp_restore_degraded(project_path, &db_path).expect("row");
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(
+            result
+                .message
+                .contains("2 project(s) failed their own restore"),
+            "got: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("dotnet restore"),
+            "got: {}",
+            result.message
+        );
     }
 
     /// Mutates CODESEARCH_REPOS_CONFIG — `#[serial]` + the EnvRestore guard

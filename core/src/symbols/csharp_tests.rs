@@ -388,8 +388,14 @@ fn index_matches_builder_mirrors_the_rebuild_gate() {
         .unwrap()
         .unwrap();
         let mut wtxn = env.write_txn().unwrap();
-        super::csharp::CSharpSymbolIndexer::write_rebuild_meta(&meta_db, &mut wtxn, &[], coverage)
-            .expect("meta write must succeed");
+        super::csharp::CSharpSymbolIndexer::write_rebuild_meta(
+            &meta_db,
+            &mut wtxn,
+            &[],
+            None,
+            coverage,
+        )
+        .expect("meta write must succeed");
         wtxn.commit().unwrap();
         assert!(
             indexer.index_matches_builder(&db),
@@ -411,6 +417,7 @@ fn index_matches_builder_mirrors_the_rebuild_gate() {
         &meta_db,
         &mut wtxn,
         &[],
+        None,
         crate::constants::SCIP_REFS_COVERAGE_LAZY,
     )
     .expect("meta write must succeed");
@@ -463,6 +470,7 @@ fn rebuild_meta_write_stamps_version_and_writes_or_clears_warnings() {
         &meta_db,
         &mut wtxn,
         &[],
+        None,
         crate::constants::SCIP_REFS_COVERAGE_LAZY,
     )
     .expect("meta write must succeed");
@@ -492,6 +500,7 @@ fn rebuild_meta_write_stamps_version_and_writes_or_clears_warnings() {
         &meta_db,
         &mut wtxn,
         &["Broken.csproj: Msbuild failed when processing the file".to_string()],
+        None,
         crate::constants::SCIP_REFS_COVERAGE_LAZY,
     )
     .expect("meta write must succeed");
@@ -513,6 +522,184 @@ fn rebuild_meta_write_stamps_version_and_writes_or_clears_warnings() {
         "Broken.csproj: Msbuild failed when processing the file".to_string(),
         "a degraded rebuild's warnings must be persisted for the answer path"
     );
+}
+
+// ── Degraded-restore record (todo #377) ─────────────────────────────
+
+/// The helper's bounded wire lines parse into the record: count line,
+/// ≤3 project lines, overflow line; unrelated lines are ignored.
+#[test]
+fn parse_restore_degraded_reads_the_helper_wire() {
+    let lines = vec![
+        "[RESTORE-DEGRADED] 5 project(s) failed their own restore — C# index degraded; \
+         run 'dotnet restore' on the solution to fix"
+            .to_string(),
+        "[RESTORE-DEGRADED] Src/A.csproj: error NU1101: Unable to find package X".to_string(),
+        "[RESTORE-DEGRADED] Src/B.csproj: error NU1102".to_string(),
+        "[RESTORE-DEGRADED] C.csproj: no error detail captured".to_string(),
+        "[RESTORE-DEGRADED] +2 more project(s) failed restore".to_string(),
+        "[WARN] unrelated warning line".to_string(),
+    ];
+
+    let record = super::csharp::parse_restore_degraded(&lines).expect("record");
+
+    assert_eq!(record.failed, 5);
+    assert_eq!(record.projects.len(), 3);
+    assert_eq!(record.projects[0].name, "Src/A.csproj");
+    assert_eq!(
+        record.projects[0].error,
+        "error NU1101: Unable to find package X"
+    );
+    assert_eq!(record.projects[2].error, "no error detail captured");
+    assert_eq!(record.overflow, 2);
+}
+
+/// Absent, unprefixed, zero-count or unparseable lines read as clean —
+/// never as a bogus record that would hint at a healthy index.
+#[test]
+fn parse_restore_degraded_reads_clean_without_a_record() {
+    assert!(super::csharp::parse_restore_degraded(&[]).is_none());
+    assert!(super::csharp::parse_restore_degraded(&["[INFO] unrelated".to_string()]).is_none());
+    assert!(super::csharp::parse_restore_degraded(&[
+        "[RESTORE-DEGRADED] 0 project(s) failed their own restore — fine".to_string()
+    ])
+    .is_none());
+    assert!(super::csharp::parse_restore_degraded(&[
+        "[RESTORE-DEGRADED] x project(s) failed their own restore".to_string()
+    ])
+    .is_none());
+}
+
+/// The shared rendering every surface uses: file names only, overflow,
+/// and the fix command — one message, so status/doctor/routing cannot
+/// drift apart.
+#[test]
+fn restore_degraded_hint_renders_names_overflow_and_fix() {
+    let record = super::csharp::RestoreDegraded {
+        failed: 4,
+        projects: vec![
+            super::csharp::RestoreDegradedProject {
+                name: "src/Alpha/Alpha.csproj".to_string(),
+                error: "error NU1101".to_string(),
+            },
+            super::csharp::RestoreDegradedProject {
+                name: "Beta.csproj".to_string(),
+                error: String::new(),
+            },
+        ],
+        overflow: 2,
+    };
+
+    let hint = record.hint();
+    assert!(
+        hint.starts_with(
+            "4 project(s) failed their own restore (Alpha.csproj, Beta.csproj, +2 more)"
+        ),
+        "got: {hint}"
+    );
+    assert!(hint.contains("C# index degraded"), "got: {hint}");
+    assert!(
+        hint.contains("run 'dotnet restore' on the solution to fix"),
+        "got: {hint}"
+    );
+
+    // No projects listed → no empty parens.
+    let bare = super::csharp::RestoreDegraded {
+        failed: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        bare.hint(),
+        "1 project(s) failed their own restore — C# index degraded; \
+         run 'dotnet restore' on the solution to fix"
+    );
+}
+
+/// The record round-trips through scip_meta exactly like the index
+/// warnings: a degraded rebuild persists it, a clean rebuild clears it,
+/// and absent or corrupt metadata reads as clean (never blocks an
+/// answer).
+#[test]
+fn restore_degraded_meta_roundtrip_and_clean_absence() {
+    use super::SymbolIndexer as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("codesearch.db");
+
+    let csharp = super::csharp::CSharpSymbolIndexer::new();
+    assert!(
+        csharp.restore_degraded(&db_path).is_none(),
+        "absent meta must read as clean"
+    );
+
+    let record = super::csharp::RestoreDegraded {
+        failed: 2,
+        projects: vec![super::csharp::RestoreDegradedProject {
+            name: "A.csproj".to_string(),
+            error: "error NU1101".to_string(),
+        }],
+        overflow: 1,
+    };
+    let env = crate::symbols::get_shared_scip_env(&db_path).unwrap();
+    let meta_db = crate::lmdb_registry::open_named_db::<heed::types::Str, heed::types::Str>(
+        &env,
+        crate::constants::SCIP_META_DB_NAME,
+    )
+    .unwrap()
+    .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    super::csharp::CSharpSymbolIndexer::write_rebuild_meta(
+        &meta_db,
+        &mut wtxn,
+        &[],
+        Some(&record),
+        crate::constants::SCIP_REFS_COVERAGE_LAZY,
+    )
+    .expect("meta write must succeed");
+    wtxn.commit().unwrap();
+
+    assert_eq!(csharp.restore_degraded(&db_path), Some(record));
+
+    // A clean rebuild clears the record.
+    let mut wtxn = env.write_txn().unwrap();
+    super::csharp::CSharpSymbolIndexer::write_rebuild_meta(
+        &meta_db,
+        &mut wtxn,
+        &[],
+        None,
+        crate::constants::SCIP_REFS_COVERAGE_LAZY,
+    )
+    .expect("meta write must succeed");
+    wtxn.commit().unwrap();
+    assert!(
+        csharp.restore_degraded(&db_path).is_none(),
+        "a clean rebuild must clear the previous run's record"
+    );
+
+    // A zero-failed record persists nothing (its hint would be nonsense).
+    let mut wtxn = env.write_txn().unwrap();
+    super::csharp::CSharpSymbolIndexer::write_rebuild_meta(
+        &meta_db,
+        &mut wtxn,
+        &[],
+        Some(&super::csharp::RestoreDegraded::default()),
+        crate::constants::SCIP_REFS_COVERAGE_LAZY,
+    )
+    .expect("meta write must succeed");
+    wtxn.commit().unwrap();
+    assert!(csharp.restore_degraded(&db_path).is_none());
+
+    // Corrupt JSON reads as clean, never blocks an answer.
+    let mut wtxn = env.write_txn().unwrap();
+    meta_db
+        .put(
+            &mut wtxn,
+            crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+            "{not json",
+        )
+        .unwrap();
+    wtxn.commit().unwrap();
+    assert!(csharp.restore_degraded(&db_path).is_none());
 }
 
 // ── Simple-name extraction (fuzzy-lookup keys) ────────────────────────────

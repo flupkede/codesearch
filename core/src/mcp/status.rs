@@ -221,13 +221,11 @@ impl CodesearchService {
                 "registered; the status snapshot has not measured this repo yet",
             );
         };
-        let csharp = snap
-            .repos
-            .iter()
-            .find(|(a, _)| a == alias)
-            .map(|(_, r)| r.csharp_index);
+        let row = snap.repos.iter().find(|(a, _)| a == alias);
+        let csharp = row.map(|(_, r)| r.csharp_index);
+        let restore_degraded = row.and_then(|(_, r)| r.restore_degraded.as_deref());
         let (indexed, status, status_message) =
-            snapshot_status_fields(info, label, snap.age_secs(), csharp);
+            snapshot_status_fields(info, label, snap.age_secs(), csharp, restore_degraded);
         let (total_chunks, total_files, model, error_message) = (
             info.total_chunks,
             info.total_files,
@@ -702,11 +700,15 @@ impl CodesearchService {
 /// triple. Pure so the serve wiring above stays a thin lookup. `csharp` is
 /// the repo's C# symbol state from the same snapshot: a text-ready index
 /// whose symbols are partial/indexing must not read as a bare "ready".
+/// `restore_degraded` is the rendered degraded-restore hint (todo #377):
+/// environment state appended to the message so the agent learns the fix
+/// command wherever it reads status.
 fn snapshot_status_fields(
     info: &RepoInfo,
     label: super::status_snapshot::RepoStateLabel,
     age_secs: u64,
     csharp: Option<super::status_snapshot::CSharpIndexStatus>,
+    restore_degraded: Option<&str>,
 ) -> (bool, String, String) {
     let (indexed, status, mut message) = match label {
         super::status_snapshot::RepoStateLabel::NoIndex => (
@@ -762,6 +764,10 @@ fn snapshot_status_fields(
             _ => {}
         }
     }
+    if let Some(hint) = restore_degraded {
+        message.push_str("; ");
+        message.push_str(hint);
+    }
     if label != super::status_snapshot::RepoStateLabel::NoIndex
         && info.lock_status != LOCK_STATUS_AVAILABLE
     {
@@ -797,6 +803,7 @@ mod snapshot_status_tests {
             RepoStateLabel::NoIndex,
             4,
             None,
+            None,
         );
         assert!(!indexed);
         assert_eq!(status, "not_indexed");
@@ -809,6 +816,7 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_INDEXING, None),
             RepoStateLabel::Indexing,
             4,
+            None,
             None,
         );
         assert!(indexed);
@@ -824,6 +832,7 @@ mod snapshot_status_tests {
             RepoStateLabel::Idle,
             2,
             None,
+            None,
         );
         assert_eq!(status, "ready");
         assert!(msg.contains("ready for searching"));
@@ -832,6 +841,7 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_AVAILABLE, None),
             RepoStateLabel::Idle,
             2,
+            None,
             None,
         );
         assert!(msg.contains("recorded stats not yet written"));
@@ -844,10 +854,48 @@ mod snapshot_status_tests {
             RepoStateLabel::Idle,
             2,
             Some(crate::mcp::status_snapshot::CSharpIndexStatus::Partial),
+            None,
         );
         assert_eq!(status, "ready");
         assert!(msg.contains("C# symbol index partial"));
         assert!(msg.contains("find_impact warnings"));
+    }
+
+    #[test]
+    fn ready_status_appends_the_degraded_restore_hint() {
+        let (_, status, msg) = snapshot_status_fields(
+            &repo_info(137303, LOCK_STATUS_AVAILABLE, None),
+            RepoStateLabel::Idle,
+            2,
+            None,
+            Some(
+                "2 project(s) failed their own restore (A.csproj) — C# index degraded; \
+                 run 'dotnet restore' on the solution to fix",
+            ),
+        );
+        assert_eq!(status, "ready");
+        assert!(msg.starts_with("Index is ready"), "got: {msg}");
+        assert!(
+            msg.contains("2 project(s) failed their own restore"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("dotnet restore"), "got: {msg}");
+    }
+
+    #[test]
+    fn degraded_restore_hint_also_rides_a_partial_row() {
+        let (_, _, msg) = snapshot_status_fields(
+            &repo_info(137303, LOCK_STATUS_AVAILABLE, None),
+            RepoStateLabel::Idle,
+            2,
+            Some(crate::mcp::status_snapshot::CSharpIndexStatus::Partial),
+            Some("1 project(s) failed their own restore (B.csproj) — C# index degraded"),
+        );
+        assert!(msg.contains("C# symbol index partial"), "got: {msg}");
+        assert!(
+            msg.contains("1 project(s) failed their own restore"),
+            "got: {msg}"
+        );
     }
 
     #[test]
@@ -856,6 +904,7 @@ mod snapshot_status_tests {
             &repo_info(0, LOCK_STATUS_AVAILABLE, Some("env failed".to_string())),
             RepoStateLabel::Error,
             2,
+            None,
             None,
         );
         assert_eq!(status, "error");

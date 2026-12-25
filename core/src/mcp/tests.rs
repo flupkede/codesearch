@@ -4252,6 +4252,32 @@ fn test_root_mismatch_warns_only_on_different_project() {
     assert_eq!(super::root_mismatch_in(&[], &cfg, "wt"), None);
 }
 
+/// The degraded-restore note (todo #377): advisory NOTE prefix, once per
+/// alias per process, and an alias that had no record yet can still fire
+/// later.
+#[test]
+fn restore_degraded_note_emits_once_per_alias_as_advisory() {
+    let mut noted = std::collections::HashSet::new();
+    let record = crate::symbols::csharp::RestoreDegraded {
+        failed: 2,
+        ..Default::default()
+    };
+
+    assert!(super::restore_degraded_note("repo", None, &mut noted).is_none());
+    let note = super::restore_degraded_note("repo", Some(record.clone()), &mut noted)
+        .expect("record must produce a note");
+    assert!(note.starts_with("NOTE: "), "got: {note}");
+    assert!(note.contains("C# index degraded"), "got: {note}");
+    assert!(
+        super::restore_degraded_note("repo", Some(record.clone()), &mut noted).is_none(),
+        "once per alias per process"
+    );
+    assert!(
+        super::restore_degraded_note("repo2", Some(record), &mut noted).is_some(),
+        "another alias still gets its note"
+    );
+}
+
 #[test]
 fn test_indexing_refresh_warning_names_only_busy_repos() {
     let busy = ["wt2"];

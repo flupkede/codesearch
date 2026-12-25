@@ -196,6 +196,46 @@ public class RestorePolicyTests : IDisposable
     }
 
     /// <summary>
+    /// The [RESTORE-DEGRADED] wire lines the hub persists as a per-repo
+    /// degraded-restore record: bounded (count line + ≤3 project lines +
+    /// overflow), every line prefixed, the fix command on the count line.
+    /// </summary>
+    [Fact]
+    public void RestoreDegradedLinesAreBoundedAndPrefixed()
+    {
+        var failures = Enumerable.Range(1, 5)
+            .Select(i => ($"P{i}", $"error NU110{i}"))
+            .ToList();
+
+        var lines = RestorePolicy.RestoreDegradedLines(failures);
+
+        Assert.Equal(5, lines.Count); // count + 3 projects + overflow
+        Assert.StartsWith("[RESTORE-DEGRADED] ", lines[0]);
+        Assert.Contains("5 project(s) failed their own restore", lines[0]);
+        Assert.Contains("dotnet restore", lines[0]);
+        Assert.Equal("[RESTORE-DEGRADED] P1: error NU1101", lines[1]);
+        Assert.Equal("[RESTORE-DEGRADED] P3: error NU1103", lines[3]);
+        Assert.Contains("+2 more project(s) failed restore", lines[4]);
+        Assert.DoesNotContain("P4: ", lines[^1]);
+    }
+
+    [Fact]
+    public void RestoreDegradedLinesEmptyWithoutFailures()
+    {
+        Assert.Empty(RestorePolicy.RestoreDegradedLines(
+            new List<(string, string)>()));
+    }
+
+    [Fact]
+    public void RestoreDegradedLinesPlaceholderWithoutErrorDetail()
+    {
+        var lines = RestorePolicy.RestoreDegradedLines(new[] { ("Solo", "") });
+
+        Assert.Equal(2, lines.Count);
+        Assert.Equal("[RESTORE-DEGRADED] Solo: no error detail captured", lines[1]);
+    }
+
+    /// <summary>
     /// The skip-guard must hit exactly the dead netcoreapp line: a legacy
     /// 2.2 project design-time-loads into a CS0518 cascade on a modern SDK
     /// (tool-side gap, not code health), while netstandard libraries and the

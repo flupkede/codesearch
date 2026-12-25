@@ -1560,6 +1560,45 @@ impl CodesearchService {
             }
         }
 
+        // Degraded-restore record (todo #377): the agent working in a repo
+        // whose private feed died must learn the C# index is degraded and
+        // how to fix it — once per hub process per queried project, as an
+        // advisory NOTE (environment state must not read as a store
+        // failure in `qualify_empty_result`). Roots come from the config:
+        // `alias_roots` covers only group fan-out, and the single-project
+        // path never fills it.
+        if let Some(ref serve_state) = self.serve_state {
+            let cfg = serve_state.config_snapshot();
+            if let Some(indexer) = self.symbol_registry.get(crate::constants::LANG_CSHARP) {
+                let aliases = project_alias
+                    .as_deref()
+                    .into_iter()
+                    .chain(store_aliases.iter().flatten().map(|s| s.as_str()));
+                if let Ok(mut noted) = RESTORE_DEGRADED_NOTED.get_or_init(Default::default).lock() {
+                    for alias in aliases {
+                        // Cost guard: a noted alias skips the LMDB read.
+                        if noted.contains(alias) {
+                            continue;
+                        }
+                        let Some(root) = cfg.resolve(alias) else {
+                            continue;
+                        };
+                        if !indexer.applies_to(&root) {
+                            continue;
+                        }
+                        let db_path = root.join(crate::constants::DB_DIR_NAME);
+                        if let Some(note) = restore_degraded_note(
+                            alias,
+                            indexer.restore_degraded(&db_path),
+                            &mut noted,
+                        ) {
+                            routing_warnings.push(note);
+                        }
+                    }
+                }
+            }
+        }
+
         // Record tool call for serve dashboard tracking.
         // Skip recording for unscoped multi-store fan-out (allow_unscoped=true means
         // get_chunk or status — get_chunk will record after candidate detection,
@@ -2489,6 +2528,31 @@ fn indexing_refresh_warning(
             indexing.join("', '")
         ))
     })
+}
+
+/// Aliases that already carried their degraded-restore note this hub
+/// process (todo #377) — the record is per-repo environment state, and a
+/// note on every answer would train agents to skip warnings.
+static RESTORE_DEGRADED_NOTED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+/// Decision core of the degraded-restore note (todo #377): render the
+/// shared hint once per alias per hub process, wrapped as an advisory
+/// routing note. Pure so the once-only discipline is testable without a
+/// hub. A `None` record leaves the alias unnoted, so a record appearing
+/// on a later rebuild can still fire.
+fn restore_degraded_note(
+    alias: &str,
+    record: Option<crate::symbols::csharp::RestoreDegraded>,
+    noted: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    let record = record?;
+    if noted.contains(alias) {
+        return None;
+    }
+    noted.insert(alias.to_string());
+    Some(as_routing_note(record.hint()))
 }
 
 /// Normalized comparison key for a project path: separators unified via the

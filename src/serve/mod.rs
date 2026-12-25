@@ -5576,6 +5576,15 @@ impl ServeState {
             let rust_index = on_demand_status(LANG_RUST);
             let python_index = on_demand_status(LANG_PYTHON);
 
+            // Degraded-restore record (todo #377): environment state, so a
+            // hint on the row — never the ⚠ ladder. Same shared-env LMDB
+            // read as the classify ladders above; absent reads as None.
+            let restore_degraded_hint = registry
+                .get(LANG_CSHARP)
+                .filter(|i| i.applies_to(path))
+                .and_then(|i| i.restore_degraded(&db_path))
+                .map(|record| record.hint());
+
             // Only TEXT-indexing flows light the general label. A queued or
             // running symbol rebuild (phase-2 pre-mark, watcher SCIP pass)
             // shows in the C#/TS columns only — a pure SCIP pass never made
@@ -5611,6 +5620,7 @@ impl ServeState {
                     tool_call_count,
                     csharp_index,
                     csharp_error,
+                    restore_degraded: restore_degraded_hint,
                     typescript_index,
                     rust_index,
                     python_index,
