@@ -648,16 +648,16 @@ public static class Program
                 // INFO, never WARN — even when nothing recovered: a restore
                 // failure (a dead private feed, for one) is environment
                 // state, not a symbol-index defect, and must not drive the
-                // caller-facing warning icon. The cause rides in serve.log;
-                // per-project failures are reported below either way.
+                // caller-facing warning icon. The typed [RESTORE-DEGRADED]
+                // lines below persist a per-repo degraded-restore record in
+                // the hub (todo #377) without touching the [WARN] channel.
                 Console.Error.WriteLine(
                     "[INFO] " + header +
                     $" {fallback.Count} project(s) failed their own restore; continuing with a degraded index.");
-                foreach (var failure in fallback)
+                foreach (var line in RestorePolicy.RestoreDegradedLines(
+                             fallback.Select(f => (f.ProjectName, f.FirstError)).ToList()))
                 {
-                    Console.Error.WriteLine(
-                        $"[INFO] {failure.ProjectName}: restore failed — indexed from existing " +
-                        $"assets; its compile diagnostics are restore-caused. {failure.FirstError}");
+                    Console.Error.WriteLine(line);
                 }
             }
             return fallback;

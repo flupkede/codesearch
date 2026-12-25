@@ -217,6 +217,44 @@ internal static class RestorePolicy
             : " Restore output: " + string.Join(" | ", errors);
     }
 
+    /// <summary>Bounded wire cap: project lines emitted before the overflow line.</summary>
+    public const int MaxDegradedRestoreProjects = 3;
+
+    /// <summary>
+    /// Bounded [RESTORE-DEGRADED] wire lines for a per-project restore
+    /// fallback that left projects unrestored: one count line carrying the
+    /// fix command, up to <see cref="MaxDegradedRestoreProjects"/> project
+    /// lines, one overflow line. The hub captures these into a per-repo
+    /// degraded-restore record (todo #377) — a typed prefix, never [WARN]:
+    /// a dead private feed is environment state, not a symbol-index defect,
+    /// and must not drive the caller-facing warning icon.
+    /// </summary>
+    public static IReadOnlyList<string> RestoreDegradedLines(
+        IReadOnlyList<(string ProjectName, string FirstError)> failures)
+    {
+        if (failures.Count == 0)
+        {
+            return [];
+        }
+        var lines = new List<string>
+        {
+            $"[RESTORE-DEGRADED] {failures.Count} project(s) failed their own restore — C# index degraded; " +
+            "run 'dotnet restore' on the solution to fix",
+        };
+        foreach (var (projectName, firstError) in failures.Take(MaxDegradedRestoreProjects))
+        {
+            lines.Add(
+                $"[RESTORE-DEGRADED] {projectName}: " +
+                (string.IsNullOrWhiteSpace(firstError) ? "no error detail captured" : firstError));
+        }
+        if (failures.Count > MaxDegradedRestoreProjects)
+        {
+            lines.Add(
+                $"[RESTORE-DEGRADED] +{failures.Count - MaxDegradedRestoreProjects} more project(s) failed restore");
+        }
+        return lines;
+    }
+
     /// <summary>
     /// Restore wait timeout in seconds: <c>CODESEARCH_RESTORE_TIMEOUT_SECS</c>
     /// when set to a positive integer, otherwise 300. Unparseable values fall
