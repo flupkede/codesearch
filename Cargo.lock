@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "codesearch"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
