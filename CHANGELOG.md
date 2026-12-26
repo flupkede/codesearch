@@ -53,6 +53,15 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Fixed
 
+- **A timed-out LMDB compaction no longer hangs its caller's runtime.** `compact_bounded`
+  dropped the compact task's `JoinHandle` on timeout, detaching the still-running copy; the
+  `#[tokio::test]` runtime drop joins in-flight blocking tasks, so a wedged copy hung
+  `test-windows` for 56 min until job cancel. `CompactBounded::TimedOut` now carries the
+  handle (polled by `&mut`, so the timeout leaves it in hand): both production `TimedOut`
+  arms log the abandoned run's eventual outcome — making the promised "retry once the
+  holder drops" observable in the serve log — and the bounded-compact test drains the
+  leaked run under a 60 s bound on a dedicated runtime whose `shutdown_timeout` leaks a
+  wedged copy's thread, so the failure names the error and the process still exits.
 - **C# helper runs no longer leave MSBuild worker nodes behind.** Every `scip-csharp` spawn
   (index, find-refs, resident serve) now runs in a Windows Job Object with
   `KILL_ON_JOB_CLOSE`, and the hub closes the handle once the child is reaped
