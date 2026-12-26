@@ -11575,8 +11575,27 @@ async fn compact_repo_end_to_end_compacts_a_small_env() {
 /// The bounded compact wrapper must surface all three outcomes (todo #334):
 /// Done on a real compaction, TimedOut when the bound elapses, Failed when
 /// the target has no compactable data.mdb.
+///
+/// The arms run in a re-executed child process (env guard below): the leaked
+/// zero-bound compact contends with the suite's parallel tests for heed's
+/// process-global env lock — on CI it wedged behind that lock 60+ s while
+/// other tests opened envs. In the child no other test exists, so the
+/// compact never overlaps the parallel suite.
+const COMPACT_ARMS_CHILD_ENV: &str = "CODESEARCH_TEST_COMPACT_ARMS_CHILD";
+
 #[test]
 fn compact_bounded_reports_done_timedout_and_failed_arms() {
+    if std::env::var_os(COMPACT_ARMS_CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("serve::tests::compact_bounded_reports_done_timedout_and_failed_arms")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(COMPACT_ARMS_CHILD_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "compact arms child failed: {status}");
+        return;
+    }
     let state = ServeState::new(ReposConfig::default(), None);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
