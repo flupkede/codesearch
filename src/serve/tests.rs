@@ -11575,68 +11575,91 @@ async fn compact_repo_end_to_end_compacts_a_small_env() {
 /// The bounded compact wrapper must surface all three outcomes (todo #334):
 /// Done on a real compaction, TimedOut when the bound elapses, Failed when
 /// the target has no compactable data.mdb.
-#[tokio::test]
-async fn compact_bounded_reports_done_timedout_and_failed_arms() {
+#[test]
+fn compact_bounded_reports_done_timedout_and_failed_arms() {
     let state = ServeState::new(ReposConfig::default(), None);
-
-    // Failed: no data.mdb at all (metadata read fails first).
-    let empty = tempfile::tempdir().unwrap();
-    match state
-        .compact_bounded(
-            empty.path().to_path_buf(),
-            std::time::Duration::from_secs(30),
-        )
-        .await
-    {
-        CompactBounded::Failed(_) => {}
-        other => panic!("missing data.mdb must surface as Failed, got {other:?}"),
-    }
-
-    // Done: a real (tiny) env compacts cleanly after its holder drops.
-    // ~12 MB of entries: enough that the compact takes real milliseconds, so
-    // the zero-bound arm below cannot be outrun by the blocking thread.
-    let tmp = tempfile::tempdir().unwrap();
-    let db_dir = tmp.path().join("db");
-    std::fs::create_dir_all(&db_dir).unwrap();
-    let mut opts = heed::EnvOpenOptions::new();
-    opts.map_size(256 * 1024 * 1024).max_dbs(4);
-    unsafe { opts.flags(codesearch_core::lmdb_registry::BASE_ENV_FLAGS) };
-    // SAFETY: test-local single-owner env on a fresh temp dir.
-    let held = unsafe {
-        codesearch_core::lmdb_registry::TrackedEnv::open(&opts, &db_dir, "compact bounded test")
-    }
-    .unwrap();
-    {
-        let db = codesearch_core::lmdb_registry::create_named_db::<
-            heed::types::Str,
-            heed::types::Str,
-        >(&held, "chunks")
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap();
-        let mut txn = held.write_txn().unwrap();
-        let value = "x".repeat(4096);
-        for i in 0..3000 {
-            db.put(&mut txn, format!("key{i:06}").as_str(), value.as_str())
-                .unwrap();
+    // A leaked compact must fail the test, not hang the process: a panic
+    // inside block_on — or the plain Runtime::drop that #[tokio::test]
+    // uses — joins in-flight blocking tasks, and a wedged copy hung
+    // test-windows 56 min until job cancel. The wedged outcome leaves
+    // block_on as an Err and is raised only after shutdown_timeout has
+    // leaked the stuck thread.
+    let wedged: Result<(), String> = rt.block_on(async {
+        // Failed: no data.mdb at all (metadata read fails first).
+        let empty = tempfile::tempdir().unwrap();
+        match state
+            .compact_bounded(
+                empty.path().to_path_buf(),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        {
+            CompactBounded::Failed(_) => {}
+            other => panic!("missing data.mdb must surface as Failed, got {other:?}"),
         }
-        txn.commit().unwrap();
-    }
-    drop(held);
-    match state
-        .compact_bounded(db_dir.clone(), std::time::Duration::from_secs(30))
-        .await
-    {
-        CompactBounded::Done(outcome) => assert!(outcome.freed_bytes() > 0),
-        other => panic!("a real compaction must be Done, got {other:?}"),
-    }
 
-    // TimedOut: a zero bound elapses before spawn_blocking can finish.
-    match state
-        .compact_bounded(db_dir, std::time::Duration::ZERO)
-        .await
-    {
-        CompactBounded::TimedOut(secs) => assert_eq!(secs, 0),
-        other => panic!("a zero bound must surface as TimedOut, got {other:?}"),
-    }
+        // Done: a real (tiny) env compacts cleanly after its holder drops.
+        // ~12 MB of entries: enough that the compact takes real milliseconds, so
+        // the zero-bound arm below cannot be outrun by the blocking thread.
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(256 * 1024 * 1024).max_dbs(4);
+        unsafe { opts.flags(codesearch_core::lmdb_registry::BASE_ENV_FLAGS) };
+        // SAFETY: test-local single-owner env on a fresh temp dir.
+        let held = unsafe {
+            codesearch_core::lmdb_registry::TrackedEnv::open(&opts, &db_dir, "compact bounded test")
+        }
+        .unwrap();
+        {
+            let db = codesearch_core::lmdb_registry::create_named_db::<
+                heed::types::Str,
+                heed::types::Str,
+            >(&held, "chunks")
+            .unwrap();
+            let mut txn = held.write_txn().unwrap();
+            let value = "x".repeat(4096);
+            for i in 0..3000 {
+                db.put(&mut txn, format!("key{i:06}").as_str(), value.as_str())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        drop(held);
+        match state
+            .compact_bounded(db_dir.clone(), std::time::Duration::from_secs(30))
+            .await
+        {
+            CompactBounded::Done(outcome) => assert!(outcome.freed_bytes() > 0),
+            other => return Err(format!("a real compaction must be Done, got {other:?}")),
+        }
+
+        // TimedOut: a zero bound elapses before spawn_blocking can finish.
+        match state
+            .compact_bounded(db_dir, std::time::Duration::ZERO)
+            .await
+        {
+            CompactBounded::TimedOut { secs, task } => {
+                assert_eq!(secs, 0);
+                match tokio::time::timeout(std::time::Duration::from_secs(60), task).await {
+                    Ok(Ok(Ok(_))) => Ok(()),
+                    Ok(Ok(Err(e))) => Err(format!("leaked compact failed: {e:#}")),
+                    Ok(Err(join)) => Err(format!("leaked compact task panicked: {join}")),
+                    Err(_) => {
+                        Err("leaked compact still running after 60s — wedged copy".to_string())
+                    }
+                }
+            }
+            other => panic!("a zero bound must surface as TimedOut, got {other:?}"),
+        }
+    });
+    rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    wedged.unwrap();
 }
 
 /// POST /shutdown must cancel the serve-wide token — the exact TUI `q` /
