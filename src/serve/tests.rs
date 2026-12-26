@@ -1170,6 +1170,20 @@ pub(crate) fn state_with_repo(alias: &str) -> (tempfile::TempDir, std::path::Pat
     (tmp, repo_path, state)
 }
 
+/// `reaper_sweep` persists the last-use sidecar to codesearch_home(); a test
+/// state must never write the operator's real `~/.codesearch` — a suite run
+/// wiped the operator's access_times.json this way and the next serve boot
+/// warmed nothing. Isolate the home before any sweep call; callers must be
+/// `#[serial]` (the EnvRestore contract: env mutation races every reader).
+fn isolated_codesearch_home() -> (tempfile::TempDir, crate::testing::EnvRestore) {
+    let tmp = tempfile::tempdir().unwrap();
+    let guard = crate::testing::EnvRestore::set(&[(
+        codesearch_core::constants::CODESEARCH_HOME_ENV,
+        tmp.path().to_str().expect("tempdir path is utf-8"),
+    )]);
+    (tmp, guard)
+}
+
 #[tokio::test]
 async fn missing_db_not_cached_as_conflicted() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5079,7 +5093,9 @@ async fn warmup_retries_a_stale_cached_conflict() {
 /// the 2026-12-08 worktree-cleanup pattern: the wt dir stayed undeletable
 /// until the 30-minute idle eviction or a lucky query.
 #[tokio::test]
+#[serial]
 async fn reaper_drains_a_repo_removed_from_the_config_file() {
+    let (_home, _home_guard) = isolated_codesearch_home();
     let (tmp, repo_path, state) = state_with_repo("reaprm");
     let state = Arc::new(state);
     let db_path = repo_path.join(DB_DIR_NAME);
@@ -5139,7 +5155,9 @@ async fn reaper_drains_a_repo_removed_from_the_config_file() {
 /// idle eviction. The reconcile drains ANY open entry the config no longer
 /// registers, however it got there.
 #[tokio::test]
+#[serial]
 async fn reaper_reconciles_open_entries_absent_from_the_config() {
+    let (_home, _home_guard) = isolated_codesearch_home();
     let (tmp, repo_path, state) = state_with_repo("ghostrec");
     let state = Arc::new(state);
     let db_path = repo_path.join(DB_DIR_NAME);
@@ -10441,7 +10459,9 @@ async fn mcp_status_single_project_answers_from_snapshot_without_opening() {
 }
 
 #[tokio::test]
+#[serial]
 async fn reaper_sweep_runs_the_unload_and_persist_wiring_on_an_empty_pool() {
+    let (_home, _home_guard) = isolated_codesearch_home();
     let (_tmp, _repo_path, bare) = state_with_repo("reapersweep");
     let state = Arc::new(bare);
     // Wiring smoke for the reaper's sweep: it reaches the pool's unload

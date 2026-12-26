@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 
 namespace ScipCsharp;
 
@@ -77,6 +78,24 @@ public static class SkippedFrameworks
     }
 }
 
+/// <summary>
+/// A project whose own restore failed (or was never reached) during the
+/// restore chain. With usable existing assets it is still indexed — its
+/// compilation diagnostics are restore-caused ([INFO], never driving the
+/// warning icon); without assets it is excluded from the load entirely and
+/// surfaces through <see cref="RestorePolicy.NotIndexedWarning"/>.
+/// <see cref="Attempted"/> is false only when the chain never reached the
+/// project (another restore still running, budget exhausted before its turn).
+/// <see cref="ErrorCode"/> is the first MSB/NuGet/SDK code in the project's
+/// own restore output, when there is one.
+/// </summary>
+internal sealed record ProjectRestoreFailure(
+    string ProjectName,
+    string RelativePath,
+    string FirstError,
+    bool Attempted,
+    string? ErrorCode);
+
 internal static class RestorePolicy
 {
     /// <summary>Env override for the restore kill timeout, in seconds.</summary>
@@ -85,17 +104,27 @@ internal static class RestorePolicy
     private const int DefaultRestoreTimeoutSeconds = 300;
 
     /// <summary>
-    /// True when at least one project lacks <c>obj/project.assets.json</c>, has
-    /// one older than its .csproj, has one older than ANY restore input
-    /// (<see cref="RestoreInputs"/>) found walking up from the project dir to
-    /// the solution dir and the repo root, or has an <c>obj/project.nuget.cache</c>
-    /// recording its last restore as failed. False means every project has
-    /// fresh assets and restore can be skipped entirely — the steady state of
-    /// an actively developed repo.
+    /// True when at least one project needs a restore — see
+    /// <see cref="ProjectsNeedingRestore"/> for what "needs" means.
     /// </summary>
-    public static bool NeedsRestore(IEnumerable<string> projectRelativePaths, string solutionDir)
+    public static bool NeedsRestore(IEnumerable<string> projectRelativePaths, string solutionDir) =>
+        ProjectsNeedingRestore(projectRelativePaths, solutionDir).Count > 0;
+
+    /// <summary>
+    /// The projects that need a restore, in the order given (solution
+    /// order): a project needs one when it lacks
+    /// <c>obj/project.assets.json</c>, has one older than its .csproj, has
+    /// one older than ANY restore input (<see cref="RestoreInputs"/>) found
+    /// walking up from the project dir to the solution dir and the repo
+    /// root, or has an <c>obj/project.nuget.cache</c> recording its last
+    /// restore as failed. An empty result means every project has fresh
+    /// assets and restore can be skipped entirely — the steady state of an
+    /// actively developed repo.
+    /// </summary>
+    public static List<string> ProjectsNeedingRestore(IEnumerable<string> projectRelativePaths, string solutionDir)
     {
         var walkRoot = FindWalkRoot(solutionDir);
+        var needing = new List<string>();
         foreach (var relative in projectRelativePaths)
         {
             var projectPath = ResolveProjectPath(solutionDir, relative);
@@ -103,23 +132,18 @@ internal static class RestorePolicy
             var assetsPath = Path.Combine(projectDir, "obj", "project.assets.json");
             if (!File.Exists(assetsPath))
             {
-                return true;
+                needing.Add(relative);
+                continue;
             }
             var assetsTime = File.GetLastWriteTimeUtc(assetsPath);
-            if (File.GetLastWriteTimeUtc(projectPath) > assetsTime)
+            if (File.GetLastWriteTimeUtc(projectPath) > assetsTime
+                || AnyRestoreInputNewerThan(projectDir, walkRoot, assetsTime)
+                || LastRestoreFailed(projectDir))
             {
-                return true;
-            }
-            if (AnyRestoreInputNewerThan(projectDir, walkRoot, assetsTime))
-            {
-                return true;
-            }
-            if (LastRestoreFailed(projectDir))
-            {
-                return true;
+                needing.Add(relative);
             }
         }
-        return false;
+        return needing;
     }
 
     /// <summary>
@@ -169,31 +193,52 @@ internal static class RestorePolicy
         }
     }
 
-    private static bool AnyRestoreInputNewerThan(string startDir, string walkRoot, DateTime assetsTime)
+    private static bool AnyRestoreInputNewerThan(string startDir, string walkRoot, DateTime assetsTime) =>
+        RestoreInputFilesUpTo(startDir, walkRoot)
+            .Any(file => File.GetLastWriteTimeUtc(file) > assetsTime);
+
+    /// <summary>
+    /// Every restore-input file found walking up from the project dir to
+    /// the walk root — ONE walk for both readers: the staleness check and
+    /// the restore record's fingerprint must see the same file set, or a
+    /// stale record can skip a needed restore until its expiry. Names
+    /// match case-insensitively (NuGet honours e.g. lowercase nuget.config
+    /// on case-sensitive filesystems where an exact-case probe misses it).
+    /// A stale .sln entry can name a project folder that no longer exists:
+    /// read "no inputs found there" and keep walking up — a missing
+    /// folder must never fail the fingerprint or the staleness check.
+    /// </summary>
+    internal static List<string> RestoreInputFiles(string projectRelativePath, string solutionDir)
     {
+        var projectPath = ResolveProjectPath(solutionDir, projectRelativePath);
+        var projectDir = Path.GetDirectoryName(projectPath) ?? solutionDir;
+        return RestoreInputFilesUpTo(projectDir, FindWalkRoot(solutionDir));
+    }
+
+    private static List<string> RestoreInputFilesUpTo(string startDir, string walkRoot)
+    {
+        var found = new List<string>();
         var dir = PathGuard.Inside(walkRoot, startDir);
         while (true)
         {
-            // Enumerate + compare case-insensitively instead of File.Exists
-            // probes: NuGet honours e.g. lowercase nuget.config on
-            // case-sensitive filesystems where an exact-case probe misses it.
-            foreach (var file in Directory.GetFiles(dir))
+            if (Directory.Exists(dir))
             {
-                var fileName = Path.GetFileName(file);
-                if (RestoreInputs.FileNames.Contains(fileName, StringComparer.OrdinalIgnoreCase)
-                    && File.GetLastWriteTimeUtc(file) > assetsTime)
+                foreach (var file in Directory.GetFiles(dir))
                 {
-                    return true;
+                    if (RestoreInputs.FileNames.Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))
+                    {
+                        found.Add(file);
+                    }
                 }
             }
             if (PathsEqual(dir, walkRoot))
             {
-                return false;
+                return found;
             }
             var parent = Directory.GetParent(dir)?.FullName;
             if (string.IsNullOrEmpty(parent) || PathsEqual(parent, dir))
             {
-                return false;
+                return found;
             }
             dir = parent;
         }
@@ -213,14 +258,35 @@ internal static class RestorePolicy
     }
 
     // MSBuild/Windows paths use backslashes; on non-Windows '\' is an ordinary filename char.
-    private static string ResolveProjectPath(string solutionDir, string relative) =>
+    internal static string ResolveProjectPath(string solutionDir, string relative) =>
         Path.GetFullPath(Path.Combine(solutionDir, relative.Replace('\\', Path.DirectorySeparatorChar)));
+
+    /// <summary>
+    /// The project's name for wire lines: without path or extension,
+    /// resolved through the platform separator — a .sln relative path uses
+    /// backslashes, which are not separators on Linux.
+    /// </summary>
+    internal static string ProjectDisplayName(string solutionDir, string relative) =>
+        Path.GetFileNameWithoutExtension(ResolveProjectPath(solutionDir, relative));
 
     private static bool PathsEqual(string left, string right) =>
         string.Equals(
             Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>MSBuild/NuGet/SDK error codes as they print: "error NU1101:".</summary>
+    private static readonly Regex ErrorCodePattern = new("error ([A-Z][A-Z0-9]+):");
+
+    /// <summary>
+    /// The first MSB/NuGet/SDK error code in the output, when there is one —
+    /// the not-indexed line carries it so the operator can grep the cause.
+    /// </summary>
+    public static string? FirstErrorCode(string restoreOutput)
+    {
+        var match = ErrorCodePattern.Match(restoreOutput ?? string.Empty);
+        return match.Success ? match.Groups[1].Value : null;
+    }
 
     /// <summary>
     /// The diagnostic kernel of a failed restore — up to three "error" lines
@@ -238,12 +304,24 @@ internal static class RestorePolicy
             .Split('\n')
             .Select(l => l.TrimEnd('\r'))
             .Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase))
-            .Select(l => l.Length > 160 ? l[..157] + "..." : l)
+            .Select(ExcerptFromErrorCode)
             .Take(3)
             .ToList();
         return errors.Count == 0
             ? string.Empty
             : " Restore output: " + string.Join(" | ", errors);
+    }
+
+    /// <summary>
+    /// One bounded error excerpt: it starts at <c>error XX1234:</c> when the
+    /// line carries a code — a long project path must not eat the 160-char
+    /// budget before the reason the operator needs.
+    /// </summary>
+    private static string ExcerptFromErrorCode(string line)
+    {
+        var match = ErrorCodePattern.Match(line);
+        var excerpt = match.Success ? line[match.Index..] : line;
+        return excerpt.Length > 160 ? excerpt[..157] + "..." : excerpt;
     }
 
     /// <summary>Bounded wire cap: project lines emitted before the overflow line.</summary>
@@ -284,6 +362,88 @@ internal static class RestorePolicy
         return lines;
     }
 
+    /// <summary>Wire cap for the not-indexed line: the hub cuts warnings at
+    /// 220, and the trailing advice must survive that cut.</summary>
+    public const int NotIndexedLineBudget = 200;
+
+    /// <summary>Project names the not-indexed line carries before "+K more".</summary>
+    public const int NotIndexedNameLimit = 3;
+
+    /// <summary>
+    /// The one restore-state line that IS a [WARN]: it names projects the index
+    /// does NOT contain, which no search result can reveal — every other
+    /// restore line stays [INFO] so environment state never drives the
+    /// caller-facing warning icon. Index coverage is not environment state.
+    /// Lists only excluded projects truly absent from the loaded workspace (an
+    /// excluded project can still be pulled in through a ProjectReference);
+    /// null when nothing is missing. Names carry no path or extension, in
+    /// solution order, and the whole line stays within
+    /// <see cref="NotIndexedLineBudget"/> characters so the trailing advice
+    /// survives the hub's cut. "restore not finished" instead of
+    /// "restore failed" when no listed project was even attempted.
+    /// </summary>
+    public static string? NotIndexedWarning(
+        IReadOnlyList<string> excludedRelativePaths,
+        IReadOnlyList<ProjectRestoreFailure> restoreFailures,
+        string solutionDir,
+        IEnumerable<string> loadedProjectPaths)
+    {
+        var loaded = new HashSet<string>(loadedProjectPaths, StringComparer.OrdinalIgnoreCase);
+        var missing = excludedRelativePaths
+            .Where(rel => !loaded.Contains(ResolveProjectPath(solutionDir, rel)))
+            .ToList();
+        if (missing.Count == 0)
+        {
+            return null;
+        }
+        var byPath = restoreFailures
+            .GroupBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        string? code = null;
+        var anyAttempted = false;
+        foreach (var relative in missing)
+        {
+            if (byPath.TryGetValue(relative, out var failure))
+            {
+                anyAttempted |= failure.Attempted;
+                code ??= failure.ErrorCode;
+            }
+        }
+        var wording = anyAttempted ? "restore failed" : "restore not finished";
+        var prefix =
+            $"[WARN] {missing.Count} project(s) not indexed, {wording}" +
+            (code is null ? "" : $" ({code})") + ": ";
+        const string advice = ". Run dotnet restore, then refresh_symbol_index.";
+        var names = missing
+            .Select(rel => Path.GetFileNameWithoutExtension(ResolveProjectPath(solutionDir, rel)))
+            .ToList();
+        string Line(int take)
+        {
+            var suffix = missing.Count > take ? $" (+{missing.Count - take} more)" : "";
+            return prefix + string.Join(", ", names.Take(take)) + suffix + advice;
+        }
+        var best = 1;
+        for (var take = 1; take <= Math.Min(names.Count, NotIndexedNameLimit); take++)
+        {
+            if (Line(take).Length > NotIndexedLineBudget)
+            {
+                break;
+            }
+            best = take;
+        }
+        var line = Line(best);
+        if (line.Length > NotIndexedLineBudget)
+        {
+            // The first name alone does not fit: shorten it so the advice
+            // still survives the hub's 220-char cut.
+            var suffix = missing.Count > 1 ? $" (+{missing.Count - 1} more)" : "";
+            var room = NotIndexedLineBudget - prefix.Length - suffix.Length - advice.Length;
+            var first = room <= 0 ? "" : (names[0].Length > room ? names[0][..room] : names[0]);
+            line = prefix + first + suffix + advice;
+        }
+        return line;
+    }
+
     /// <summary>
     /// Restore wait timeout in seconds: <c>CODESEARCH_RESTORE_TIMEOUT_SECS</c>
     /// when set to a positive integer, otherwise 300. Unparseable values fall
@@ -307,9 +467,11 @@ internal static class RestorePolicy
     /// helper), serve keeps answering from the existing workspace, and any
     /// later index/find-refs run is gated by the restore marker until the
     /// fresh assets land. INFO, never WARN: restore state must not drive the
-    /// caller-facing warning icon. Pinned by test so a "killed" wording
-    /// cannot sneak back in. <paramref name="tool"/> names the restore
-    /// flavor still running (dotnet restore, or the VS MSBuild fallback).
+    /// caller-facing warning icon — the not-indexed line
+    /// (<see cref="NotIndexedWarning"/>) is the one exception. Pinned by test
+    /// so a "killed" wording cannot sneak back in. <paramref name="tool"/>
+    /// names the restore flavor still running (dotnet restore, or the VS
+    /// MSBuild fallback).
     /// </summary>
     public static string StillRunningWarning(int seconds, string tool = "dotnet restore") =>
         $"[INFO] {tool} still running after {seconds}s — serve keeps answering from the " +

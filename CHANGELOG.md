@@ -18,6 +18,16 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Added
 
+- **Per-solution restore record in the C# helper (todo #377 stages 1+5).** `scip-csharp` no longer
+  repeats a restore chain that cannot succeed: while the installed-SDK list and restore-input
+  CONTENTS (csproj, `packages.lock.json`, `packages.config`, walk-up inputs) are unchanged and each
+  recorded project's assets state still matches, its projects are settled — the chain is skipped
+  with one `[INFO]` line naming the retry time (record expiry: 1 h when the output names
+  NU1801/NU1301, else 24 h) and only uncovered projects run the per-project fallback. The chain is
+  bounded to 2x the step timeout, a gated per-project timeout writes the record from its completed
+  attempts before the exit-75 gate (the next run resumes fallback-only instead of restarting the
+  chain), and restore failures carry `Attempted`/`ErrorCode` with the first error classified over
+  stdout AND stderr.
 - **LAN opt-in for `codesearch-server` (`--allow-lan` / `CODESEARCH_ALLOW_LAN`).** The server still
   binds loopback only by default; opting in allows a non-loopback `--listen` and disables the
   Host/Origin anti-rebinding guard for that bind (the guard is anti-rebinding, not auth — it is
