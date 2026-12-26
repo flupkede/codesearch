@@ -88,13 +88,21 @@ internal static class RestorePendingMarker
     private static string MarkerDirectory =>
         Path.Combine(Path.GetTempPath(), "codesearch-restore");
 
-    private static string MarkerPath(string solutionPath)
+    private static string MarkerPath(string solutionPath) => PathFor(solutionPath, ".json");
+
+    /// <summary>
+    /// The marker directory path for this solution with the given file
+    /// suffix: the upper-cased full solution path hashed to one stable name,
+    /// so sibling files (the per-solution restore record) share the
+    /// marker's identity scheme and the same solution reached through
+    /// different drive casing maps to one file on case-insensitive
+    /// filesystems.
+    /// </summary>
+    internal static string PathFor(string solutionPath, string suffix)
     {
-        // Upper-cased so the same solution reached through different drive
-        // casing maps to one marker on case-insensitive filesystems.
         var normalized = Path.GetFullPath(solutionPath).ToUpperInvariant();
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
-        return PathGuard.Inside(MarkerDirectory, Path.Combine(MarkerDirectory, Convert.ToHexString(hash) + ".json"));
+        return PathGuard.Inside(MarkerDirectory, Path.Combine(MarkerDirectory, Convert.ToHexString(hash) + suffix));
     }
 
     public static void Write(string solutionPath, int pid, DateTime startedUtc)

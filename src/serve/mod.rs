@@ -212,7 +212,16 @@ pub(crate) enum RepoState {
 #[derive(Debug)]
 enum CompactBounded {
     Done(codesearch_core::vectordb::compact::CompactionOutcome),
-    TimedOut(u64),
+    /// `task` is the still-running compact — dropping it detaches (the
+    /// abandoned run keeps the env until it dies), awaiting it drains the
+    /// blocking thread. Runtime drop joins in-flight blocking tasks, so a
+    /// caller that ignores the handle can hang on a wedged copy.
+    TimedOut {
+        secs: u64,
+        task: tokio::task::JoinHandle<
+            anyhow::Result<codesearch_core::vectordb::compact::CompactionOutcome>,
+        >,
+    },
     Failed(String),
 }
 
@@ -3262,20 +3271,23 @@ impl ServeState {
         let old_bytes = std::fs::metadata(db_path.join("data.mdb"))
             .map(|m| m.len())
             .unwrap_or(0);
-        let outcome =
-            match self.compact_bounded(
+        let outcome = match self
+            .compact_bounded(
                 db_path_clone,
                 std::time::Duration::from_secs(crate::constants::compact_timeout_secs(old_bytes)),
             )
             .await
-            {
-                CompactBounded::Done(outcome) => outcome,
-                CompactBounded::TimedOut(secs) => anyhow::bail!(
-                    "compaction of '{}' did not finish within {secs}s — its copy-source env may be wedged; retry once the holder drops",
-                    db_path.display()
-                ),
-                CompactBounded::Failed(e) => anyhow::bail!("{e}"),
-            };
+        {
+            CompactBounded::Done(outcome) => outcome,
+            CompactBounded::TimedOut { secs, task } => {
+                Self::watch_abandoned_compact(db_path.display().to_string(), task);
+                anyhow::bail!(
+                        "compaction of '{}' did not finish within {secs}s — its copy-source env may be wedged; retry once the holder drops",
+                        db_path.display()
+                    )
+            }
+            CompactBounded::Failed(e) => anyhow::bail!("{e}"),
+        };
 
         tracing::info!(
             "🧹 compacted '{}': {:.0} MB freed",
@@ -3283,6 +3295,30 @@ impl ServeState {
             outcome.freed_bytes() as f64 / (1024.0 * 1024.0)
         );
         Ok(outcome)
+    }
+
+    /// Log an abandoned (timed-out) compact run to its end: the TimedOut
+    /// messages promise "retry once the holder drops", and this is the only
+    /// signal that it actually did.
+    fn watch_abandoned_compact(
+        db_path: String,
+        task: tokio::task::JoinHandle<
+            anyhow::Result<codesearch_core::vectordb::compact::CompactionOutcome>,
+        >,
+    ) {
+        tokio::spawn(async move {
+            match task.await {
+                Ok(Ok(_)) => {
+                    tracing::info!("abandoned compact of {db_path} finished after its timeout");
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("abandoned compact of {db_path} failed: {e:#}");
+                }
+                Err(join) => {
+                    tracing::warn!("abandoned compact of {db_path} task panicked: {join}");
+                }
+            }
+        });
     }
 
     /// Run [`compact_db_dir`] on a blocking thread under a hard timeout: the
@@ -3297,16 +3333,21 @@ impl ServeState {
         db_path: std::path::PathBuf,
         timeout: std::time::Duration,
     ) -> CompactBounded {
-        let run = tokio::task::spawn_blocking(move || {
+        let mut run = tokio::task::spawn_blocking(move || {
             codesearch_core::vectordb::compact::compact_db_dir(&db_path)
         });
-        match tokio::time::timeout(timeout, run).await {
+        // Poll the JoinHandle by mutable borrow so a timeout leaves the
+        // handle in our hands instead of dropping (detaching) the task.
+        match tokio::time::timeout(timeout, &mut run).await {
             Ok(Ok(Ok(outcome))) => CompactBounded::Done(outcome),
             Ok(Ok(Err(e))) => CompactBounded::Failed(format!("{e:#}")),
             Ok(Err(join_err)) => {
                 CompactBounded::Failed(format!("compact task panicked: {join_err}"))
             }
-            Err(_) => CompactBounded::TimedOut(timeout.as_secs()),
+            Err(_) => CompactBounded::TimedOut {
+                secs: timeout.as_secs(),
+                task: run,
+            },
         }
     }
 
@@ -3386,7 +3427,7 @@ impl ServeState {
                 // Mirror the manual path: cache-only shared envs under the DB
                 // dir must not collide with the compact's fresh open.
                 crate::lmdb_registry::close_shared_envs_under(&db_path);
-                match state.compact_bounded(db_path, timeout).await {
+                match state.compact_bounded(db_path.clone(), timeout).await {
                     CompactBounded::Done(outcome) => {
                         tracing::info!(
                             "🧹 auto-compact '{}': {:.0} MB freed",
@@ -3397,7 +3438,8 @@ impl ServeState {
                     CompactBounded::Failed(e) => {
                         tracing::warn!("⚠️ auto-compact '{}' failed: {e}", alias);
                     }
-                    CompactBounded::TimedOut(secs) => {
+                    CompactBounded::TimedOut { secs, task } => {
+                        Self::watch_abandoned_compact(db_path.display().to_string(), task);
                         tracing::warn!(
                             "⚠️ auto-compact '{}' did not finish within {secs}s — its copy-source env is likely wedged; the next sweep retries once the holder drops",
                             alias
