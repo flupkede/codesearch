@@ -381,17 +381,17 @@ no degraded record.
       `ErrorCode`; `ExtractRestoreErrors` starts each excerpt at `error XX1234:`; the
       not-indexed warning (pure line builder, printed after the workspace load on both
       paths); INFO-never-WARN comments name the exception; RestorePolicyTests
-- [ ] stage 5: `ProjectsNeedingRestore` split; `RestoreSolution` returns the attempted
+- [x] stage 5: `ProjectsNeedingRestore` split; `RestoreSolution` returns the attempted
       projects; chain budget 2× the step timeout, each step capped by the time left
-- [ ] stage 5: `RestoreRecord.cs` — per-solution JSON record in the RestorePendingMarker
+- [x] stage 5: `RestoreRecord.cs` — per-solution JSON record in the RestorePendingMarker
       directory, fingerprint over the SDK list + restore-input contents, expiry 1 h on
       NU1801/NU1301 else 24 h, temp-file + move write
-- [ ] stage 5: use it in `OpenSolutionFilteredAsync` — settled projects skip the chain
+- [x] stage 5: use it in `OpenSolutionFilteredAsync` — settled projects skip the chain
       (one [INFO] line with the retry time), unsettled ones run the per-project fallback
       only; LastRestoreFailed-only runs the solution restore only (no per-project fallback,
       flag degraded, index from existing assets); record written after the chain, deleted
       when empty; not-attempted is never recorded
-- [ ] tests: skip, changed input, both expiries, lost assets, old-assets-time success,
+- [x] tests: skip, changed input, both expiries, lost assets, old-assets-time success,
       packages.config, success:false, corrupt file, not-attempted retried without the
       solution restore; the clock passed as an argument
 - [ ] reviewer-xt per stage commit, full pass before the PR; PR to develop, CI watch, merge

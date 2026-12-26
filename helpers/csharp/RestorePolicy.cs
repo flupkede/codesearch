@@ -104,17 +104,27 @@ internal static class RestorePolicy
     private const int DefaultRestoreTimeoutSeconds = 300;
 
     /// <summary>
-    /// True when at least one project lacks <c>obj/project.assets.json</c>, has
-    /// one older than its .csproj, has one older than ANY restore input
-    /// (<see cref="RestoreInputs"/>) found walking up from the project dir to
-    /// the solution dir and the repo root, or has an <c>obj/project.nuget.cache</c>
-    /// recording its last restore as failed. False means every project has
-    /// fresh assets and restore can be skipped entirely — the steady state of
-    /// an actively developed repo.
+    /// True when at least one project needs a restore — see
+    /// <see cref="ProjectsNeedingRestore"/> for what "needs" means.
     /// </summary>
-    public static bool NeedsRestore(IEnumerable<string> projectRelativePaths, string solutionDir)
+    public static bool NeedsRestore(IEnumerable<string> projectRelativePaths, string solutionDir) =>
+        ProjectsNeedingRestore(projectRelativePaths, solutionDir).Count > 0;
+
+    /// <summary>
+    /// The projects that need a restore, in the order given (solution
+    /// order): a project needs one when it lacks
+    /// <c>obj/project.assets.json</c>, has one older than its .csproj, has
+    /// one older than ANY restore input (<see cref="RestoreInputs"/>) found
+    /// walking up from the project dir to the solution dir and the repo
+    /// root, or has an <c>obj/project.nuget.cache</c> recording its last
+    /// restore as failed. An empty result means every project has fresh
+    /// assets and restore can be skipped entirely — the steady state of an
+    /// actively developed repo.
+    /// </summary>
+    public static List<string> ProjectsNeedingRestore(IEnumerable<string> projectRelativePaths, string solutionDir)
     {
         var walkRoot = FindWalkRoot(solutionDir);
+        var needing = new List<string>();
         foreach (var relative in projectRelativePaths)
         {
             var projectPath = ResolveProjectPath(solutionDir, relative);
@@ -122,23 +132,18 @@ internal static class RestorePolicy
             var assetsPath = Path.Combine(projectDir, "obj", "project.assets.json");
             if (!File.Exists(assetsPath))
             {
-                return true;
+                needing.Add(relative);
+                continue;
             }
             var assetsTime = File.GetLastWriteTimeUtc(assetsPath);
-            if (File.GetLastWriteTimeUtc(projectPath) > assetsTime)
+            if (File.GetLastWriteTimeUtc(projectPath) > assetsTime
+                || AnyRestoreInputNewerThan(projectDir, walkRoot, assetsTime)
+                || LastRestoreFailed(projectDir))
             {
-                return true;
-            }
-            if (AnyRestoreInputNewerThan(projectDir, walkRoot, assetsTime))
-            {
-                return true;
-            }
-            if (LastRestoreFailed(projectDir))
-            {
-                return true;
+                needing.Add(relative);
             }
         }
-        return false;
+        return needing;
     }
 
     /// <summary>
@@ -188,31 +193,52 @@ internal static class RestorePolicy
         }
     }
 
-    private static bool AnyRestoreInputNewerThan(string startDir, string walkRoot, DateTime assetsTime)
+    private static bool AnyRestoreInputNewerThan(string startDir, string walkRoot, DateTime assetsTime) =>
+        RestoreInputFilesUpTo(startDir, walkRoot)
+            .Any(file => File.GetLastWriteTimeUtc(file) > assetsTime);
+
+    /// <summary>
+    /// Every restore-input file found walking up from the project dir to
+    /// the walk root — ONE walk for both readers: the staleness check and
+    /// the restore record's fingerprint must see the same file set, or a
+    /// stale record can skip a needed restore until its expiry. Names
+    /// match case-insensitively (NuGet honours e.g. lowercase nuget.config
+    /// on case-sensitive filesystems where an exact-case probe misses it).
+    /// A stale .sln entry can name a project folder that no longer exists:
+    /// read "no inputs found there" and keep walking up — a missing
+    /// folder must never fail the fingerprint or the staleness check.
+    /// </summary>
+    internal static List<string> RestoreInputFiles(string projectRelativePath, string solutionDir)
     {
+        var projectPath = ResolveProjectPath(solutionDir, projectRelativePath);
+        var projectDir = Path.GetDirectoryName(projectPath) ?? solutionDir;
+        return RestoreInputFilesUpTo(projectDir, FindWalkRoot(solutionDir));
+    }
+
+    private static List<string> RestoreInputFilesUpTo(string startDir, string walkRoot)
+    {
+        var found = new List<string>();
         var dir = PathGuard.Inside(walkRoot, startDir);
         while (true)
         {
-            // Enumerate + compare case-insensitively instead of File.Exists
-            // probes: NuGet honours e.g. lowercase nuget.config on
-            // case-sensitive filesystems where an exact-case probe misses it.
-            foreach (var file in Directory.GetFiles(dir))
+            if (Directory.Exists(dir))
             {
-                var fileName = Path.GetFileName(file);
-                if (RestoreInputs.FileNames.Contains(fileName, StringComparer.OrdinalIgnoreCase)
-                    && File.GetLastWriteTimeUtc(file) > assetsTime)
+                foreach (var file in Directory.GetFiles(dir))
                 {
-                    return true;
+                    if (RestoreInputs.FileNames.Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))
+                    {
+                        found.Add(file);
+                    }
                 }
             }
             if (PathsEqual(dir, walkRoot))
             {
-                return false;
+                return found;
             }
             var parent = Directory.GetParent(dir)?.FullName;
             if (string.IsNullOrEmpty(parent) || PathsEqual(parent, dir))
             {
-                return false;
+                return found;
             }
             dir = parent;
         }
@@ -232,8 +258,16 @@ internal static class RestorePolicy
     }
 
     // MSBuild/Windows paths use backslashes; on non-Windows '\' is an ordinary filename char.
-    private static string ResolveProjectPath(string solutionDir, string relative) =>
+    internal static string ResolveProjectPath(string solutionDir, string relative) =>
         Path.GetFullPath(Path.Combine(solutionDir, relative.Replace('\\', Path.DirectorySeparatorChar)));
+
+    /// <summary>
+    /// The project's name for wire lines: without path or extension,
+    /// resolved through the platform separator — a .sln relative path uses
+    /// backslashes, which are not separators on Linux.
+    /// </summary>
+    internal static string ProjectDisplayName(string solutionDir, string relative) =>
+        Path.GetFileNameWithoutExtension(ResolveProjectPath(solutionDir, relative));
 
     private static bool PathsEqual(string left, string right) =>
         string.Equals(

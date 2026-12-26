@@ -445,6 +445,25 @@ public static class Program
         return workspace;
     }
 
+    /// <summary>The restore chain outcome the per-solution record is built
+    /// from. <see cref="AttemptedRelativePaths"/> holds only projects a
+    /// restore ran to completion for: a spawn failure or a restore that is
+    /// still running never counts as attempted, so it is retried on the
+    /// next run. <see cref="RanPerProjectFallback"/> gates the degraded
+    /// emission: the VS/strip still-running arms return without one.
+    /// <see cref="PendingRelativePath"/> names a per-project restore that
+    /// is still running on a gated run: the caller writes the record from
+    /// the completed attempts FIRST and throws the exit-75 gate after — a
+    /// throw before the write would discard them, so every gated retry
+    /// would restart the whole chain and stall at the hub's three
+    /// attempts.</summary>
+    private sealed record RestoreChainResult(
+        List<ProjectRestoreFailure> Failures,
+        List<string> AttemptedRelativePaths,
+        bool FeedUnreachable,
+        bool RanPerProjectFallback,
+        string? PendingRelativePath = null);
+
     /// <summary>
     /// Restores the solution before the design-time load. MSBuildWorkspace
     /// does not restore: with stale or missing obj/project.assets.json,
@@ -463,14 +482,26 @@ public static class Program
     /// running restore is never killed: on timeout it continues in the
     /// background and the next reindex picks up the fresh assets.
     /// </summary>
-    /// <returns>The per-project failures from the fallback (empty when the
-    /// solution-level restore succeeded or nothing needed restoring).</returns>
-    private static List<ProjectRestoreFailure> RestoreSolution(
+    /// <returns>The chain outcome: failures, the projects a restore ran to
+    /// completion for (the record's attempted set), whether any output
+    /// named an unreachable feed, whether the per-project fallback ran, and
+    /// the project whose restore is still running on a gated timeout
+    /// (null when none).</returns>
+    private static RestoreChainResult RestoreSolution(
         string solutionPath,
         bool gateRestorePending,
-        List<(int LineIndex, string RelativePath)> loadable)
+        List<(int LineIndex, string RelativePath)> loadable,
+        List<(int LineIndex, string RelativePath)>? fallbackOnlyProjects = null)
     {
         var timeoutSeconds = RestorePolicy.RestoreTimeoutSeconds();
+        // The whole chain is bounded to twice the step timeout and each step
+        // gets at most the time that is left: four steps of 300 s each would
+        // outlive the hub's wall-clock budget, and a chain that runs long
+        // must leave the helper alive to record what happened.
+        var chainDeadline = DateTime.UtcNow.AddSeconds(2 * timeoutSeconds);
+        int StepBudget() =>
+            Math.Min(timeoutSeconds, Math.Max(0, (int)(chainDeadline - DateTime.UtcNow).TotalSeconds));
+        var allRelative = loadable.Select(e => e.RelativePath).ToList();
         // Never start a second restore while one is already running for this
         // solution: an ACTIVE marker means another process (or an earlier
         // timed-out run of this one) still has dotnet restore going. A stale
@@ -487,10 +518,14 @@ public static class Program
             Console.Error.WriteLine(
                 "[INFO] a dotnet restore for this solution is already running — serve reload " +
                 "keeps answering from the existing workspace until it finishes.");
-            return [];
+            return new(new List<ProjectRestoreFailure>(), new List<string>(), FeedUnreachable: false, RanPerProjectFallback: false);
         }
         try
         {
+            if (fallbackOnlyProjects is not null)
+            {
+                return RunFallbackOnly(solutionPath, gateRestorePending, fallbackOnlyProjects);
+            }
             var psi = new ProcessStartInfo
             {
                 FileName = "dotnet",
@@ -507,7 +542,7 @@ public static class Program
             using var process = Process.Start(psi);
             if (process is null)
             {
-                return [];
+                return new(new List<ProjectRestoreFailure>(), new List<string>(), FeedUnreachable: false, RanPerProjectFallback: false);
             }
             // Drain both pipes in the background: the child inherits these
             // handles, so without readers a chatty restore could block on a
@@ -526,31 +561,33 @@ public static class Program
             // degraded index stored now would poison LMDB until the next
             // rebuild — while serve keeps answering from the existing
             // workspace. Timeout is env-tunable for large solutions.
-            if (!process.WaitForExit(timeoutSeconds * 1000))
+            var stepTimeout = StepBudget();
+            if (!process.WaitForExit(stepTimeout * 1000))
             {
                 RestorePendingMarker.Write(
                     solutionPath, process.Id, process.StartTime.ToUniversalTime());
                 if (gateRestorePending)
                 {
                     Console.Error.WriteLine(
-                        $"[RESTORE-PENDING] dotnet restore still running after {timeoutSeconds}s for " +
+                        $"[RESTORE-PENDING] dotnet restore still running after {stepTimeout}s for " +
                         $"'{solutionPath}' — not building an index while restore is in flight; the " +
                         "previous index stays live. Retry when restore finishes, or raise " +
                         $"{RestorePolicy.TimeoutEnvName}.");
                     throw new RestorePendingException();
                 }
-                Console.Error.WriteLine(RestorePolicy.StillRunningWarning(timeoutSeconds));
-                return [];
+                Console.Error.WriteLine(RestorePolicy.StillRunningWarning(stepTimeout));
+                return new(new List<ProjectRestoreFailure>(), new List<string>(), FeedUnreachable: false, RanPerProjectFallback: false);
             }
             if (process.ExitCode == 0)
             {
-                return [];
+                return new([], allRelative, FeedUnreachable: false, RanPerProjectFallback: false);
             }
             // NETSDK1045 and friends print to STDOUT on current dotnet hosts
             // (NU11xx detail may land on either stream) — classify over both.
             var restoreOutput = stderrDrain.GetAwaiter().GetResult()
                 + Environment.NewLine + stdoutDrain.GetAwaiter().GetResult();
             var nuDetail = RestorePolicy.ExtractRestoreErrors(restoreOutput);
+            var feedUnreachable = RestoreRecord.IsFeedUnreachableOutput(restoreOutput);
             if (MsbuildRestore.IsSdkResolutionFailure(restoreOutput))
             {
                 // The CLI SDK set cannot even target this solution — packages
@@ -564,29 +601,41 @@ public static class Program
                     Console.Error.WriteLine(
                         "[INFO] no VS MSBuild found via vswhere — the CLI SDK gap cannot be worked around.");
                 }
+                else if (StepBudget() <= 0)
+                {
+                    // A step started with no budget can only time out and
+                    // throw (gated) or start-and-abandon a restore — skip it
+                    // and let the per-project fallback degrade honestly.
+                    Console.Error.WriteLine(
+                        "[INFO] no chain budget left for the VS MSBuild retry — continuing to the per-project fallback.");
+                }
                 else
                 {
                     Console.Error.WriteLine(
                         "[INFO] the CLI .NET SDK set cannot target this solution — retrying the restore " +
                         $"with VS MSBuild at '{vsMsbuild}'.");
                     switch (TryRestoreSolutionWithVsMsbuild(
-                        vsMsbuild, solutionPath, timeoutSeconds, gateRestorePending))
+                        vsMsbuild, solutionPath, StepBudget(), gateRestorePending))
                     {
                         case VsRestoreOutcome.Restored:
                             Console.Error.WriteLine(
                                 "[INFO] VS MSBuild restore succeeded — full solution assets restored.");
-                            return [];
+                            return new(new List<ProjectRestoreFailure>(), allRelative, feedUnreachable, RanPerProjectFallback: false);
                         case VsRestoreOutcome.StillRunningUngated:
                             // The VS restore keeps writing obj/ in the
                             // background; per-project dotnet restores would
                             // race those writes, so degrade with an honest
                             // per-project reason instead.
-                            return loadable.Select(e => new ProjectRestoreFailure(
-                                Path.GetFileNameWithoutExtension(e.RelativePath),
-                                e.RelativePath,
-                                "not attempted — a VS MSBuild restore is still running",
-                                Attempted: false,
-                                ErrorCode: null)).ToList();
+                            return new(
+                                loadable.Select(e => new ProjectRestoreFailure(
+                                    Path.GetFileNameWithoutExtension(e.RelativePath),
+                                    e.RelativePath,
+                                    "not attempted — a VS MSBuild restore is still running",
+                                    Attempted: false,
+                                    ErrorCode: null)).ToList(),
+                                new List<string>(),
+                                feedUnreachable,
+                                RanPerProjectFallback: false);
                     }
                     // Failed → the per-project fallback below still runs: in a
                     // mixed-TFM solution it recovers the projects the CLI CAN
@@ -607,37 +656,57 @@ public static class Program
                 Path.GetDirectoryName(solutionPath) ?? ".");
             if (strippable.Count > 0)
             {
-                switch (TryRestoreWithAnalyzerStrip(
-                    solutionPath, strippable, timeoutSeconds, gateRestorePending))
+                if (StepBudget() <= 0)
                 {
-                    case StripRestoreOutcome.Restored:
-                        return [];
-                    case StripRestoreOutcome.StillRunningUngated:
-                        // The strip restore keeps writing obj/ in the
-                        // background; per-project dotnet restores would race
-                        // those writes (same obj/assets files), so degrade
-                        // with an honest per-project reason instead — the
-                        // same contract as the VS-MSBuild timeout arm above.
-                        return loadable.Select(e => new ProjectRestoreFailure(
-                            Path.GetFileNameWithoutExtension(e.RelativePath),
-                            e.RelativePath,
-                            "not attempted — an analyzer-strip restore is still running",
-                            Attempted: false,
-                            ErrorCode: null)).ToList();
+                    // Same budget rule as the VS retry: a step that can only
+                    // time out is not started.
+                    Console.Error.WriteLine(
+                        "[INFO] no chain budget left for the analyzer-strip retry — continuing to the per-project fallback.");
                 }
-                // Failed → the per-project fallback below still runs: in a
-                // mixed-TFM solution it recovers the projects the CLI CAN
-                // target.
+                else
+                {
+                    switch (TryRestoreWithAnalyzerStrip(
+                        solutionPath, strippable, StepBudget(), gateRestorePending))
+                    {
+                        case StripRestoreOutcome.Restored:
+                            return new(new List<ProjectRestoreFailure>(), allRelative, feedUnreachable, RanPerProjectFallback: false);
+                        case StripRestoreOutcome.StillRunningUngated:
+                            // The strip restore keeps writing obj/ in the
+                            // background; per-project dotnet restores would race
+                            // those writes (same obj/assets files), so degrade
+                            // with an honest per-project reason instead — the
+                            // same contract as the VS-MSBuild timeout arm above.
+                            return new(
+                                loadable.Select(e => new ProjectRestoreFailure(
+                                    Path.GetFileNameWithoutExtension(e.RelativePath),
+                                    e.RelativePath,
+                                    "not attempted — an analyzer-strip restore is still running",
+                                    Attempted: false,
+                                    ErrorCode: null)).ToList(),
+                                new List<string>(),
+                                feedUnreachable,
+                                RanPerProjectFallback: false);
+                    }
+                    // Failed → the per-project fallback below still runs: in a
+                    // mixed-TFM solution it recovers the projects the CLI CAN
+                    // target.
+                }
             }
-            var fallback = RestorePerProjectFallback(
+            var (fallbackFailures, fallbackAttempted, fallbackFeedUnreachable, fallbackPending) = RestorePerProjectFallback(
                 solutionPath, solutionDir: Path.GetDirectoryName(solutionPath) ?? ".",
-                loadable, timeoutSeconds, gateRestorePending);
-            var restoredCount = loadable.Count - fallback.Count;
+                loadable, StepBudget(), gateRestorePending);
+            // "Recovered" counts only projects the fallback ran to completion
+            // with no failure of their own — never the pending or unreached
+            // ones (a gated timeout logged "recovered 21/30"
+            // while nothing had recovered).
+            var failedPaths = new HashSet<string>(
+                fallbackFailures.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase);
+            var restoredCount = fallbackAttempted.Count(p => !failedPaths.Contains(p));
             var header =
                 $"dotnet restore failed (exit {process.ExitCode}) for '{solutionPath}' — " +
                 $"per-project restore recovered {restoredCount}/{loadable.Count} project(s)." +
                 nuDetail;
-            if (fallback.Count == 0)
+            if (fallbackFailures.Count == 0)
             {
                 Console.Error.WriteLine($"[INFO] {header}");
             }
@@ -646,22 +715,28 @@ public static class Program
                 // INFO, never WARN — even when nothing recovered: a restore
                 // failure (a dead private feed, for one) is environment
                 // state, not a symbol-index defect, and must not drive the
-                // caller-facing warning icon. The typed [RESTORE-DEGRADED]
-                // lines below persist a per-repo degraded-restore record in
-                // the hub (todo #377) without touching the [WARN] channel.
-                // The one exception is the not-indexed [WARN] line printed
-                // after the load: projects missing from the index are
-                // coverage, not environment state.
+                // caller-facing warning icon. The one exception is the
+                // not-indexed [WARN] line printed after the load: projects
+                // missing from the index are coverage, not environment
+                // state.
                 Console.Error.WriteLine(
                     "[INFO] " + header +
-                    $" {fallback.Count} project(s) failed their own restore; continuing with a degraded index.");
-                foreach (var line in RestorePolicy.RestoreDegradedLines(
-                             fallback.Select(f => (f.ProjectName, f.FirstError)).ToList()))
-                {
-                    Console.Error.WriteLine(line);
-                }
+                    $" {fallbackFailures.Count} project(s) failed their own restore; continuing with a degraded index.");
             }
-            return fallback;
+            // The typed [RESTORE-DEGRADED] lines are printed by the caller
+            // from the merged failure set (recorded + new), so a skipped or
+            // partial chain keeps the hub's degraded record complete. A
+            // pending per-project restore is reported through the result,
+            // never thrown here: the caller writes the record from the
+            // completed attempts first and gates after (review round 1: the
+            // throw discarded them, so every gated retry restarted the
+            // whole chain).
+            return new RestoreChainResult(
+                fallbackFailures,
+                fallbackAttempted,
+                feedUnreachable || fallbackFeedUnreachable,
+                RanPerProjectFallback: true,
+                fallbackPending);
         }
         catch (RestorePendingException)
         {
@@ -671,8 +746,32 @@ public static class Program
         {
             Console.Error.WriteLine(
                 $"[INFO] dotnet restore could not start ({ex.GetType().Name}: {ex.Message}) — continuing without it.");
-            return [];
+            return new(new List<ProjectRestoreFailure>(), new List<string>(), FeedUnreachable: false, RanPerProjectFallback: false);
         }
+    }
+
+    /// <summary>
+    /// A valid restore record exists: the solution-level steps already ran
+    /// for these exact inputs and their outcome is known, so only the
+    /// projects the record does not cover (or that lost their assets since)
+    /// get a per-project restore — its settled projects are not
+    /// re-attempted, whether they failed or restored without writing an
+    /// assets file (packages.config). The full step timeout is available:
+    /// no solution-level step ran.
+    /// </summary>
+    private static RestoreChainResult RunFallbackOnly(
+        string solutionPath,
+        bool gateRestorePending,
+        List<(int LineIndex, string RelativePath)> projects)
+    {
+        var (failures, attempted, feedUnreachable, pending) = RestorePerProjectFallback(
+            solutionPath, solutionDir: Path.GetDirectoryName(solutionPath) ?? ".",
+            projects, RestorePolicy.RestoreTimeoutSeconds(), gateRestorePending);
+        Console.Error.WriteLine(
+            $"[INFO] a valid restore record exists — running the per-project fallback for the " +
+            $"{projects.Count} project(s) it does not cover; the solution-level steps already " +
+            "ran for these exact inputs.");
+        return new RestoreChainResult(failures, attempted, feedUnreachable, RanPerProjectFallback: true, pending);
     }
 
     /// <summary>
@@ -863,21 +962,31 @@ public static class Program
     /// <summary>
     /// The per-project fallback after a failed solution restore: NuGet is
     /// all-or-nothing per restore, so one dead package fails every project —
-    /// but most projects restore fine on their own. Same bounded-wait rules
-    /// as the solution restore: a project restore that outlives the remaining
-    /// deadline is recorded as pending (gated commands refuse) and never
-    /// killed; the overall deadline keeps the fallback from multiplying the
-    /// solution timeout by the project count.
+    /// but most projects restore fine on their own. The budget is the time
+    /// the chain has left (the chain is bounded to twice the step timeout):
+    /// a project restore that outlives the remaining budget is never killed
+    /// — on a gated run it is reported through
+    /// <see cref="PendingRelativePath"/> and the CALLER throws the exit-75
+    /// gate after writing the record from the completed attempts (review
+    /// round 1: a throw here discarded them, so every gated retry restarted
+    /// the whole chain). Projects that were never reached are reported
+    /// not-attempted and retried on the next run. Also returns the projects
+    /// a restore ran to completion for (the record's attempted set — a spawn
+    /// failure or a still-running restore never counts) and whether any
+    /// output named an unreachable feed.
     /// </summary>
-    private static List<ProjectRestoreFailure> RestorePerProjectFallback(
+    private static (List<ProjectRestoreFailure> Failures, List<string> AttemptedRelativePaths, bool FeedUnreachable, string? PendingRelativePath) RestorePerProjectFallback(
         string solutionPath,
         string solutionDir,
         List<(int LineIndex, string RelativePath)> loadable,
-        int timeoutSeconds,
+        int budgetSeconds,
         bool gateRestorePending)
     {
         var failures = new List<ProjectRestoreFailure>();
-        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+        var attempted = new List<string>();
+        var feedUnreachable = false;
+        string? pending = null;
+        var deadline = DateTime.UtcNow.AddSeconds(budgetSeconds);
         for (var i = 0; i < loadable.Count; i++)
         {
             var entry = loadable[i];
@@ -928,15 +1037,21 @@ public static class Program
                 {
                     RestorePendingMarker.Write(
                         solutionPath, process.Id, process.StartTime.ToUniversalTime());
+                    // Never throw from here: the caller writes the record
+                    // from the completed attempts first and gates after — a
+                    // throw would discard them. The pending
+                    // project itself is reported through the result, never
+                    // as a failure: it is in flight, not failed.
                     if (gateRestorePending)
                     {
                         Console.Error.WriteLine(
                             $"[RESTORE-PENDING] per-project restore of '{entry.RelativePath}' is still " +
                             $"running — exiting {ExitCodes.RestorePending} without building an index; " +
                             "retry when it finishes.");
-                        throw new RestorePendingException();
+                        pending = entry.RelativePath;
+                        break;
                     }
-                    Console.Error.WriteLine(RestorePolicy.StillRunningWarning(timeoutSeconds));
+                    Console.Error.WriteLine(RestorePolicy.StillRunningWarning(budgetSeconds));
                     failures.AddRange(loadable.Skip(i).Select(e => new ProjectRestoreFailure(
                         Path.GetFileNameWithoutExtension(e.RelativePath),
                         e.RelativePath,
@@ -960,6 +1075,14 @@ public static class Program
                             .Replace(" Restore output: ", "").Trim(),
                         Attempted: true,
                         ErrorCode: RestorePolicy.FirstErrorCode(restoreOutput)));
+                    attempted.Add(entry.RelativePath);
+                    feedUnreachable |= RestoreRecord.IsFeedUnreachableOutput(restoreOutput);
+                }
+                else
+                {
+                    // Ran to completion and succeeded: attempted for the
+                    // record (dropped when it no longer needs a restore).
+                    attempted.Add(entry.RelativePath);
                 }
             }
             catch (RestorePendingException)
@@ -979,7 +1102,7 @@ public static class Program
                     ErrorCode: null));
             }
         }
-        return failures;
+        return (failures, attempted, feedUnreachable, pending);
     }
 
     // ── Solution filtering ───────────────────────────────────────────
@@ -1079,9 +1202,171 @@ public static class Program
             RestoreGate.ThrowIfRestorePending(solutionPath);
         }
         var restoreFailures = new List<ProjectRestoreFailure>();
-        if (RestorePolicy.NeedsRestore(loadable.Select(p => p.RelativePath), solutionDir))
+        var projectPaths = loadable.Select(p => p.RelativePath).ToList();
+        var needing = RestorePolicy.ProjectsNeedingRestore(projectPaths, solutionDir);
+        RestoreRecord.Data? recorded = null;
+        var skippedChain = false;
+        List<(int LineIndex, string RelativePath)>? fallbackOnly = null;
+        if (needing.Count > 0)
         {
-            restoreFailures = RestoreSolution(solutionPath, gateRestorePending, loadable);
+            // A valid record says a chain already ran for these exact inputs
+            // (fingerprint: SDK list + input CONTENTS) and what it observed
+            // per project. Settled entries are not re-attempted — do not
+            // repeat a restore that cannot succeed; the record expires and
+            // the chain runs again on its own.
+            recorded = TryLoadRestoreRecord(solutionPath, solutionDir, projectPaths);
+            if (recorded is not null)
+            {
+                var unsettled = RestoreRecord.UnsettledProjects(recorded, needing, solutionDir);
+                if (unsettled.Count == 0)
+                {
+                    Console.Error.WriteLine(RestoreRecord.SkipLine(recorded));
+                    restoreFailures = RestoreRecord.RecordedFailures(recorded, needing, solutionDir);
+                    skippedChain = true;
+                }
+                else
+                {
+                    fallbackOnly = loadable
+                        .Where(e => unsettled.Contains(e.RelativePath, StringComparer.OrdinalIgnoreCase))
+                        .ToList();
+                }
+            }
+        }
+        else
+        {
+            // Nothing needs a restore: any record is stale by definition.
+            // Drop it, or a pre-assets entry could settle a need created by
+            // a later git clean until its expiry.
+            RestoreRecord.Delete(solutionPath);
+        }
+        var emitDegraded = skippedChain;
+        if (!skippedChain && needing.Count > 0)
+        {
+            RestoreChainResult chain;
+            try
+            {
+                chain = RestoreSolution(solutionPath, gateRestorePending, loadable, fallbackOnly);
+            }
+            catch (RestorePendingException)
+            {
+                // A gated solution-level step timed out (marker active, or
+                // the dotnet/VS/strip restore still running): no per-project
+                // attempt ran to completion on those paths, so the record
+                // keeps only its settled entries — but it IS written, so the
+                // expiry is not lost. The exit-75 contract is preserved.
+                WriteRestoreRecord(new List<string>(), new List<ProjectRestoreFailure>(), feedUnreachable: false);
+                throw;
+            }
+            emitDegraded = chain.RanPerProjectFallback;
+            // The record is written from the post-chain state: a restore can
+            // rewrite the lock file the fingerprint covers.
+            var next = WriteRestoreRecord(chain.AttemptedRelativePaths, chain.Failures, chain.FeedUnreachable);
+            if (chain.PendingRelativePath is not null && gateRestorePending)
+            {
+                // Exit 75 AFTER the record save: a gated per-project restore
+                // is still running, and the completed attempts must survive —
+                // the next run takes the fallback-only path and makes
+                // progress instead of restarting the whole chain — a throw
+                // before the save would discard them and stall indexing at
+                // the hub's three retries.
+                throw new RestorePendingException();
+            }
+            // Reporting for this load: the recorded failures that still
+            // need a restore (kept entries the fallback did not touch)
+            // plus the new ones — deduplicated, so a kept entry the
+            // budget-exhausted arm also reported not-attempted is counted
+            // once, with the current run's reason.
+            List<ProjectRestoreFailure> keptFailures = next is null
+                ? []
+                : next.Projects
+                    .Where(p => p.Failed
+                        && !chain.AttemptedRelativePaths.Contains(p.RelativePath, StringComparer.OrdinalIgnoreCase))
+                    .Select(p => RestoreRecord.ToFailure(p, solutionDir))
+                    .ToList();
+            restoreFailures = RestoreRecord.MergeFailures(keptFailures, chain.Failures);
+        }
+        if (emitDegraded && restoreFailures.Count > 0)
+        {
+            // INFO, never WARN — a restore failure (a dead private feed, for
+            // one) is environment state, not a symbol-index defect, and must
+            // not drive the caller-facing warning icon. The typed lines
+            // persist a per-repo degraded-restore record in the hub (todo
+            // #377) without touching the [WARN] channel; the not-indexed
+            // [WARN] line after the load is the one exception. Emitted from
+            // the merged set (recorded + new) so a skipped chain keeps the
+            // hub's record alive — the hub clears it when a rebuild
+            // re-observes no degraded restores.
+            foreach (var line in RestorePolicy.RestoreDegradedLines(
+                         restoreFailures.Select(f => (f.ProjectName, f.FirstError)).ToList()))
+            {
+                Console.Error.WriteLine(line);
+            }
+        }
+
+        // ── Restore record helpers (closures over the load state) ──
+
+        /// <summary>
+        /// The valid record for this solution, or null. The record is an
+        /// optional cache: a fingerprint or read failure reads as "no
+        /// record" and the full chain runs — never a failed load (a stale
+        /// .sln entry must not crash the index).
+        /// </summary>
+        RestoreRecord.Data? TryLoadRestoreRecord(string slnPath, string slnDir, List<string> paths)
+        {
+            try
+            {
+                return RestoreRecord.Load(
+                    slnPath,
+                    RestoreRecord.ComputeFingerprint(slnDir, paths, MsbuildRestore.ListInstalledSdks()),
+                    DateTime.UtcNow);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine(
+                    $"[INFO] restore record not usable ({ex.GetType().Name}: {ex.Message}) — running the full chain.");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Writes the record from the post-chain state — a restore can
+        /// rewrite the lock file the fingerprint covers — and returns the
+        /// data written, or null when nothing is left to remember and the
+        /// record was deleted. Save handles every write failure itself, so
+        /// the computed data is always returned and this load's report
+        /// never drops the kept failures over a locked record destination;
+        /// the catch below covers only the compute (fingerprint,
+        /// staleness reads) and reads as "no record".
+        /// </summary>
+        RestoreRecord.Data? WriteRestoreRecord(
+            List<string> attempted, List<ProjectRestoreFailure> failures, bool feedUnreachable)
+        {
+            try
+            {
+                var needingAfter = RestorePolicy.ProjectsNeedingRestore(projectPaths, solutionDir);
+                var next = RestoreRecord.BuildNext(
+                    recorded, attempted, failures, needingAfter,
+                    relative => RestorePolicy.HasUsableAssets(relative, solutionDir),
+                    feedUnreachable, DateTime.UtcNow);
+                if (next is null)
+                {
+                    RestoreRecord.Delete(solutionPath);
+                }
+                else
+                {
+                    RestoreRecord.Save(
+                        solutionPath,
+                        RestoreRecord.ComputeFingerprint(solutionDir, projectPaths, MsbuildRestore.ListInstalledSdks()),
+                        next);
+                }
+                return next;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine(
+                    $"[INFO] restore record not written ({ex.GetType().Name}: {ex.Message}) — continuing.");
+                return null;
+            }
         }
 
         // Restore-failed projects fall in two classes: with usable existing
