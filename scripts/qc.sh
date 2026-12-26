@@ -102,7 +102,7 @@ step "cargo test --workspace --lib" "cargo test --workspace --lib -- --nocapture
 # ── Step 5: cargo test --test '*' (CI: test-linux + test-windows) ──
 # ── Step 6: cargo clippy load-dynamic (CI: test-linux) ──
 if ! $FAST; then
-    step "cargo test --workspace (integration)" "cargo test --workspace --test '*' -- --nocapture --skip ignore 2>&1"
+    step "cargo test --workspace (integration)" "cargo test --workspace --test '*' -- --nocapture 2>&1"
     step "cargo clippy (load-dynamic)" "cargo clippy --no-default-features --features load-dynamic --all-targets -- -D warnings 2>&1"
 else
     # Compile-only: a test that is never compiled cannot fail locally. The
