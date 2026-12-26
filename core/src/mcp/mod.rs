@@ -1566,33 +1566,40 @@ impl CodesearchService {
         // advisory NOTE (environment state must not read as a store
         // failure in `qualify_empty_result`). Roots come from the config:
         // `alias_roots` covers only group fan-out, and the single-project
-        // path never fills it.
-        if let Some(ref serve_state) = self.serve_state {
-            let cfg = serve_state.config_snapshot();
-            if let Some(indexer) = self.symbol_registry.get(crate::constants::LANG_CSHARP) {
-                let aliases = project_alias
-                    .as_deref()
-                    .into_iter()
-                    .chain(store_aliases.iter().flatten().map(|s| s.as_str()));
-                if let Ok(mut noted) = RESTORE_DEGRADED_NOTED.get_or_init(Default::default).lock() {
-                    for alias in aliases {
-                        // Cost guard: a noted alias skips the LMDB read.
-                        if noted.contains(alias) {
-                            continue;
-                        }
-                        let Some(root) = cfg.resolve(alias) else {
-                            continue;
-                        };
-                        if !indexer.applies_to(&root) {
-                            continue;
-                        }
-                        let db_path = root.join(crate::constants::DB_DIR_NAME);
-                        if let Some(note) = restore_degraded_note(
-                            alias,
-                            indexer.restore_degraded(&db_path),
-                            &mut noted,
-                        ) {
-                            routing_warnings.push(note);
+        // path never fills it. Only tools that render `routing_warnings`
+        // may consume the note: `status` and `refresh_symbol_index` route
+        // through here but never read the warnings, so noting on their
+        // calls would burn the once-per-process note unseen.
+        if renders_routing_notes(tool_name) {
+            if let Some(ref serve_state) = self.serve_state {
+                let cfg = serve_state.config_snapshot();
+                if let Some(indexer) = self.symbol_registry.get(crate::constants::LANG_CSHARP) {
+                    let aliases = project_alias
+                        .as_deref()
+                        .into_iter()
+                        .chain(store_aliases.iter().flatten().map(|s| s.as_str()));
+                    if let Ok(mut noted) =
+                        RESTORE_DEGRADED_NOTED.get_or_init(Default::default).lock()
+                    {
+                        for alias in aliases {
+                            // Cost guard: a noted alias skips the LMDB read.
+                            if noted.contains(alias) {
+                                continue;
+                            }
+                            let Some(root) = cfg.resolve(alias) else {
+                                continue;
+                            };
+                            if !indexer.applies_to(&root) {
+                                continue;
+                            }
+                            let db_path = root.join(crate::constants::DB_DIR_NAME);
+                            if let Some(note) = restore_degraded_note(
+                                alias,
+                                indexer.restore_degraded(&db_path),
+                                &mut noted,
+                            ) {
+                                routing_warnings.push(note);
+                            }
                         }
                     }
                 }
@@ -2530,6 +2537,18 @@ fn indexing_refresh_warning(
     })
 }
 
+/// Tools whose answers render `routing_warnings` — the degraded-restore
+/// note (todo #377) may only be consumed by a call that actually shows
+/// it: `status` and `refresh_symbol_index` route through
+/// `resolve_routing` but never read the warnings, so noting there would
+/// burn the once-per-process note without the agent ever seeing it.
+fn renders_routing_notes(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "search" | "find" | "find_impact" | "explore" | "get_chunk"
+    )
+}
+
 /// Aliases that already carried their degraded-restore note this hub
 /// process (todo #377) — the record is per-repo environment state, and a
 /// note on every answer would train agents to skip warnings.
@@ -2552,7 +2571,9 @@ fn restore_degraded_note(
         return None;
     }
     noted.insert(alias.to_string());
-    Some(as_routing_note(record.hint()))
+    // Group fan-out notes several repos at once — an anonymous note per
+    // degraded repo is unactionable, so the note names its repo.
+    Some(as_routing_note(format!("'{alias}': {}", record.hint())))
 }
 
 /// Normalized comparison key for a project path: separators unified via the

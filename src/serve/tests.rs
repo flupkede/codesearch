@@ -6523,6 +6523,48 @@ async fn serve_refresh_fresh_noop_needs_no_helper() {
     assert_eq!(seen, Some(sha), "got: {outcome:?}");
 }
 
+/// A degraded-restore record must block the Fresh no-op (todo #377): the
+/// watcher ignores obj/, so at the same HEAD nothing else would ever
+/// trigger the rebuild that re-observes the restore state. Same seeding
+/// as the fresh no-op test plus the record; the dummy helper (exists,
+/// fails on execution) makes the fallthrough deterministic on every
+/// machine: availability passes, the pass runs and fails, and the pass
+/// result reaches the answer — `failed` with the error chain, never a
+/// `rebuilt` posed over the seeded sha==HEAD.
+#[tokio::test]
+#[serial]
+async fn serve_refresh_not_fresh_while_restore_degraded() {
+    let (_tmp, repo_path, bare) = state_with_repo("refreshdegraded");
+    std::fs::write(repo_path.join("FakeSolution.sln"), b"Solution File").unwrap();
+    let sha = git_head(&repo_path);
+    let _env = dummy_csharp_helper(&repo_path);
+    seed_scip_meta(
+        &repo_path.join(DB_DIR_NAME),
+        &[
+            (crate::constants::SCIP_HEAD_SHA_KEY, sha.as_str()),
+            (
+                crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+                r#"{"failed":1,"projects":[{"name":"Src/Broken.csproj","error":"error NU1301"}],"overflow":0}"#,
+            ),
+        ],
+    );
+    let state = std::sync::Arc::new(bare);
+
+    let outcome = state
+        .refresh_symbol_index("refreshdegraded", "csharp", 5)
+        .await;
+    assert!(
+        !matches!(outcome, SymbolRefreshOutcome::Fresh { .. }),
+        "a degraded record must force the rebuild path, got {outcome:?}"
+    );
+    assert!(
+        matches!(outcome, SymbolRefreshOutcome::Failed { .. }),
+        "the dummy helper fails the pass and the pass result must reach the \
+         answer: a failed rebuild over an index already at HEAD is Failed, \
+         never a posed Rebuilt — got {outcome:?}"
+    );
+}
+
 /// Serve busy: the pre-spawn slot check answers Busy while a rebuild for
 /// the same (alias, language) is in flight. The dummy helper exists so
 /// availability passes — the Busy check sits AFTER it in the chain.
@@ -6886,6 +6928,10 @@ fn repo_statuses_lightweight_carries_the_degraded_restore_hint() {
     assert!(
         hint.contains("3 project(s) failed their own restore (Broken.csproj, +2 more)"),
         "got: {hint}"
+    );
+    assert!(
+        hint.contains("refresh_symbol_index"),
+        "following the hint must clear the hint, got: {hint}"
     );
     assert!(hint.contains("dotnet restore"), "got: {hint}");
 }
@@ -7338,7 +7384,7 @@ async fn trigger_symbol_rebuild_clears_a_pre_mark_when_not_applicable() {
         .csharp_index_status
         .insert("naq".to_string(), CSharpIndexStatus::Indexing);
 
-    trigger_symbol_rebuild(
+    let _ = trigger_symbol_rebuild(
         "naq",
         &repo_path,
         &repo_path.join(DB_DIR_NAME),
@@ -10487,6 +10533,10 @@ async fn scopeable_answer_carries_the_degraded_restore_note_once() {
         first_text.contains("3 project(s) failed their own restore"),
         "the first scopeable answer must carry the degraded note, got: {first_text}"
     );
+    assert!(
+        first_text.contains("'degradednote':"),
+        "the note must name its repo, got: {first_text}"
+    );
 
     let second = service
         .find(rmcp::handler::server::wrapper::Parameters(
@@ -10509,6 +10559,66 @@ async fn scopeable_answer_carries_the_degraded_restore_note_once() {
     assert!(
         !second_text.contains("failed their own restore"),
         "the note fires once per process, got: {second_text}"
+    );
+}
+
+/// `refresh_symbol_index` routes through `resolve_routing` but never
+/// renders `routing_warnings` — it must not burn the once-per-process
+/// degraded note (todo #377): the first `find` still carries it. The
+/// dummy helper fails the refresh's rebuild fast — and a failed pass
+/// writes no meta, so the record (and the note) survive it.
+#[tokio::test]
+#[serial]
+async fn refresh_symbol_index_does_not_burn_the_degraded_restore_note() {
+    let (_tmp, repo_path, bare) = state_with_repo("degradedrefresh");
+    std::fs::write(repo_path.join("FakeSolution.sln"), "").unwrap();
+    let db = repo_path.join(DB_DIR_NAME);
+    seed_scip_meta(
+        &db,
+        &[(
+            crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+            r#"{"failed":1,"projects":[{"name":"Src/Broken.csproj","error":"error NU1301"}],"overflow":0}"#,
+        )],
+    );
+    std::fs::write(db.join("metadata.json"), "{\"dimensions\":384}").unwrap();
+    let _env = dummy_csharp_helper(&repo_path);
+    let state = std::sync::Arc::new(bare);
+    let service = crate::mcp::CodesearchService::new_for_serve(state).unwrap();
+
+    let _ = service
+        .refresh_symbol_index(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::RefreshSymbolsRequest {
+                language: Some("csharp".to_string()),
+                timeout_secs: Some(5),
+                project: Some("degradedrefresh".to_string()),
+                group: None,
+                cwd: None,
+            },
+        ))
+        .await
+        .expect("refresh must not error");
+
+    let first = service
+        .find(rmcp::handler::server::wrapper::Parameters(
+            crate::mcp::types::FindRequest {
+                kind: Some("definition".to_string()),
+                symbol: "Nothing".to_string(),
+                definition_kind: None,
+                limit: Some(5),
+                project: Some("degradedrefresh".to_string()),
+                group: None,
+                cwd: None,
+            },
+        ))
+        .await
+        .expect("find must not error");
+    let first_text = match first.content.first() {
+        Some(rmcp::model::ContentBlock::Text(t)) => t.text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        first_text.contains("failed their own restore"),
+        "the note must survive a refresh call, got: {first_text}"
     );
 }
 

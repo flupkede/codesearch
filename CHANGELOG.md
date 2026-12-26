@@ -71,6 +71,24 @@ finalized in place with a date — no renaming/migration step needed.
   vector graph anyway. The rebuild now runs only when the batched removal actually removed
   something; observed as a permanent ~1 core on a repo whose sibling session churned scratch,
   with every repo showing ready in the TUI.
+- **The degraded-restore hint now survives a dead feed and clears when followed.** The
+  write-or-clear record was cleared by the next rebuild while the feed was still dead: a failed
+  `dotnet restore` still writes fresh `project.assets.json`, so the freshness gate skipped
+  re-attempting and the rebuild re-observed nothing. The gate now also reads
+  `obj/project.nuget.cache` (`"success": false` re-triggers the restore). The per-project
+  fallback and the VS MSBuild step classify restore errors over stdout AND stderr (NU11xx/NU13xx
+  land on stdout — measured), so the record carries the real first error, and `doctor` shows it.
+  While a feed stays dead, that re-trigger repeats the whole restore chain on every helper load;
+  on a solution whose per-project fallback outlasts the restore timeout budget (300 s default),
+  the hub's three retries exhaust and indexing waits for the feed — the per-solution restore
+  record planned for card #377 removes the repeat. Following the hint now clears it: `refresh_symbol_index` no longer answers `fresh` at the same
+  HEAD while a record is set (the hint names it after `dotnet restore`), `status` and
+  `refresh_symbol_index` no longer burn the once-per-process advisory note (they route but
+  never render routing warnings), and the note names its repo. A failed refresh also stopped
+  posing as a rebuild: the local path never unwrapped the rebuild's own `Result` from the task
+  layer, and the serve path verified only the stored sha — on both, a failed pass over an index
+  already at HEAD answered `rebuilt`. The pass result now reaches the answer: `failed`, with
+  the error chain.
 
 ## [2.0.0]
 

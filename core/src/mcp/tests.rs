@@ -4269,6 +4269,10 @@ fn restore_degraded_note_emits_once_per_alias_as_advisory() {
     assert!(note.starts_with("NOTE: "), "got: {note}");
     assert!(note.contains("C# index degraded"), "got: {note}");
     assert!(
+        note.contains("'repo':"),
+        "the note names its repo, got: {note}"
+    );
+    assert!(
         super::restore_degraded_note("repo", Some(record.clone()), &mut noted).is_none(),
         "once per alias per process"
     );
@@ -4276,6 +4280,26 @@ fn restore_degraded_note_emits_once_per_alias_as_advisory() {
         super::restore_degraded_note("repo2", Some(record), &mut noted).is_some(),
         "another alias still gets its note"
     );
+}
+
+/// Only answer-rendering tools may consume the degraded-restore note
+/// (todo #377): `status` and `refresh_symbol_index` route through
+/// `resolve_routing` but never render `routing_warnings` — noting on
+/// their calls would burn the once-per-process note unseen.
+#[test]
+fn only_answer_tools_may_consume_the_degraded_note() {
+    for renders in ["search", "find", "find_impact", "explore", "get_chunk"] {
+        assert!(
+            super::renders_routing_notes(renders),
+            "{renders} renders routing warnings"
+        );
+    }
+    for silent in ["status", "refresh_symbol_index"] {
+        assert!(
+            !super::renders_routing_notes(silent),
+            "{silent} never reads routing warnings"
+        );
+    }
 }
 
 #[test]

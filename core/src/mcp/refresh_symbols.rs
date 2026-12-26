@@ -35,7 +35,7 @@ impl CodesearchService {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Bring a project's symbol index up to date with its current HEAD, blocking until done or the caller-given timeout.\n\nUSE AFTER `find_impact` reports `index_stale: true` or an `absent`/`stale` symbol_index state — e.g. at review time, when impact must reflect the code actually being reviewed. A fresh index (stored sha == HEAD) is a NO-OP and the answer says so.\n\nEach result carries `{\"language\", \"outcome\": {\"action\", ...}}` where action is:\n- `fresh` — nothing ran, `index_head_sha` already equals HEAD\n- `rebuilt` — the pass completed: `index_head_sha`, `duration_ms`, `warnings` (non-empty = possibly incomplete, like find_impact's warnings)\n- `timed_out` — the wait budget elapsed; the rebuild KEEPS RUNNING in the background, retry later\n- `busy` — a rebuild for this language is already running\n- `failed` — the pass did not bring the index to HEAD; the previous index stays live\n- `helper_missing` — install the backend (named in `hint`)\n- `not_applicable` — the language's entrypoint marker is absent at this root\n\nCOST: an actual rebuild runs the language's full SCIP pass (Rust: `rust-analyzer scip`; Python: `scip-python`; C#/TypeScript: their own helpers) — minutes on large repos. This is the only way Rust/Python indexes ever refresh besides the explicit CLI/REST reindex.\n\n`language` restricts the call to one backend; omitted = every language that applies to the repo root. `timeout_secs` bounds the WAIT per language (`0` = wait indefinitely; default 900, env `CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS`).\n\nIMPORTANT (multi-repo): in serve mode always pass `project` (or `cwd`) — the refresh must go through the serve orchestrator, an unrouted serve-mode call is refused."
+        description = "Bring a project's symbol index up to date with its current HEAD, blocking until done or the caller-given timeout.\n\nUSE AFTER `find_impact` reports `index_stale: true` or an `absent`/`stale` symbol_index state — e.g. at review time, when impact must reflect the code actually being reviewed — or after a `degraded` restore hint names this tool. A fresh index (stored sha == HEAD) is a NO-OP and the answer says so — unless a degraded-restore record is set: the index is then rebuilt even at the same HEAD, and repeating the call helps only after the restore cause itself is fixed.\n\nEach result carries `{\"language\", \"outcome\": {\"action\", ...}}` where action is:\n- `fresh` — nothing ran, `index_head_sha` already equals HEAD\n- `rebuilt` — the pass completed: `index_head_sha`, `duration_ms`, `warnings` (non-empty = possibly incomplete, like find_impact's warnings)\n- `timed_out` — the wait budget elapsed; the rebuild KEEPS RUNNING in the background, retry later\n- `busy` — a rebuild for this language is already running\n- `failed` — the pass did not bring the index to HEAD; the previous index stays live\n- `helper_missing` — install the backend (named in `hint`)\n- `not_applicable` — the language's entrypoint marker is absent at this root\n\nCOST: an actual rebuild runs the language's full SCIP pass (Rust: `rust-analyzer scip`; Python: `scip-python`; C#/TypeScript: their own helpers) — minutes on large repos. This is the only way Rust/Python indexes ever refresh besides the explicit CLI/REST reindex.\n\n`language` restricts the call to one backend; omitted = every language that applies to the repo root. `timeout_secs` bounds the WAIT per language (`0` = wait indefinitely; default 900, env `CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS`).\n\nIMPORTANT (multi-repo): in serve mode always pass `project` (or `cwd`) — the refresh must go through the serve orchestrator, an unrouted serve-mode call is refused."
     )]
     pub async fn refresh_symbol_index(
         &self,
@@ -210,11 +210,15 @@ async fn refresh_local(
             if !ix.applies_to(&r) {
                 return Probe::NotApplicable(ix.applicability_hint().to_string());
             }
-            // Fresh check BEFORE availability: a current index needs no helper.
+            // Fresh check BEFORE availability: a current index needs no
+            // helper — unless a degraded-restore record is set (todo #377):
+            // at the same HEAD nothing else would ever trigger the rebuild
+            // that re-observes the restore state.
             let head = crate::symbols::current_git_head(&r);
             let indexed = ix.index_head_sha(&d);
             let has_idx = ix.has_index(&d);
-            if has_idx && indexed.is_some() && indexed == head {
+            let degraded = ix.restore_degraded(&d).is_some();
+            if crate::symbols::fresh_shortcut(has_idx, indexed.clone(), head, degraded) {
                 if let Some(sha) = indexed {
                     return Probe::Fresh(sha);
                 }
@@ -276,6 +280,18 @@ async fn refresh_local(
         Err(_) => {
             return SymbolRefreshOutcome::Failed {
                 error: "refresh task was dropped before completing".to_string(),
+            }
+        }
+    };
+    // Two layers remain: the JoinError (task panicked) and, inside it, the
+    // rebuild's own Result. Peeling only the outer one — the historical
+    // shape — let a failed pass fall through to the verify, which answers
+    // `rebuilt` whenever the old index already sits at HEAD.
+    let built = match built {
+        Ok(built) => built,
+        Err(e) => {
+            return SymbolRefreshOutcome::Failed {
+                error: format!("refresh rebuild task panicked: {e}"),
             }
         }
     };

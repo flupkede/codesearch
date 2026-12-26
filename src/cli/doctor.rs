@@ -701,9 +701,15 @@ fn check_csharp_restore_degraded(project_path: &Path, db_path: &Path) -> Option<
     if !indexer.applies_to(project_path) || !indexer.has_index(db_path) {
         return None;
     }
-    indexer
-        .restore_degraded(db_path)
-        .map(|record| CheckResult::warn("C# restore state", record.hint()))
+    indexer.restore_degraded(db_path).map(|record| {
+        let mut message = record.hint();
+        // The stored first error is the one actionable detail (a dead
+        // feed's NU13xx line) — show it, or the field is write-only.
+        if let Some(first) = record.projects.iter().find(|p| !p.error.is_empty()) {
+            message.push_str(&format!(" First error: {}.", first.error));
+        }
+        CheckResult::warn("C# restore state", message)
+    })
 }
 
 pub fn diagnose(project_path: &Path) -> Result<DoctorReport> {
@@ -1084,6 +1090,11 @@ mod tests {
         assert!(
             result.message.contains("dotnet restore"),
             "got: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("error NU1101"),
+            "the stored first error must be shown, got: {}",
             result.message
         );
     }
