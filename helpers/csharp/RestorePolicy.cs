@@ -86,11 +86,12 @@ internal static class RestorePolicy
 
     /// <summary>
     /// True when at least one project lacks <c>obj/project.assets.json</c>, has
-    /// one older than its .csproj, or has one older than ANY restore input
+    /// one older than its .csproj, has one older than ANY restore input
     /// (<see cref="RestoreInputs"/>) found walking up from the project dir to
-    /// the solution dir and the repo root. False means every project has fresh
-    /// assets and restore can be skipped entirely — the steady state of an
-    /// actively developed repo.
+    /// the solution dir and the repo root, or has an <c>obj/project.nuget.cache</c>
+    /// recording its last restore as failed. False means every project has
+    /// fresh assets and restore can be skipped entirely — the steady state of
+    /// an actively developed repo.
     /// </summary>
     public static bool NeedsRestore(IEnumerable<string> projectRelativePaths, string solutionDir)
     {
@@ -113,8 +114,36 @@ internal static class RestorePolicy
             {
                 return true;
             }
+            if (LastRestoreFailed(projectDir))
+            {
+                return true;
+            }
         }
         return false;
+    }
+
+    /// <summary>
+    /// True when the project's own <c>obj/project.nuget.cache</c> records the
+    /// last restore as failed: a failed restore still writes a fresh
+    /// <c>project.assets.json</c> (measured: exit 1, assets newer than the
+    /// csproj), so freshness alone would never re-attempt and a dead feed
+    /// would look healthy on every later reindex. Missing, locked or
+    /// unparsable cache reads as healthy — the flag only ever adds a
+    /// restore attempt, never blocks one.
+    /// </summary>
+    private static bool LastRestoreFailed(string projectDir)
+    {
+        var cachePath = Path.Combine(projectDir, "obj", "project.nuget.cache");
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cachePath));
+            return doc.RootElement.TryGetProperty("success", out var success)
+                && success.ValueKind == System.Text.Json.JsonValueKind.False;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>

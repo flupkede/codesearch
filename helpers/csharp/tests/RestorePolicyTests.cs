@@ -72,6 +72,55 @@ public class RestorePolicyTests : IDisposable
         Assert.True(RestorePolicy.NeedsRestore(new[] { @"src\Acme.Core\Acme.Core.csproj" }, _solutionDir));
     }
 
+    private void AddNugetCache(string projectRelativePath, string json)
+    {
+        var projectPath = Path.Combine(
+            _solutionDir, projectRelativePath.Replace('\\', Path.DirectorySeparatorChar));
+        var objDir = Path.Combine(Path.GetDirectoryName(projectPath)!, "obj");
+        Directory.CreateDirectory(objDir);
+        File.WriteAllText(Path.Combine(objDir, "project.nuget.cache"), json);
+    }
+
+    /// <summary>
+    /// A failed restore still writes FRESH project.assets.json (measured:
+    /// exit 1, assets newer than the csproj), so freshness alone would
+    /// never re-attempt and a dead feed would read healthy on every later
+    /// reindex. The nuget.cache success flag is the durable failure signal.
+    /// </summary>
+    [Fact]
+    public void FailedNugetCacheRetriggersRestoreDespiteFreshAssets()
+    {
+        AddProject(@"src\Acme.Core\Acme.Core.csproj", withAssets: true);
+        AddNugetCache(@"src\Acme.Core\Acme.Core.csproj", "{\"version\": 2, \"success\": false}");
+
+        Assert.True(RestorePolicy.NeedsRestore(
+            new[] { @"src\Acme.Core\Acme.Core.csproj" }, _solutionDir));
+    }
+
+    [Fact]
+    public void SuccessfulNugetCacheWithFreshAssetsSkipsRestore()
+    {
+        AddProject(@"src\Acme.Core\Acme.Core.csproj", withAssets: true);
+        AddNugetCache(@"src\Acme.Core\Acme.Core.csproj", "{\"version\": 2, \"success\": true}");
+
+        Assert.False(RestorePolicy.NeedsRestore(
+            new[] { @"src\Acme.Core\Acme.Core.csproj" }, _solutionDir));
+    }
+
+    /// <summary>
+    /// A missing, locked or unparsable cache reads as healthy: the flag
+    /// only ever adds a restore attempt, never blocks one.
+    /// </summary>
+    [Fact]
+    public void UnparsableNugetCacheReadsHealthy()
+    {
+        AddProject(@"src\Acme.Core\Acme.Core.csproj", withAssets: true);
+        AddNugetCache(@"src\Acme.Core\Acme.Core.csproj", "not json at all");
+
+        Assert.False(RestorePolicy.NeedsRestore(
+            new[] { @"src\Acme.Core\Acme.Core.csproj" }, _solutionDir));
+    }
+
     [Fact]
     public void EmptyProjectListSkipsRestore()
     {
@@ -104,12 +153,6 @@ public class RestorePolicyTests : IDisposable
         }
     }
 
-    /// <summary>
-    /// Pins the timeout contract for the serve path: the wait expiring must
-    /// announce a restore that is STILL RUNNING in the background, never a
-    /// killed one — a kill would waste all of the restore's work — and name
-    /// the gating that index/find-refs runs apply while it finishes.
-    /// </summary>
     /// <summary>
     /// Pins the timeout contract for the serve path: the wait expiring must
     /// announce a restore that is STILL RUNNING in the background, never a

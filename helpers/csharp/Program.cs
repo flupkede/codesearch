@@ -818,7 +818,7 @@ public static class Program
             {
                 return VsRestoreOutcome.Failed;
             }
-            _ = process.StandardOutput.ReadToEndAsync();
+            var stdoutDrain = process.StandardOutput.ReadToEndAsync();
             var stderrDrain = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(timeoutSeconds * 1000))
             {
@@ -838,9 +838,13 @@ public static class Program
             {
                 return VsRestoreOutcome.Restored;
             }
+            // Same stream fact as the per-project fallback: restore errors
+            // print to stdout on current dotnet hosts — classify over both.
+            var restoreOutput = stdoutDrain.GetAwaiter().GetResult()
+                + Environment.NewLine + stderrDrain.GetAwaiter().GetResult();
             Console.Error.WriteLine(
                 "[INFO] VS MSBuild restore failed" +
-                RestorePolicy.ExtractRestoreErrors(stderrDrain.GetAwaiter().GetResult()));
+                RestorePolicy.ExtractRestoreErrors(restoreOutput));
             return VsRestoreOutcome.Failed;
         }
         catch (RestorePendingException)
@@ -913,7 +917,7 @@ public static class Program
                         "dotnet could not be started"));
                     continue;
                 }
-                _ = process.StandardOutput.ReadToEndAsync();
+                var stdoutDrain = process.StandardOutput.ReadToEndAsync();
                 var stderrDrain = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(remainingMs))
                 {
@@ -936,10 +940,16 @@ public static class Program
                 }
                 if (process.ExitCode != 0)
                 {
+                    // NU11xx/NU13xx detail lands on STDOUT on current dotnet
+                    // hosts (measured: a dead local source prints NU1301 to
+                    // stdout, stderr stays empty) — classify over both, as
+                    // the solution restore does.
+                    var restoreOutput = stdoutDrain.GetAwaiter().GetResult()
+                        + Environment.NewLine + stderrDrain.GetAwaiter().GetResult();
                     failures.Add(new ProjectRestoreFailure(
                         Path.GetFileNameWithoutExtension(entry.RelativePath),
                         entry.RelativePath,
-                        RestorePolicy.ExtractRestoreErrors(stderrDrain.GetAwaiter().GetResult())
+                        RestorePolicy.ExtractRestoreErrors(restoreOutput)
                             .Replace(" Restore output: ", "").Trim()));
                 }
             }
