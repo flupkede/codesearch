@@ -16,6 +16,25 @@ finalized in place with a date — no renaming/migration step needed.
 
 ## [2.0.1]
 
+### Changed
+
+- **CI runs ~15 min instead of ~36 min.** The xunit suite's `dotnet restore`
+  spawns now pass `-m:1 -nr:false` (leftover MSBuild nodes held the child's
+  pipes open to EOF, so every suite waited out the 15-min node idle timeout —
+  213 tests run in 14 s now); the C# integration step runs only the
+  `symbols_csharp_test` suite it exists for instead of every integration test;
+  the C# change gate diffs `origin/develop...HEAD` on topic branches (a
+  cancelled earlier push can no longer lose the C# run) and also reacts to
+  `core/src/symbols/`, the test file and `ci.yml`; `cargo fmt` runs first on
+  test-linux so a formatting error fails in seconds; every CI job carries
+  `timeout-minutes: 30` so a new hang fails instead of hiding. The auto bump
+  commit (PAT push, re-triggers CI and CodeQL) gets its own concurrency group
+  and is skipped by every job, so exactly one CI and one CodeQL run validate
+  each merge; CodeQL drops its `cargo build` step (Rust analysis is build-mode
+  `none` now) and cargo caching moves to `Swatinem/rust-cache` (pinned by SHA),
+  whose lock-key fallback stops the version bump from orphaning a ~2.3 GB
+  cache entry on every merge.
+
 ### Added
 
 - **Per-solution restore record in the C# helper (todo #377 stages 1+5).** `scip-csharp` no longer

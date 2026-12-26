@@ -8,10 +8,11 @@ name: Bump develop version
 #     can't be a tag-push-triggered automation). Patch resets to 0 on minor.
 #   - Major on breaking changes (manual `--type major`).
 #
-# The bot pushes the bump commit back to develop. A push made with GITHUB_TOKEN
-# does NOT re-trigger workflows (prevents loops), so this also will not kick off
-# ci.yml's `on: push: branches: [develop]` for the bump commit — the merged PR's
-# own CI already validated the code.
+# The bot pushes the bump commit back to develop with a PAT, and a PAT push
+# DOES re-trigger workflows — ci.yml and codeql.yml each see a second run per
+# merge. Both skip on the "chore: bump version to " commit message instead
+# (see their job-level `if`s), and ci.yml gives the bump push its own
+# concurrency group so it cannot cancel the merge commit's run.
 #
 # ⚠️ ONE-TIME SETUP REQUIRED — the "block develop" ruleset (id 15793147) enforces
 # a pull_request rule (1 review + code-owner review) on refs/heads/develop, and
