@@ -728,9 +728,9 @@ public static class Program
             // partial chain keeps the hub's degraded record complete. A
             // pending per-project restore is reported through the result,
             // never thrown here: the caller writes the record from the
-            // completed attempts first and gates after (review round 1: the
-            // throw discarded them, so every gated retry restarted the
-            // whole chain).
+            // completed attempts first and gates after — a throw would
+            // discard them, so every gated retry would restart the whole
+            // chain.
             return new RestoreChainResult(
                 fallbackFailures,
                 fallbackAttempted,
