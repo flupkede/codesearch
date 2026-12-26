@@ -72,7 +72,7 @@ internal static class MsbuildTestWorkspace
         if (directories.All(d => File.Exists(Path.Combine(d, "obj", "project.assets.json"))))
             return;
 
-        var psi = new ProcessStartInfo("dotnet", $"restore \"{path}\"")
+        var psi = new ProcessStartInfo("dotnet", $"restore \"{path}\" -m:1 -nr:false")
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,

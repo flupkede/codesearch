@@ -21,7 +21,11 @@ jobs:
     # events to develop/master (where the token has full write scopes per
     # the `permissions:` block below), so merged code is still scanned —
     # this only skips the redundant, upload-failing fork-PR run.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Also skip the auto bump commit on develop: it is pushed with a PAT
+    # (so it re-triggers this workflow) and its diff is only version
+    # strings — the merge commit's own push already ran the analysis, so
+    # this is the second identical CodeQL run per merge.
+    if: "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     permissions:
       actions: read
       contents: read
@@ -53,9 +57,10 @@ jobs:
           key: ${{ runner.os }}-ort-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-ort-
 
-      - name: Build Rust
-        run: cargo build --verbose
-
+      # No `cargo build` step: Rust CodeQL analysis runs build-mode `none`
+      # (GA since 2025-10-14, github.blog/changelog/2025-10-14) — the
+      # extractor needs no compiled artifacts, so the 2.5 min build that
+      # existed only to feed it is gone.
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:

@@ -234,14 +234,14 @@ public class AnalyzerStripTests : IDisposable
         var csprojBefore = File.ReadAllBytes(csprojPath);
 
         // 1) Plain restore: NU1101 — today's degradation trigger.
-        var plain = RunDotnet($"restore \"{csprojPath}\" --nologo -v q --ignore-failed-sources");
+        var plain = RunDotnet($"restore \"{csprojPath}\" --nologo -v q --ignore-failed-sources -m:1 -nr:false");
         Assert.NotEqual(0, plain.ExitCode);
 
         // 2) Strip-targets retry: succeeds, assets written.
         var targetsPath = Path.Combine(_root, "proj-strip-analyzers.targets");
         File.WriteAllText(targetsPath, AnalyzerStrip.TargetsFileContent(["Missing.Analyzer.Package.X"]));
         var stripped = RunDotnet(
-            $"restore \"{csprojPath}\" --nologo -v q --ignore-failed-sources " +
+            $"restore \"{csprojPath}\" --nologo -v q --ignore-failed-sources -m:1 -nr:false " +
             $"-p:CustomBeforeMicrosoftCommonTargets=\"{targetsPath}\"");
         Assert.Equal(0, stripped.ExitCode);
         Assert.True(File.Exists(Path.Combine(projDir, "obj", "project.assets.json")));
