@@ -445,12 +445,6 @@ public static class Program
         return workspace;
     }
 
-    /// A project whose own restore failed during the per-project fallback.
-    /// With usable existing assets it is still indexed — its compilation
-    /// diagnostics are restore-caused (reported as [INFO], never driving the
-    /// warning icon); without assets it is excluded from the load entirely.
-    private sealed record ProjectRestoreFailure(string ProjectName, string RelativePath, string FirstError);
-
     /// <summary>
     /// Restores the solution before the design-time load. MSBuildWorkspace
     /// does not restore: with stale or missing obj/project.assets.json,
@@ -590,7 +584,9 @@ public static class Program
                             return loadable.Select(e => new ProjectRestoreFailure(
                                 Path.GetFileNameWithoutExtension(e.RelativePath),
                                 e.RelativePath,
-                                "not attempted — a VS MSBuild restore is still running")).ToList();
+                                "not attempted — a VS MSBuild restore is still running",
+                                Attempted: false,
+                                ErrorCode: null)).ToList();
                     }
                     // Failed → the per-project fallback below still runs: in a
                     // mixed-TFM solution it recovers the projects the CLI CAN
@@ -625,7 +621,9 @@ public static class Program
                         return loadable.Select(e => new ProjectRestoreFailure(
                             Path.GetFileNameWithoutExtension(e.RelativePath),
                             e.RelativePath,
-                            "not attempted — an analyzer-strip restore is still running")).ToList();
+                            "not attempted — an analyzer-strip restore is still running",
+                            Attempted: false,
+                            ErrorCode: null)).ToList();
                 }
                 // Failed → the per-project fallback below still runs: in a
                 // mixed-TFM solution it recovers the projects the CLI CAN
@@ -651,6 +649,9 @@ public static class Program
                 // caller-facing warning icon. The typed [RESTORE-DEGRADED]
                 // lines below persist a per-repo degraded-restore record in
                 // the hub (todo #377) without touching the [WARN] channel.
+                // The one exception is the not-indexed [WARN] line printed
+                // after the load: projects missing from the index are
+                // coverage, not environment state.
                 Console.Error.WriteLine(
                     "[INFO] " + header +
                     $" {fallback.Count} project(s) failed their own restore; continuing with a degraded index.");
@@ -894,7 +895,9 @@ public static class Program
                 failures.AddRange(loadable.Skip(i).Select(e => new ProjectRestoreFailure(
                     Path.GetFileNameWithoutExtension(e.RelativePath),
                     e.RelativePath,
-                    "not attempted — per-project restore budget exhausted")));
+                    "not attempted — per-project restore budget exhausted",
+                    Attempted: false,
+                    ErrorCode: null)));
                 break;
             }
             var projectPath = Path.GetFullPath(Path.Combine(solutionDir, entry.RelativePath));
@@ -914,7 +917,9 @@ public static class Program
                     failures.Add(new ProjectRestoreFailure(
                         Path.GetFileNameWithoutExtension(entry.RelativePath),
                         entry.RelativePath,
-                        "dotnet could not be started"));
+                        "dotnet could not be started",
+                        Attempted: true,
+                        ErrorCode: null));
                     continue;
                 }
                 var stdoutDrain = process.StandardOutput.ReadToEndAsync();
@@ -935,7 +940,9 @@ public static class Program
                     failures.AddRange(loadable.Skip(i).Select(e => new ProjectRestoreFailure(
                         Path.GetFileNameWithoutExtension(e.RelativePath),
                         e.RelativePath,
-                        "not attempted — a per-project restore is still running (budget exhausted)")));
+                        "not attempted — a per-project restore is still running (budget exhausted)",
+                        Attempted: false,
+                        ErrorCode: null)));
                     break;
                 }
                 if (process.ExitCode != 0)
@@ -950,7 +957,9 @@ public static class Program
                         Path.GetFileNameWithoutExtension(entry.RelativePath),
                         entry.RelativePath,
                         RestorePolicy.ExtractRestoreErrors(restoreOutput)
-                            .Replace(" Restore output: ", "").Trim()));
+                            .Replace(" Restore output: ", "").Trim(),
+                        Attempted: true,
+                        ErrorCode: RestorePolicy.FirstErrorCode(restoreOutput)));
                 }
             }
             catch (RestorePendingException)
@@ -965,7 +974,9 @@ public static class Program
                 failures.Add(new ProjectRestoreFailure(
                     Path.GetFileNameWithoutExtension(entry.RelativePath),
                     entry.RelativePath,
-                    $"could not start ({ex.GetType().Name})"));
+                    $"could not start ({ex.GetType().Name})",
+                    Attempted: true,
+                    ErrorCode: null));
             }
         }
         return failures;
@@ -1075,16 +1086,18 @@ public static class Program
 
         // Restore-failed projects fall in two classes: with usable existing
         // assets they are indexed as usual — their compile diagnostics are
-        // code-health ([INFO], never the warning icon); without any assets
-        // there is nothing to compile against and they are excluded outright.
+        // code-health ([INFO], never the warning icon; the not-indexed
+        // [WARN] line below is the one exception, naming projects the index
+        // does not contain); without any assets there is nothing to compile
+        // against and they are excluded outright.
         var noAssets = restoreFailures
             .Where(f => !RestorePolicy.HasUsableAssets(f.RelativePath, solutionDir))
             .ToList();
         if (noAssets.Count > 0)
         {
             Console.Error.WriteLine(
-                $"[INFO] Excluding {noAssets.Count} project(s) with no usable package assets " +
-                $"(not indexed): {string.Join(", ", noAssets.Select(f => f.RelativePath))}");
+                $"[INFO] Excluding {noAssets.Count} project(s) with no usable package assets: " +
+                $"{string.Join(", ", noAssets.Select(f => f.RelativePath))}");
         }
 
         // Log skipped projects
@@ -1125,6 +1138,7 @@ public static class Program
         {
             await workspace.OpenSolutionAsync(tempSlnPath).ConfigureAwait(false);
             Console.Error.WriteLine($"Loaded {workspace.CurrentSolution.Projects.Count()} project(s) from filtered solution");
+            WriteNotIndexedWarning(workspace, solutionDir, noAssets, restoreFailures);
             return; // Success!
         }
         catch (Exception ex)
@@ -1190,6 +1204,31 @@ public static class Program
         }
 
         Console.Error.WriteLine($"Loaded {loaded}/{supported.Count} project(s) individually");
+        WriteNotIndexedWarning(workspace, solutionDir, noAssets, restoreFailures);
+    }
+
+    /// <summary>
+    /// Prints the one restore-state line that may carry [WARN]: the projects
+    /// the index does NOT contain (no usable assets, excluded from the load,
+    /// not pulled back in through a ProjectReference). Nothing missing → no
+    /// line. Printed after the load on both paths, because only the loaded
+    /// workspace can prove an excluded project was not referenced back in.
+    /// </summary>
+    private static void WriteNotIndexedWarning(
+        MSBuildWorkspace workspace,
+        string solutionDir,
+        List<ProjectRestoreFailure> noAssets,
+        List<ProjectRestoreFailure> restoreFailures)
+    {
+        var line = RestorePolicy.NotIndexedWarning(
+            noAssets.Select(f => f.RelativePath).ToList(),
+            restoreFailures,
+            solutionDir,
+            workspace.CurrentSolution.Projects.Select(p => p.FilePath).OfType<string>());
+        if (line is not null)
+        {
+            Console.Error.WriteLine(line);
+        }
     }
 
     /// <summary>

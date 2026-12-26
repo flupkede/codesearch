@@ -378,4 +378,161 @@ public class RestorePolicyTests : IDisposable
         Assert.True(RestorePolicy.NeedsRestore(
             new[] { @"src\Acme.Core\Acme.Core.csproj" }, _solutionDir));
     }
+
+    /// <summary>
+    /// A long project path must not eat the excerpt budget before the reason:
+    /// the excerpt starts at "error XX1234:" when the line carries a code.
+    /// </summary>
+    [Fact]
+    public void ExtractRestoreErrorsStartsAtTheErrorCode()
+    {
+        var path = new string('x', 120);
+        var output = path + @"\src\Acme.Core.csproj : error NU1101: " + new string('y', 200);
+
+        var detail = RestorePolicy.ExtractRestoreErrors(output);
+
+        Assert.Contains("error NU1101:", detail);
+        Assert.DoesNotContain(path, detail);
+        Assert.DoesNotContain("Acme.Core.csproj", detail);
+        var segment = detail.Replace(" Restore output: ", "");
+        Assert.True(segment.Length <= 160, $"excerpt capped, got {segment.Length}");
+        Assert.EndsWith("...", segment);
+    }
+
+    /// <summary>
+    /// The not-indexed [WARN] line: names without path or extension, in
+    /// solution order, at most three, with the overflow count.
+    /// </summary>
+    [Fact]
+    public void NotIndexedLineCapsNamesAtThreeAndCountsOverflow()
+    {
+        var line = RestorePolicy.NotIndexedWarning(
+            new[]
+            {
+                @"src\Alpha\Alpha.csproj", @"src\Beta\Beta.csproj", @"src\Gamma\Gamma.csproj",
+                @"src\Delta\Delta.csproj", @"src\Epsilon\Epsilon.csproj",
+            },
+            new List<ProjectRestoreFailure>(),
+            _solutionDir,
+            Array.Empty<string>());
+
+        Assert.StartsWith("[WARN] 5 project(s) not indexed, restore not finished: ", line);
+        Assert.Contains("Alpha, Beta, Gamma (+2 more)", line);
+        Assert.EndsWith(". Run dotnet restore, then refresh_symbol_index.", line);
+    }
+
+    /// <summary>
+    /// The whole line stays within the 200-char wire budget even with long
+    /// names — the hub cuts at 220, and the trailing advice must survive.
+    /// The first name is shortened when it alone does not fit.
+    /// </summary>
+    [Fact]
+    public void NotIndexedLineStaysInBudgetWithLongNames()
+    {
+        var longName = new string('P', 90);
+        var excluded = Enumerable.Range(1, 4)
+            .Select(i => $@"src\{longName}{i}\{longName}{i}.csproj")
+            .ToList();
+
+        var line = RestorePolicy.NotIndexedWarning(
+            excluded, new List<ProjectRestoreFailure>(), _solutionDir, Array.Empty<string>());
+
+        Assert.NotNull(line);
+        Assert.StartsWith("[WARN] 4 project(s) not indexed, restore not finished: ", line);
+        Assert.True(line.Length <= RestorePolicy.NotIndexedLineBudget,
+            $"line within budget, got {line.Length}");
+        Assert.EndsWith(". Run dotnet restore, then refresh_symbol_index.", line);
+        Assert.DoesNotContain(longName, line); // the first name was shortened
+    }
+
+    /// <summary>
+    /// "restore failed" when any listed project was attempted, "restore not
+    /// finished" when none was (another restore still running, budget
+    /// exhausted) — and the latter also when no failure record exists at all.
+    /// </summary>
+    [Fact]
+    public void NotIndexedWordingFailedWhenAttemptedNotFinishedOtherwise()
+    {
+        var attempted = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj" },
+            new List<ProjectRestoreFailure>
+            {
+                new("Alpha", @"src\Alpha\Alpha.csproj", "err", Attempted: true, ErrorCode: null),
+            },
+            _solutionDir, Array.Empty<string>());
+        Assert.Contains("restore failed", attempted);
+
+        var notAttempted = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj" },
+            new List<ProjectRestoreFailure>
+            {
+                new("Alpha", @"src\Alpha\Alpha.csproj", "not attempted", Attempted: false, ErrorCode: null),
+            },
+            _solutionDir, Array.Empty<string>());
+        Assert.Contains("restore not finished", notAttempted);
+
+        var noRecord = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj" },
+            new List<ProjectRestoreFailure>(),
+            _solutionDir, Array.Empty<string>());
+        Assert.Contains("restore not finished", noRecord);
+    }
+
+    /// <summary>
+    /// The line carries the first known error code in brackets, and leaves the
+    /// brackets out when there is none.
+    /// </summary>
+    [Fact]
+    public void NotIndexedLineWithAndWithoutErrorCode()
+    {
+        var withCode = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj", @"src\Beta\Beta.csproj" },
+            new List<ProjectRestoreFailure>
+            {
+                new("Alpha", @"src\Alpha\Alpha.csproj", "err", Attempted: false, ErrorCode: null),
+                new("Beta", @"src\Beta\Beta.csproj", "err", Attempted: true, ErrorCode: "NU1101"),
+            },
+            _solutionDir, Array.Empty<string>());
+        Assert.Contains("restore failed (NU1101): ", withCode);
+
+        var withoutCode = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj" },
+            new List<ProjectRestoreFailure>
+            {
+                new("Alpha", @"src\Alpha\Alpha.csproj", "err", Attempted: true, ErrorCode: null),
+            },
+            _solutionDir, Array.Empty<string>());
+        Assert.Contains("restore failed: ", withoutCode);
+        Assert.DoesNotContain("restore failed (", withoutCode);
+    }
+
+    /// <summary>
+    /// An excluded project can still be pulled into the workspace through a
+    /// ProjectReference — it is indexed and must not be listed. Nothing
+    /// missing prints nothing at all.
+    /// </summary>
+    [Fact]
+    public void ExcludedProjectLoadedAnywayIsNotListed()
+    {
+        var alphaPath = Path.GetFullPath(Path.Combine(
+            _solutionDir, @"src\Alpha\Alpha.csproj".Replace('\\', Path.DirectorySeparatorChar)));
+
+        var line = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj", @"src\Beta\Beta.csproj" },
+            new List<ProjectRestoreFailure>(),
+            _solutionDir,
+            new[] { alphaPath });
+
+        Assert.NotNull(line);
+        Assert.Contains("1 project(s) not indexed", line);
+        Assert.Contains("Beta", line);
+        Assert.DoesNotContain("Alpha", line);
+
+        var nothing = RestorePolicy.NotIndexedWarning(
+            new[] { @"src\Alpha\Alpha.csproj" },
+            new List<ProjectRestoreFailure>(),
+            _solutionDir,
+            new[] { alphaPath });
+        Assert.Null(nothing);
+    }
 }

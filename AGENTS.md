@@ -377,7 +377,7 @@ repeats the whole restore chain on every helper load, and a solution whose per-p
 fallback outlasts the 300 s budget exhausts the hub's three retries — indexing stalls with
 no degraded record.
 
-- [ ] stage 1: `ProjectRestoreFailure` moves to RestorePolicy.cs with `Attempted` and
+- [x] stage 1: `ProjectRestoreFailure` moves to RestorePolicy.cs with `Attempted` and
       `ErrorCode`; `ExtractRestoreErrors` starts each excerpt at `error XX1234:`; the
       not-indexed warning (pure line builder, printed after the workspace load on both
       paths); INFO-never-WARN comments name the exception; RestorePolicyTests
