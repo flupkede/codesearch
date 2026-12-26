@@ -11634,7 +11634,20 @@ async fn compact_bounded_reports_done_timedout_and_failed_arms() {
         .compact_bounded(db_dir, std::time::Duration::ZERO)
         .await
     {
-        CompactBounded::TimedOut(secs) => assert_eq!(secs, 0),
+        CompactBounded::TimedOut { secs, task } => {
+            assert_eq!(secs, 0);
+            // The timed-out compact keeps running on the blocking pool, and
+            // the #[tokio::test] runtime drop joins in-flight blocking tasks
+            // — a wedged copy would hang the whole test until job cancel
+            // (CI: 56 min) instead of failing it. Drain the leaked run here
+            // so a wedge surfaces as a fast panic naming the error.
+            match tokio::time::timeout(std::time::Duration::from_secs(60), task).await {
+                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Err(e))) => panic!("leaked compact failed: {e:#}"),
+                Ok(Err(join)) => panic!("leaked compact task panicked: {join}"),
+                Err(_) => panic!("leaked compact still running after 60s — wedged copy"),
+            }
+        }
         other => panic!("a zero bound must surface as TimedOut, got {other:?}"),
     }
 }
