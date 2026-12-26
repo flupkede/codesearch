@@ -599,7 +599,7 @@ fn restore_degraded_hint_renders_names_overflow_and_fix() {
     );
     assert!(hint.contains("C# index degraded"), "got: {hint}");
     assert!(
-        hint.contains("run 'dotnet restore' on the solution to fix"),
+        hint.contains("run 'dotnet restore' on the solution, then refresh_symbol_index, to fix"),
         "got: {hint}"
     );
 
@@ -611,7 +611,7 @@ fn restore_degraded_hint_renders_names_overflow_and_fix() {
     assert_eq!(
         bare.hint(),
         "1 project(s) failed their own restore — C# index degraded; \
-         run 'dotnet restore' on the solution to fix"
+         run 'dotnet restore' on the solution, then refresh_symbol_index, to fix"
     );
 }
 

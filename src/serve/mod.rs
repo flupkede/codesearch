@@ -63,7 +63,9 @@ use crate::index::{
     SymbolRebuildSignal,
 };
 use crate::mcp::types::HealthResponse;
-use crate::symbols::{csharp, RebuildScope, SymbolIndexState, SymbolIndexerRegistry};
+use crate::symbols::{
+    csharp, RebuildScope, RebuildSummary, SymbolIndexState, SymbolIndexerRegistry,
+};
 
 // ---------------------------------------------------------------------------
 // Network auth configuration (captured at startup, passed to middleware)
@@ -1919,7 +1921,7 @@ impl ServeState {
         // The closure owns a registry clone: `Registry::get` returns a
         // borrowed `&dyn SymbolIndexer`, and `spawn_blocking` demands
         // 'static.
-        let (head, indexed, has_idx) = {
+        let (head, indexed, has_idx, degraded) = {
             let reg = self.symbol_registry.clone();
             let l = lang.to_string();
             let p = path.clone();
@@ -1929,13 +1931,18 @@ impl ServeState {
                     crate::symbols::current_git_head(&p),
                     ix.index_head_sha(&d),
                     ix.has_index(&d),
+                    // A degraded-restore record must survive while the
+                    // feed is dead (todo #377): the watcher ignores obj/,
+                    // so at the same HEAD nothing else would ever trigger
+                    // the rebuild that re-observes the restore state.
+                    ix.restore_degraded(&d).is_some(),
                 ),
-                None => (None, None, false),
+                None => (None, None, false, false),
             })
             .await
-            .unwrap_or((None, None, false))
+            .unwrap_or((None, None, false, false))
         };
-        if has_idx && indexed.is_some() && indexed == head {
+        if crate::symbols::fresh_shortcut(has_idx, indexed.clone(), head.clone(), degraded) {
             if let Some(sha) = indexed {
                 return SymbolRefreshOutcome::Fresh {
                     index_head_sha: sha,
@@ -1951,7 +1958,8 @@ impl ServeState {
             return SymbolRefreshOutcome::Busy;
         }
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<Option<Result<RebuildSummary, anyhow::Error>>>();
         let st = Arc::clone(self);
         let a = alias.to_string();
         let l = lang.to_string();
@@ -1961,25 +1969,40 @@ impl ServeState {
             // The slot claim happens INSIDE trigger_symbol_rebuild, after
             // this task starts — the pre-spawn `symbol_rebuild_running`
             // check above cannot close the concurrent-start window. The
-            // bool closes it: a refused claim (the only skip reason left
+            // Option closes it: a refused claim (the only skip reason left
             // here — applicability was already checked) answers `busy`
             // instead of misreading the untouched index as a failure.
-            let ran = trigger_symbol_rebuild(&a, &p, &d, &st, &l).await;
-            let _ = tx.send(ran);
+            let outcome = trigger_symbol_rebuild(&a, &p, &d, &st, &l).await;
+            let _ = tx.send(outcome);
         });
         let started = std::time::Instant::now();
         if timeout_secs == 0 {
-            if !rx.await.unwrap_or(true) {
-                return SymbolRefreshOutcome::Busy;
+            match rx.await {
+                Ok(None) => return SymbolRefreshOutcome::Busy,
+                Ok(Some(Err(e))) => {
+                    return SymbolRefreshOutcome::Failed {
+                        error: format!("{e:#}"),
+                    }
+                }
+                _ => {}
             }
         } else {
             match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
                 // Elapsed: the caller abandons the WAIT; the pass keeps
                 // running detached holding the slot.
                 Err(_) => return SymbolRefreshOutcome::TimedOut { timeout_secs },
-                Ok(Ok(false)) => return SymbolRefreshOutcome::Busy,
-                // `true` or a dropped sender (task panicked): fall through —
-                // the verify below reports what the index actually says.
+                Ok(Ok(None)) => return SymbolRefreshOutcome::Busy,
+                // The pass ran and failed. The previous index can still be at
+                // HEAD, so the sha-only verify below would pose it as a
+                // rebuild — the pass result is the honest answer.
+                Ok(Ok(Some(Err(e)))) => {
+                    return SymbolRefreshOutcome::Failed {
+                        error: format!("{e:#}"),
+                    }
+                }
+                // Ran and succeeded, or a dropped sender (task panicked):
+                // fall through — the verify below reports what the index
+                // actually says.
                 _ => {}
             }
         }
@@ -2710,7 +2733,7 @@ impl ServeState {
                     );
                     state.wait_for_foreground_quiet().await;
                 }
-                trigger_symbol_rebuild(&alias, &path, &db_path, &state, &lang).await;
+                let _ = trigger_symbol_rebuild(&alias, &path, &db_path, &state, &lang).await;
                 drop(permit);
             }));
         }
@@ -6905,13 +6928,20 @@ async fn wait_for_symbol_admission(alias: &str) {
     }
 }
 
+/// Run one full symbol rebuild for `(alias, lang)`.
+///
+/// Returns `None` when nothing ran (not applicable, or the slot was already
+/// claimed — the caller answers `busy`), `Some(Ok(_))` when the pass completed
+/// and `Some(Err(_))` when it ran and failed. The pass result must reach the
+/// caller: a failed pass whose previous index already sits at HEAD is NOT a
+/// rebuild, and the sha-only verify cannot tell the two apart.
 async fn trigger_symbol_rebuild(
     alias: &str,
     project_path: &Path,
     db_path: &Path,
     state: &Arc<ServeState>,
     lang: &str,
-) -> bool {
+) -> Option<Result<RebuildSummary, anyhow::Error>> {
     let is_csharp = lang.eq_ignore_ascii_case(LANG_CSHARP);
     // Skip non-applicable repos BEFORE touching status — otherwise the TUI
     // would flip C#-indicator red on Rust/Python repos that simply have no
@@ -6934,7 +6964,7 @@ async fn trigger_symbol_rebuild(
         if is_csharp {
             state.csharp_index_status.remove(alias);
         }
-        return false;
+        return None;
     }
 
     if !state.begin_symbol_rebuild(alias, lang) {
@@ -6943,7 +6973,7 @@ async fn trigger_symbol_rebuild(
             alias,
             lang
         );
-        return false;
+        return None;
     }
 
     // Admission wait: a multi-GiB symbol helper (rust-analyzer) spawned while
@@ -7001,7 +7031,7 @@ async fn trigger_symbol_rebuild(
     // Released before the outcome handling: format recovery enqueued below
     // reindexes through `begin_indexing`, which a live Symbol marker rejects.
     drop(marker);
-    match rebuilt {
+    let outcome = match rebuilt {
         Ok(Ok(summary)) => {
             tracing::info!(
                 "✅ Symbol rebuild complete for '{}': {} symbols, {} refs in {}ms",
@@ -7026,6 +7056,7 @@ async fn trigger_symbol_rebuild(
                 }
                 state.schedule_persist_repos_config();
             }
+            Ok(summary)
         }
         Ok(Err(e)) => {
             // `{:#}` — the whole chain, not just the outermost context. The
@@ -7094,6 +7125,7 @@ async fn trigger_symbol_rebuild(
                     }
                 }
             }
+            Err(e)
         }
         Err(e) => {
             tracing::error!(
@@ -7109,10 +7141,11 @@ async fn trigger_symbol_rebuild(
                     .csharp_index_status
                     .insert(alias_owned, CSharpIndexStatus::Error);
             }
+            Err(anyhow::anyhow!("symbol rebuild task panicked: {e}"))
         }
-    }
+    };
     state.end_symbol_rebuild(alias, lang);
-    true
+    Some(outcome)
 }
 
 /// Evaluate every installed symbol language for `alias` and rebuild the ones
@@ -7173,7 +7206,7 @@ async fn maybe_rebuild_symbols(
             }
         };
         if decision.needs_rebuild() {
-            trigger_symbol_rebuild(alias, project_path, db_path, state, &lang).await;
+            let _ = trigger_symbol_rebuild(alias, project_path, db_path, state, &lang).await;
         } else {
             info!("symbols fresh for '{}' ({}) — {:?}", alias, lang, decision);
         }
@@ -7219,7 +7252,7 @@ pub(crate) async fn heal_missing_symbol_index(state: &Arc<ServeState>, alias: &s
         "🔬 self-heal: '{}' has no {} symbol index — rebuilding in background (triggered by find_impact)",
         alias, lang
     );
-    trigger_symbol_rebuild(alias, &path, &db_path, state, lang).await;
+    let _ = trigger_symbol_rebuild(alias, &path, &db_path, state, lang).await;
 }
 
 /// Reload repos config handler: POST /reload

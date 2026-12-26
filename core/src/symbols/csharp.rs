@@ -205,9 +205,13 @@ impl RestoreDegraded {
             format!(" ({})", names.join(", "))
         };
         let failed = self.failed;
+        // The fix is two steps and the second is the agent's: restoring
+        // heals the feed but the watcher ignores obj/, so only an explicit
+        // refresh_symbol_index re-observes the restore state — following
+        // the hint must clear the hint.
         format!(
             "{failed} project(s) failed their own restore{list} — C# index degraded; \
-             run 'dotnet restore' on the solution to fix"
+             run 'dotnet restore' on the solution, then refresh_symbol_index, to fix"
         )
     }
 }

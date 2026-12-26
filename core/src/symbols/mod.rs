@@ -248,6 +248,21 @@ pub fn current_git_head(repo_root: &Path) -> Option<String> {
     is_40_hex.then_some(sha)
 }
 
+/// The fresh no-op shortcut shared by both refresh paths (serve and
+/// local, todo #339): an index stamped at the repo's current HEAD needs
+/// no helper — UNLESS a degraded-restore record is set (todo #377): the
+/// watcher ignores `obj/`, so at the same HEAD nothing else would ever
+/// trigger the rebuild that re-observes the restore state while the feed
+/// is still dead. Following the hint must clear the hint.
+pub fn fresh_shortcut(
+    has_idx: bool,
+    indexed: Option<String>,
+    head: Option<String>,
+    restore_degraded: bool,
+) -> bool {
+    has_idx && indexed.is_some() && indexed == head && !restore_degraded
+}
+
 /// Error returned when the symbol index is unavailable.
 #[derive(Debug, Clone, Serialize)]
 pub struct SymbolIndexError {

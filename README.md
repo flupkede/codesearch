@@ -527,7 +527,7 @@ Refresh one or every applicable language's symbol index of a project to its curr
 | `timeout_secs` | int | Per-language wait budget; default 900, `0` waits indefinitely (`CODESEARCH_SYMBOL_REFRESH_TIMEOUT_SECS` overrides the default) |
 | `project` / `group` | string | Multi-repo routing |
 
-Each language answers with a typed outcome: `fresh` (stored sha == HEAD — no helper ran), `rebuilt` (with the indexed HEAD sha, duration and any index warnings), `timed_out` (the rebuild keeps running in the background; a retry reports `busy` until the slot frees), `busy`, `failed`, `helper_missing` (with an install hint) or `not_applicable`. The answer is honest about partial work: a pass that finished but did not bring the index to HEAD reports `failed`, never `rebuilt`.
+Each language answers with a typed outcome: `fresh` (stored sha == HEAD — no helper ran; a set degraded-restore record is the exception: the index is then rebuilt even at the same HEAD), `rebuilt` (with the indexed HEAD sha, duration and any index warnings), `timed_out` (the rebuild keeps running in the background; a retry reports `busy` until the slot frees), `busy`, `failed`, `helper_missing` (with an install hint) or `not_applicable`. The answer is honest about partial work: a pass that finished but did not bring the index to HEAD reports `failed`, never `rebuilt` — and so does a pass that failed outright.
 
 ### `status` — Index Info
 

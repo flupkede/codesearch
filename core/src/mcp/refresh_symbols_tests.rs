@@ -116,6 +116,100 @@ fn outcome_serializes_the_action_tag() {
     assert_eq!(v["warnings"][0], "w");
 }
 
+/// The shared fresh no-op predicate (todo #377): a same-HEAD index is a
+/// no-op UNLESS a degraded-restore record is set — the watcher ignores
+/// obj/, so nothing else would ever trigger the rebuild that re-observes
+/// the restore state while the feed is dead.
+#[test]
+fn fresh_shortcut_is_blocked_by_a_degraded_restore_record() {
+    let sha = || Some("abc123".to_string());
+    assert!(crate::symbols::fresh_shortcut(true, sha(), sha(), false));
+    assert!(!crate::symbols::fresh_shortcut(true, sha(), sha(), true));
+    assert!(
+        !crate::symbols::fresh_shortcut(true, Some("old".to_string()), sha(), false),
+        "a stale index is never fresh"
+    );
+    assert!(!crate::symbols::fresh_shortcut(false, sha(), sha(), false));
+    assert!(!crate::symbols::fresh_shortcut(true, None, sha(), false));
+}
+
+/// A degraded-restore record blocks the fresh no-op on the LOCAL path
+/// too (todo #377): at the same HEAD nothing else would ever trigger the
+/// rebuild that re-observes the restore state. Same shape as the rust
+/// fresh test, but csharp plus a seeded record; the dummy helper (exists,
+/// fails on execution) proves the fallthrough order — availability passes,
+/// the rebuild is attempted, the spawn fails → `failed`. A missing env
+/// path would NOT make the helper unavailable: the C# resolver falls
+/// back to the default search (real helper on a dev machine, none in CI).
+#[tokio::test]
+#[serial_test::serial]
+async fn a_degraded_record_blocks_the_local_fresh_no_op() {
+    let (service, root) = build_service();
+    std::fs::write(root.path().join("FakeSolution.sln"), b"Solution File").expect("sln");
+    git(root.path(), &["init", "-q", "-b", "main"]);
+    git(root.path(), &["config", "user.email", "t@example.test"]);
+    git(root.path(), &["config", "user.name", "t"]);
+    git(
+        root.path(),
+        &["commit", "--allow-empty", "-q", "-m", "init"],
+    );
+    let sha = git(root.path(), &["rev-parse", "HEAD"]);
+    let db = root.path().join(".codesearch.db");
+    // A complete csharp index at HEAD plus a degraded-restore record —
+    // the exact keys `has_index`/`index_head_sha`/`restore_degraded` read.
+    let env = crate::symbols::get_shared_scip_env(&db).expect("shared scip env");
+    let meta = open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME)
+        .expect("meta db open")
+        .expect("meta db");
+    let mut wtxn = env.write_txn().expect("wtxn");
+    meta.put(&mut wtxn, crate::constants::SCIP_HEAD_SHA_KEY, sha.as_str())
+        .expect("put sha");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_REBUILD_TIMESTAMP_KEY,
+        &now.to_string(),
+    )
+    .expect("put ts");
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_KEY_FORMAT_KEY,
+        crate::constants::SCIP_KEY_FORMAT,
+    )
+    .expect("put key format");
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_RESTORE_DEGRADED_KEY,
+        r#"{"failed":1,"projects":[{"name":"Src/Broken.csproj","error":"error NU1301"}],"overflow":0}"#,
+    )
+    .expect("put record");
+    wtxn.commit().expect("commit");
+    // Dummy helper (exists, fails on execution) — deterministic on every
+    // machine; see the test doc comment.
+    let helper_root = tempfile::tempdir().expect("helper dir");
+    let helper = helper_root.path().join(if cfg!(windows) {
+        "scip-csharp.exe"
+    } else {
+        "scip-csharp"
+    });
+    std::fs::write(&helper, b"dummy").expect("dummy helper");
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_CSHARP_HELPER_ENV,
+        helper.to_string_lossy().as_ref(),
+    )]);
+
+    let text = tool_text(&service, request(Some("csharp"), None)).await;
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(
+        v["results"][0]["outcome"]["action"], "failed",
+        "a degraded record must block the fresh no-op and reach the attempted \
+         rebuild (the dummy helper makes the spawn failure deterministic), got: {text}"
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn unknown_language_is_refused_with_the_installed_list() {
