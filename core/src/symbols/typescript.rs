@@ -43,7 +43,8 @@ use crate::constants::{
     LANG_TYPESCRIPT, SCIP_FILES_DB_NAME, SCIP_POSITION_DB_NAME, SCIP_SCHEME_TYPESCRIPT,
     SCIP_SIMPLE_NAMES_DB_NAME, SCIP_SIMPLE_NAME_SEP, SCIP_SYMBOLS_DB_NAME,
     SCIP_TYPESCRIPT_HEAD_SHA_KEY, SCIP_TYPESCRIPT_HELPER_ENV, SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY,
-    SCIP_TYPESCRIPT_INSTALL_STATE_KEY, SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
+    SCIP_TYPESCRIPT_INSTALL_FAILED_KEY, SCIP_TYPESCRIPT_INSTALL_STATE_KEY,
+    SCIP_TYPESCRIPT_REBUILD_TIMESTAMP_KEY,
 };
 
 // ── Constants ─────────────────────────────────────────────────────
@@ -77,6 +78,7 @@ const META_SYMBOL_COUNT: &str = "symbol_count:typescript";
 
 /// Meta key for the dependency install gate (see `crate::constants`).
 const META_INSTALL_STATE: &str = SCIP_TYPESCRIPT_INSTALL_STATE_KEY;
+const META_INSTALL_FAILED: &str = SCIP_TYPESCRIPT_INSTALL_FAILED_KEY;
 
 /// Caller-facing warning find_impact attaches to every answer from a repo
 /// whose dependency install is running (the TS analogue of C#'s
@@ -90,6 +92,11 @@ pub const INSTALL_PENDING_INDEX_WARNING: &str =
 /// codesearch-triggered install. Lives (and dies) with `node_modules`
 /// itself, so removing `node_modules` resets the gate to `Missing`.
 const INSTALL_MARKER_FILE: &str = ".codesearch-install";
+
+/// How long a failed-install record keeps skipping the package manager:
+/// past the window the install runs again — a transient outage (network
+/// down, registry hiccup) must not pin the index stale forever.
+const INSTALL_FAILURE_RETRY_SECS: u64 = 3600;
 
 /// Dependency-install freshness for a TypeScript repo: `Missing` (no
 /// `node_modules` or no marker — install needed), `Stale` (a lockfile is
@@ -150,6 +157,94 @@ impl InstallCommand {
     }
 }
 
+/// One failed package-manager run, remembered in `scip_meta` so the next
+/// rebuild does not blindly restart the package manager: unchanged inputs
+/// (lockfile + `node_modules` mtimes) skip the retry, a changed lockfile
+/// re-runs it, a newer `node_modules` (a manual install) is never
+/// overwritten. The skip expires after [`INSTALL_FAILURE_RETRY_SECS`] —
+/// a transient outage must not pin the index stale forever. Cleared on a
+/// successful install.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct InstallFailureRecord {
+    failed_at_secs: u64,
+    lockfile_mtime_secs: Option<u64>,
+    node_modules_mtime_secs: Option<u64>,
+    /// The original failure warning, replayed with the remedy added when
+    /// the gate skips — the skip never erases why it skips. `default`
+    /// keeps records written before the field existed readable.
+    #[serde(default)]
+    warning: String,
+}
+
+impl InstallFailureRecord {
+    /// Snapshot the inputs AFTER the failure: a partial install may have
+    /// created `node_modules` between the lockfile read and the bail.
+    /// `warning` is the failure text the skip path replays later.
+    fn capture(repo_path: &Path, warning: String) -> Self {
+        Self {
+            failed_at_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            lockfile_mtime_secs: newest_lockfile_mtime(repo_path),
+            node_modules_mtime_secs: file_mtime_secs(&repo_path.join("node_modules")),
+            warning,
+        }
+    }
+
+    /// True when the failure is older than the retry window — the gate
+    /// then runs the package manager again instead of skipping.
+    fn expired(&self, now_secs: u64) -> bool {
+        now_secs.saturating_sub(self.failed_at_secs) > INSTALL_FAILURE_RETRY_SECS
+    }
+}
+
+/// What the rebuild's install gate does given the remembered failure, the
+/// repo's current state and the clock — an input + time comparison,
+/// matrix-tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallGateDecision {
+    /// No remembered failure, or the lockfile changed: run the package
+    /// manager.
+    Run,
+    /// Unchanged inputs since the recorded failure: skip the package
+    /// manager — the failure is remembered, the rebuild degrades.
+    SkipKnownFailure,
+    /// `node_modules` is newer than at the recorded failure (a manual
+    /// install): adopt it, never overwrite it.
+    AdoptManualInstall,
+}
+
+fn install_gate_decision(
+    record: Option<&InstallFailureRecord>,
+    repo_path: &Path,
+    now_secs: u64,
+) -> InstallGateDecision {
+    let Some(record) = record else {
+        return InstallGateDecision::Run;
+    };
+    // A changed lockfile is a changed problem — retry the install.
+    if newest_lockfile_mtime(repo_path) != record.lockfile_mtime_secs {
+        return InstallGateDecision::Run;
+    }
+    // An expired record retries too: the failure was recorded over an
+    // hour ago, so whatever broke may have healed — a skip must never
+    // pin the index stale forever.
+    if record.expired(now_secs) {
+        return InstallGateDecision::Run;
+    }
+    let node_modules_now = file_mtime_secs(&repo_path.join("node_modules"));
+    let manual_install = match (node_modules_now, record.node_modules_mtime_secs) {
+        (Some(now), Some(then)) => now > then,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if manual_install {
+        return InstallGateDecision::AdoptManualInstall;
+    }
+    InstallGateDecision::SkipKnownFailure
+}
+
 /// Newest mtime among the recognized lockfiles, as unix seconds.
 fn newest_lockfile_mtime(repo_path: &Path) -> Option<u64> {
     [
@@ -187,6 +282,21 @@ fn detect_install_state(repo_path: &Path) -> InstallState {
     }
 }
 
+/// Drain a child pipe into a buffer on its own thread — a surviving tree
+/// member holds the pipe open, so the read only ends once every holder is
+/// gone (the same contract as the C# pipe readers).
+fn pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        }
+        buf
+    })
+}
+
 /// Run the lockfile-matched install to completion. Output is captured and
 /// mirrored into the structured log (the same policy as the helper
 /// invocation above); the marker is written LAST, after a successful exit,
@@ -194,7 +304,9 @@ fn detect_install_state(repo_path: &Path) -> InstallState {
 /// lockfiles against. Postinstall scripts run (no `--ignore-scripts`):
 /// esbuild-class packages need them to place their native binary, and
 /// without it tsc cannot run — the supply-chain trade-off is documented in
-/// the README.
+/// the README. The wait is bounded by the shared helper budget and runs in
+/// a kill-on-close Job Object: a hung install (network stall, interactive
+/// prompt) is killed and its whole tree reaped, never an eternal rebuild.
 fn run_install(cmd: InstallCommand, repo_path: &Path) -> Result<()> {
     let mut c = if cfg!(windows) {
         // Same shim problem as `npx` above: bun/pnpm/npm are `.cmd` shims
@@ -209,6 +321,10 @@ fn run_install(cmd: InstallCommand, repo_path: &Path) -> Result<()> {
         c.arg(a);
     }
     c.current_dir(repo_path)
+        // A piped stdin makes some CLIs read the terminal; null keeps a
+        // confused installer from wedging the rebuild on a read that
+        // never comes.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -217,30 +333,53 @@ fn run_install(cmd: InstallCommand, repo_path: &Path) -> Result<()> {
         repo_path,
         cmd.describe()
     );
-    let output = c.output().with_context(|| {
+    let timeout_secs = crate::constants::scip_helper_timeout_secs();
+    let (mut child, job) = super::proc_cap::spawn_capped(&mut c, 0).with_context(|| {
         format!(
             "Failed to execute {} for {}",
             cmd.describe(),
             repo_path.display()
         )
     })?;
+    let stderr_reader = pipe_reader(child.stderr.take());
+    let stdout_reader = pipe_reader(child.stdout.take());
+    let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
+    let Some(status) = status else {
+        super::proc_cap::reap_on_deadline(&mut child, job);
+        let stderr = stderr_reader.join().unwrap_or_default();
+        for line in String::from_utf8_lossy(&stderr).lines() {
+            if !line.is_empty() {
+                tracing::info!("[{}] {}", cmd.program(), line);
+            }
+        }
+        anyhow::bail!(
+            "{} timed out after {timeout_secs}s for {} — killed, dependencies not \
+             installed (raise {} to override)",
+            cmd.describe(),
+            repo_path.display(),
+            crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
+        );
+    };
+    super::proc_cap::close_job_handle(job);
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let stdout = stdout_reader.join().unwrap_or_default();
 
-    for line in String::from_utf8_lossy(&output.stderr).lines() {
+    for line in String::from_utf8_lossy(&stderr).lines() {
         if !line.is_empty() {
             tracing::info!("[{}] {}", cmd.program(), line);
         }
     }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(&stdout).lines() {
         if !line.is_empty() {
             tracing::debug!("[{}] {}", cmd.program(), line);
         }
     }
 
-    if !output.status.success() {
+    if !status.success() {
         anyhow::bail!(
             "{} exited with {} for {} — dependencies not installed",
             cmd.describe(),
-            super::exit_status_text(&output.status),
+            super::exit_status_text(&status),
             repo_path.display()
         );
     }
@@ -423,6 +562,45 @@ impl TypeScriptSymbolIndexer {
             .map(str::to_string)
     }
 
+    /// Persist/clear the failed-install record in `scip_meta` (`None`
+    /// deletes the key) — same meta-write discipline as
+    /// [`Self::write_install_state`].
+    fn write_install_failed(
+        &self,
+        db_path: &Path,
+        record: Option<&InstallFailureRecord>,
+    ) -> Result<()> {
+        let env = self.open_scip_env(db_path)?;
+        let meta_db = create_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)?;
+        let mut wtxn = env.write_txn()?;
+        match record {
+            Some(r) => meta_db.put(
+                &mut wtxn,
+                META_INSTALL_FAILED,
+                serde_json::to_string(r)
+                    .context("Failed to serialize the TypeScript install-failure record")?
+                    .as_str(),
+            )?,
+            None => {
+                meta_db.delete(&mut wtxn, META_INSTALL_FAILED)?;
+            }
+        }
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    /// Read the failed-install record. Missing or corrupt reads as `None` —
+    /// the safe direction is retrying the install.
+    fn read_install_failed(&self, db_path: &Path) -> Option<InstallFailureRecord> {
+        let env = self.open_scip_env(db_path).ok()?;
+        let meta_db = open_named_db::<Str, Str>(&env, SCIP_META_DB_NAME)
+            .ok()
+            .flatten()?;
+        let rtxn = env.read_txn().ok()?;
+        let raw = meta_db.get(&rtxn, META_INSTALL_FAILED).ok().flatten()?;
+        serde_json::from_str(raw).ok()
+    }
+
     /// Invoke `scip-typescript index` against `project_root`, writing the SCIP
     /// protobuf index to `output_path`. `tsconfig_override` (a repo-root
     /// `tsconfig.scip.json`) is passed as the positional project argument;
@@ -430,10 +608,14 @@ impl TypeScriptSymbolIndexer {
     /// completeness warning when
     /// the run exited non-zero (partial output is acceptable, mirroring the
     /// C# adapter) — the caller persists it so the partial index stays honest.
+    /// `db_path` persists the timeout warning on the durable index-warnings
+    /// channel: the old index stays live after an aborted rebuild, so the
+    /// next answers must say why it is stale.
     fn invoke_index_helper(
         &self,
         invocation: &HelperInvocation,
         project_root: &Path,
+        db_path: &Path,
         output_path: &Path,
         tsconfig_override: Option<&Path>,
     ) -> Result<Option<String>> {
@@ -469,6 +651,10 @@ impl TypeScriptSymbolIndexer {
             .arg("--output")
             .arg(output_path)
             .current_dir(project_root)
+            // tsc reads stdin when it is a pipe; a null stdin keeps a
+            // confused helper from wedging the rebuild on a terminal read
+            // that never comes.
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Positional project argument AFTER the flags — commander parses
@@ -483,28 +669,58 @@ impl TypeScriptSymbolIndexer {
             cmd
         );
 
-        let output = cmd.output().with_context(|| {
+        // Same bounds as every one-shot helper: the shared wall-clock
+        // budget, a kill-on-close Job Object and a typed timeout failure
+        // — a hung tsc must never wedge the rebuild.
+        let timeout_secs = crate::constants::scip_helper_timeout_secs();
+        let (mut child, job) = super::proc_cap::spawn_capped(&mut cmd, 0).with_context(|| {
             format!(
                 "Failed to execute scip-typescript for {}",
                 project_root.display()
             )
         })?;
+        let stderr_reader = pipe_reader(child.stderr.take());
+        let stdout_reader = pipe_reader(child.stdout.take());
+        let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
+        let Some(status) = status else {
+            super::proc_cap::reap_on_deadline(&mut child, job);
+            // The old index stays live after an aborted rebuild: persist the
+            // timeout on ITS warnings channel so the next answers say why
+            // it is stale (the same contract as the non-zero exit below).
+            let warning = format!(
+                "scip-typescript index timed out after {timeout_secs}s for {} — killed, \
+                 no index written; the previous index is stale (raise {} to override)",
+                project_root.display(),
+                crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
+            );
+            tracing::warn!("{warning}");
+            let _ = self.persist_index_warnings(db_path, std::slice::from_ref(&warning));
+            anyhow::bail!(
+                "scip-typescript index timed out after {timeout_secs}s for {} — killed, \
+                 no index written (raise {} to override)",
+                project_root.display(),
+                crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV
+            );
+        };
+        super::proc_cap::close_job_handle(job);
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let stdout = stdout_reader.join().unwrap_or_default();
 
-        for line in String::from_utf8_lossy(&output.stderr).lines() {
+        for line in String::from_utf8_lossy(&stderr).lines() {
             if !line.is_empty() {
                 tracing::info!("[scip-typescript] {}", line);
             }
         }
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for line in String::from_utf8_lossy(&stdout).lines() {
             if !line.is_empty() {
                 tracing::debug!("[scip-typescript] {}", line);
             }
         }
 
-        if !output.status.success() {
+        if !status.success() {
             let warning = format!(
                 "scip-typescript exited with {} for {} — index may be incomplete",
-                super::exit_status_text(&output.status),
+                super::exit_status_text(&status),
                 project_root.display()
             );
             tracing::warn!("{warning}");
@@ -608,6 +824,10 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         // project argument (see `resolve_tsconfig_override`).
 
         let start = std::time::Instant::now();
+        // Set by the adopt arm below: the marker/state/record writes are
+        // deferred until the helper run succeeds (a failing run must leave
+        // the failure record standing).
+        let mut adopt_pending = false;
 
         // ── Dependency install gate ────────────────────────────────
         // scip-typescript drives tsc; a repo without installed dependencies
@@ -630,20 +850,31 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         } else {
             match InstallCommand::detect(repo_path) {
                 Some(cmd) => {
-                    self.write_install_state(db_path, Some("installing"))?;
-                    match run_install(cmd, repo_path) {
-                        Ok(()) => {
-                            self.write_install_state(db_path, Some("ready"))?;
-                        }
-                        Err(e) => {
+                    // Remembered failure: ONE failed install is enough — a
+                    // dead registry makes every retry cost minutes and end
+                    // in the same warning, so the gate consults the record
+                    // before starting the package manager again. The skip
+                    // expires with the record (INSTALL_FAILURE_RETRY_SECS).
+                    let remembered = self.read_install_failed(db_path);
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match install_gate_decision(remembered.as_ref(), repo_path, now_secs) {
+                        InstallGateDecision::SkipKnownFailure => {
+                            // Replay the recorded failure reason with the
+                            // remedy appended — a skip must never erase WHY
+                            // it skips.
+                            let original = remembered
+                                .as_ref()
+                                .map(|r| r.warning.as_str())
+                                .unwrap_or("a previous install failed with unchanged inputs");
                             let warning = format!(
-                                "dependency install failed — symbol index left unchanged: {e:#}"
+                                "dependency install skipped — {original} (lockfile and \
+                                 node_modules untouched since); symbol index left unchanged; \
+                                 run a manual install then refresh_symbol_index to retry sooner"
                             );
                             tracing::warn!("{warning}");
-                            self.write_install_state(db_path, Some("failed"))?;
-                            // Durable record on the channel every sibling
-                            // failure path uses; the next successful
-                            // rebuild overwrites it with an empty array.
                             self.persist_index_warnings(db_path, std::slice::from_ref(&warning))?;
                             return Ok(RebuildSummary {
                                 symbols_indexed: 0,
@@ -651,6 +882,56 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
                                 duration_ms: start.elapsed().as_millis() as u64,
                                 index_warnings: vec![warning],
                             });
+                        }
+                        InstallGateDecision::AdoptManualInstall => {
+                            // A manual install landed after the failure: it
+                            // is never overwritten, and the helper run
+                            // below decides. The marker/state/record
+                            // writes are DEFERRED until the helper
+                            // succeeds — a failing run must leave the
+                            // failure record standing, or the next rebuild
+                            // would reinstall over the manual install.
+                            tracing::info!(
+                                "node_modules changed since the recorded install failure — \
+                                 adopting the manual install (package manager not run)"
+                            );
+                            adopt_pending = true;
+                        }
+                        InstallGateDecision::Run => {
+                            self.write_install_state(db_path, Some("installing"))?;
+                            match run_install(cmd, repo_path) {
+                                Ok(()) => {
+                                    self.write_install_state(db_path, Some("ready"))?;
+                                    self.write_install_failed(db_path, None)?;
+                                }
+                                Err(e) => {
+                                    let warning = format!(
+                                        "dependency install failed — symbol index left unchanged: {e:#}"
+                                    );
+                                    tracing::warn!("{warning}");
+                                    self.write_install_state(db_path, Some("failed"))?;
+                                    self.write_install_failed(
+                                        db_path,
+                                        Some(&InstallFailureRecord::capture(
+                                            repo_path,
+                                            warning.clone(),
+                                        )),
+                                    )?;
+                                    // Durable record on the channel every sibling
+                                    // failure path uses; the next successful
+                                    // rebuild overwrites it with an empty array.
+                                    self.persist_index_warnings(
+                                        db_path,
+                                        std::slice::from_ref(&warning),
+                                    )?;
+                                    return Ok(RebuildSummary {
+                                        symbols_indexed: 0,
+                                        references_stored: 0,
+                                        duration_ms: start.elapsed().as_millis() as u64,
+                                        index_warnings: vec![warning],
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -708,6 +989,7 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
         let index_warning = self.invoke_index_helper(
             &invocation,
             repo_path,
+            db_path,
             &output_path,
             tsconfig_override.as_deref(),
         )?;
@@ -716,6 +998,22 @@ impl SymbolIndexer for TypeScriptSymbolIndexer {
             .with_context(|| format!("Failed to read SCIP index at {}", output_path.display()))?;
 
         let index = scip_proto::parse_scip_protobuf(&index_data)?;
+
+        // The helper run produced a usable index: now the adopted manual
+        // install is a fact — stamp the freshness marker, lift the gate
+        // state and clear the failure record (the same three writes a
+        // successful codesearch-triggered install does). Placed AFTER the
+        // read+parse: a run that bails (timeout, spawn failure, missing or
+        // corrupt output) must leave the failure record standing, or the
+        // next rebuild would reinstall over the manual install.
+        if adopt_pending {
+            let marker = repo_path.join("node_modules").join(INSTALL_MARKER_FILE);
+            std::fs::write(&marker, b"").with_context(|| {
+                format!("Failed to write install marker at {}", marker.display())
+            })?;
+            self.write_install_state(db_path, Some("ready"))?;
+            self.write_install_failed(db_path, None)?;
+        }
 
         let env = self.open_scip_env(db_path)?;
 
@@ -1282,11 +1580,14 @@ fn main() {
         let invocation = HelperInvocation::Direct(helper);
 
         // With the override: the positional arg carries the override path.
+        // The db path is a scratch path: these invocation tests never hit
+        // the timeout arm that persists to it.
         let out1 = dir.join("out1.scip");
         indexer
             .invoke_index_helper(
                 &invocation,
                 dir,
+                &dir.join("scratch-db"),
                 &out1,
                 Some(&dir.join("tsconfig.scip.json")),
             )
@@ -1301,7 +1602,7 @@ fn main() {
         std::fs::remove_file(dir.join("argv.txt")).unwrap();
         let out2 = dir.join("out2.scip");
         indexer
-            .invoke_index_helper(&invocation, dir, &out2, None)
+            .invoke_index_helper(&invocation, dir, &dir.join("scratch-db"), &out2, None)
             .unwrap();
         let argv2 = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
         assert!(
