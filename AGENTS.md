@@ -379,18 +379,18 @@ Card #377, non-overlapping slice while `features/index-warnings` is busy in the
 main checkout: TypeScript helper leak-proofing (items 33-36) + the item-41 helper
 test. Branch `features/ts-helper-caps`, worktree codesearch.wt-ts-caps.
 
-- [ ] item 33 (ticked on the card but never landed): `reap_on_deadline` in
+- [x] item 33 (ticked on the card but never landed): `reap_on_deadline` in
       proc_cap.rs (kill + wait + close job), used at both csharp.rs deadline tails
       and scip_cli.rs; reader joins and error text stay with the caller
-- [ ] item 34: `run_install` + `invoke_index_helper` (typescript.rs) through
+- [x] item 34: `run_install` + `invoke_index_helper` (typescript.rs) through
       `spawn_capped(0)` + `wait_deadline` + `reap_on_deadline`, budget
       `scip_helper_timeout_secs()`
-- [ ] item 35: failed install remembered in `scip_meta` (new key): time, newest
+- [x] item 35: failed install remembered in `scip_meta` (new key): time, newest
       lockfile mtime, node_modules mtime after the failure; second rebuild skips
       the package manager, a changed lockfile retries, a manual install is never
       overwritten
-- [ ] item 36: tests - both timeouts with a fake script and a 1 s budget; skip /
+- [x] item 36: tests - both timeouts with a fake script and a 1 s budget; skip /
       retry / manual-install record matrix
-- [ ] item 41: helper gated-flow test (dead feed + short timeout -> gated exit-75
+- [x] item 41: helper gated-flow test (dead feed + short timeout -> gated exit-75
       writes the record; the next run resumes fallback-only)
 - [ ] reviewer pass per stage; full suite green; PR to develop, CI watch, merge

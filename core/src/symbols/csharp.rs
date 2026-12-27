@@ -1446,9 +1446,10 @@ impl CSharpSymbolIndexer {
         let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
 
         let Some(status) = status else {
-            let _ = child.kill();
-            let _ = child.wait();
-            sweep_helper_run(job, [stderr_handle, stdout_handle]);
+            super::proc_cap::reap_on_deadline(&mut child, job);
+            for reader in [stderr_handle, stdout_handle].into_iter().flatten() {
+                let _ = reader.join();
+            }
             anyhow::bail!(
                 "scip-csharp index timed out after {timeout_secs}s for {} — killed, no index \
                  written (raise {} to override)",
@@ -1565,9 +1566,10 @@ impl CSharpSymbolIndexer {
         let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
 
         let Some(status) = status else {
-            let _ = child.kill();
-            let _ = child.wait();
-            sweep_helper_run(job, [stderr_handle, stdout_handle]);
+            super::proc_cap::reap_on_deadline(&mut child, job);
+            for reader in [stderr_handle, stdout_handle].into_iter().flatten() {
+                let _ = reader.join();
+            }
             anyhow::bail!(
                 "scip-csharp find-refs timed out after {timeout_secs}s for '{symbol}' — \
                  killed (raise {} to override)",

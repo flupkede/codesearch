@@ -94,6 +94,17 @@ pub(crate) fn wait_deadline(
     }
 }
 
+/// Kill a child that overran its deadline and reap its whole tree: kill +
+/// wait the child, then close the Job Object handle so the kernel takes
+/// whatever it left running (MSBuild worker nodes, npm shells, conhosts).
+/// Joining pipe readers and rendering the failure stay with the caller —
+/// the sweep must come first, a survivor holds the pipes open.
+pub(crate) fn reap_on_deadline(child: &mut Child, job: usize) {
+    let _ = child.kill();
+    let _ = child.wait();
+    close_job_handle(job);
+}
+
 // ── Windows: Job Object ────────────────────────────────────────────────
 
 #[cfg(windows)]
