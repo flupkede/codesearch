@@ -41,6 +41,12 @@ pub(crate) struct RustAnalyzerClient {
     /// delivery. `SyncSender` because the waiter may time out and drop its
     /// receive half while the reader is still sending.
     pending: PendingMap,
+    /// Documents this client has `didOpen`ed, with their LSP version
+    /// counter. An open document is client-owned: the server takes its
+    /// text from `didChange` pushes, not from disk — so every query-time
+    /// sync re-pushes the current disk text and the server's view stays
+    /// current even though the watcher never fires for open files.
+    open_docs: Mutex<HashMap<PathBuf, i64>>,
     quiescent: Arc<AtomicBool>,
     killed: AtomicBool,
 }
@@ -95,6 +101,7 @@ impl RustAnalyzerClient {
             workspace,
             next_id: AtomicI64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            open_docs: Mutex::new(HashMap::new()),
             quiescent: Arc::new(AtomicBool::new(false)),
             killed: AtomicBool::new(false),
         };
@@ -244,6 +251,74 @@ impl RustAnalyzerClient {
         }
         Ok(())
     }
+
+    /// Push the current on-disk text of `file` into the server's VFS —
+    /// `didOpen` the first time (the doc becomes client-owned), a
+    /// full-text `didChange` after that. Text push, not
+    /// `didChangeWatchedFiles`: the watched-files reload is asynchronous
+    /// and `quiescent` can still read true while it queues, so a query
+    /// sent right after the notification could be answered from the old
+    /// text. `didOpen`/`didChange` apply the text to the VFS before the
+    /// next request is processed — the next request is guaranteed to see
+    /// it (todo #384). `Ok(false)` = the file is gone from disk (the
+    /// caller treats it as deleted); only a pipe failure is an `Err`.
+    fn push_file_text(&self, file: &Path) -> Result<bool> {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return Ok(false);
+        };
+        let uri = path_to_uri(file);
+        let mut docs = self.open_docs.lock().expect("open docs poisoned");
+        match docs.get_mut(file) {
+            Some(version) => {
+                *version += 1;
+                let version = *version;
+                drop(docs);
+                self.notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": uri, "version": version },
+                        "contentChanges": [{ "text": text }],
+                    }),
+                )?;
+            }
+            None => {
+                docs.insert(file.to_path_buf(), 1);
+                drop(docs);
+                self.notify(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": "rust",
+                            "version": 1,
+                            "text": text,
+                        },
+                    }),
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Drop `file` from the server's VFS: `didClose` when this client
+    /// opened it (reverting the client-owned override), plus a
+    /// `didChangeWatchedFiles` Deleted event so the server forgets the
+    /// file entirely.
+    fn close_doc(&self, file: &Path) -> Result<()> {
+        let uri = path_to_uri(file);
+        let mut docs = self.open_docs.lock().expect("open docs poisoned");
+        if docs.remove(file).is_some() {
+            drop(docs);
+            self.notify(
+                "textDocument/didClose",
+                json!({ "textDocument": { "uri": uri } }),
+            )?;
+        }
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": uri, "type": 3 }] }),
+        )
+    }
 }
 
 impl ClientLike for RustAnalyzerClient {
@@ -276,20 +351,27 @@ impl ClientLike for RustAnalyzerClient {
     }
 
     /// Push on-disk changes into the server's VFS so its answers stay
-    /// current between batch rebuilds.
+    /// current between batch rebuilds. Changed files go through
+    /// `didOpen`/`didChange` with the disk text (guaranteed visible to
+    /// the next request); deleted files through `didClose` + a Deleted
+    /// watched-files event. A changed file that cannot be read was
+    /// removed between the discovery scan and this push — treated as
+    /// deleted, never a failed flush.
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
-        let mut events = Vec::with_capacity(changed.len() + deleted.len());
+        let mut applied = 0usize;
+        let mut gone: Vec<PathBuf> = Vec::new();
         for path in changed {
-            events.push(json!({ "uri": path_to_uri(path), "type": 2 }));
+            if self.push_file_text(path)? {
+                applied += 1;
+            } else {
+                gone.push(path.clone());
+            }
         }
-        for path in deleted {
-            events.push(json!({ "uri": path_to_uri(path), "type": 3 }));
+        for path in deleted.iter().chain(gone.iter()) {
+            self.close_doc(path)?;
+            applied += 1;
         }
-        self.notify(
-            "workspace/didChangeWatchedFiles",
-            json!({ "changes": events }),
-        )?;
-        Ok(UpdateOutcome::Applied(events.len()))
+        Ok(UpdateOutcome::Applied(applied))
     }
 
     /// Kill the server. Idempotent; returns once the process has exited.
@@ -525,7 +607,7 @@ pub(crate) static RUST_WORKSPACE_POOL: std::sync::LazyLock<WorkspacePool> =
 /// The Rust resident layer's kill switch: only an exact `0` turns it off
 /// (the `prewarm_enabled` convention — `bool::from_str` rejects `0`, so
 /// `env_resolved` cannot carry this knob).
-fn rust_resident_enabled() -> bool {
+pub(crate) fn rust_resident_enabled() -> bool {
     match std::env::var(crate::constants::SCIP_RUST_RESIDENT_ENV) {
         Ok(raw) => raw != "0",
         Err(_) => crate::constants::DEFAULT_SCIP_RUST_RESIDENT,
@@ -620,6 +702,199 @@ pub(crate) fn clear_flushed_files(repo: &Path) {
     if let Ok(mut map) = FLUSHED_FILES.lock() {
         map.remove(repo);
     }
+}
+
+// ── Working-tree diff for the pre-query sync (todo #384) ──────────
+
+/// Working-tree changes since the last Rust batch rebuild started.
+#[derive(Debug, Default)]
+pub(crate) struct TreeChanges {
+    /// `.rs` files with `mtime >= rebuild_start - slack` (the disk state
+    /// a resident rust-analyzer has not necessarily seen).
+    pub changed: Vec<PathBuf>,
+    /// Indexed files that no longer exist on disk.
+    pub deleted: Vec<PathBuf>,
+}
+
+/// What the pre-query sync does for one repo.
+#[derive(Debug)]
+pub(crate) enum SyncPlan {
+    /// The index predates the rebuild-start key: no baseline to diff
+    /// against, so nothing is synced (and nothing dropped from a merged
+    /// answer — the discovery list is also the drop list).
+    NoStart,
+    /// Forward the diff to a resident before querying it.
+    Sync(TreeChanges),
+    /// Workspace inputs changed: the resident must be evicted and the
+    /// query answers from the stored index as unavailable.
+    WorkspaceInputsChanged,
+}
+
+/// One repo's cached tree scan: the full gitignore-aware `.rs` file list
+/// with mtimes, plus the Rust scheme's indexed-file slice. Refreshed at
+/// most once per [`scan_min_interval`] so bursty queries do not rewalk
+/// the tree each time.
+struct TreeScan {
+    scanned_at: Instant,
+    files: Vec<(PathBuf, u64)>,
+    indexed: Vec<String>,
+}
+
+static TREE_SCANS: std::sync::LazyLock<Mutex<HashMap<PathBuf, TreeScan>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Minimum interval between full tree scans of one repo (env
+/// `CODESEARCH_SCIP_RUST_SYNC_SCAN_MIN_MS`).
+fn scan_min_interval() -> Duration {
+    Duration::from_millis(crate::constants::env_resolved(
+        crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV,
+        crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS,
+    ))
+}
+
+/// The gitignore-aware `.rs` walk, mirroring `count_source_files` (no
+/// `target/` — the ignore walker honours the repo's rules). Walk errors
+/// skip the entry: the diff is a freshness probe, not a census.
+fn scan_rust_files(repo_root: &Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    for entry in ignore::WalkBuilder::new(repo_root).build() {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push((entry.path().to_path_buf(), mtime));
+    }
+    out
+}
+
+/// The Rust scheme's slice of `scip_files` — repo-relative, `/`-separated
+/// paths, the same shape the rebuild wrote.
+fn indexed_rust_files(db_path: &Path) -> Vec<String> {
+    let Ok(env) = crate::symbols::get_shared_scip_env(db_path) else {
+        return Vec::new();
+    };
+    let Ok(Some(files_db)) =
+        open_named_db::<Str, heed::types::Bytes>(&env, crate::constants::SCIP_FILES_DB_NAME)
+    else {
+        return Vec::new();
+    };
+    let Ok(rtxn) = env.read_txn() else {
+        return Vec::new();
+    };
+    let prefix = format!("{} ", crate::constants::SCIP_SCHEME_RUST);
+    let mut out = Vec::new();
+    let Ok(cursor) = files_db.range(
+        &rtxn,
+        &(
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ),
+    ) else {
+        return out;
+    };
+    for item in cursor {
+        let Ok((key, _)) = item else { break };
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        out.push(key[prefix.len()..].to_string());
+    }
+    out
+}
+
+/// The wall-clock start (whole seconds) of the last Rust batch rebuild,
+/// from the meta key the rebuild writes in its final transaction.
+/// `None` = the index predates the key — no baseline to diff against.
+pub(crate) fn rebuild_start_secs(db_path: &Path) -> Option<u64> {
+    let env = crate::symbols::get_shared_scip_env(db_path).ok()?;
+    let meta = open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME).ok()??;
+    let rtxn = env.read_txn().ok()?;
+    meta.get(&rtxn, crate::constants::SCIP_RUST_REBUILD_START_KEY)
+        .ok()?
+        .and_then(|raw| raw.parse().ok())
+}
+
+/// The cached tree scan for `repo_root`, refreshed when older than the
+/// minimum rescan interval.
+fn tree_scan(repo_root: &Path, db_path: &Path) -> (Vec<(PathBuf, u64)>, Vec<String>) {
+    let fresh = {
+        let scans = TREE_SCANS.lock().expect("tree scans poisoned");
+        scans
+            .get(repo_root)
+            .is_some_and(|s| s.scanned_at.elapsed() < scan_min_interval())
+    };
+    if !fresh {
+        let scan = TreeScan {
+            scanned_at: Instant::now(),
+            files: scan_rust_files(repo_root),
+            indexed: indexed_rust_files(db_path),
+        };
+        TREE_SCANS
+            .lock()
+            .expect("tree scans poisoned")
+            .insert(repo_root.to_path_buf(), scan);
+    }
+    let scans = TREE_SCANS.lock().expect("tree scans poisoned");
+    let scan = scans.get(repo_root).expect("just inserted");
+    (scan.files.clone(), scan.indexed.clone())
+}
+
+/// Drop the cached tree scan for `repo_root` — the rebuild path calls
+/// this so the next query rescans against the new baseline instead of
+/// judging fresh mtimes by a stale list.
+pub(crate) fn clear_tree_scan(repo_root: &Path) {
+    TREE_SCANS
+        .lock()
+        .expect("tree scans poisoned")
+        .remove(repo_root);
+}
+
+/// Diff the working tree against the rebuild-start baseline: the files a
+/// resident rust-analyzer must be told about before its answer can be
+/// trusted. Runs only when a start time exists; the scan cost is bounded
+/// by the cached tree walk.
+pub(crate) fn sync_plan(repo_root: &Path, db_path: &Path) -> SyncPlan {
+    let Some(start) = rebuild_start_secs(db_path) else {
+        return SyncPlan::NoStart;
+    };
+    let cutoff = start.saturating_sub(crate::constants::SCIP_RUST_SYNC_SLACK_SECS);
+    let (files, indexed) = tree_scan(repo_root, db_path);
+
+    let changed: Vec<PathBuf> = files
+        .iter()
+        .filter(|(_, mtime)| *mtime >= cutoff)
+        .map(|(path, _)| path.clone())
+        .collect();
+    let deleted: Vec<PathBuf> = indexed
+        .iter()
+        .filter(|rel| !repo_root.join(rel).is_file())
+        .map(|rel| repo_root.join(rel))
+        .collect();
+    let workspace_inputs_changed = ["Cargo.toml", "Cargo.lock"].iter().any(|name| {
+        repo_root
+            .join(name)
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .is_some_and(|mtime| mtime >= cutoff)
+    });
+    if workspace_inputs_changed {
+        return SyncPlan::WorkspaceInputsChanged;
+    }
+
+    SyncPlan::Sync(TreeChanges { changed, deleted })
 }
 
 /// The watcher leg (todo #339 Part 3): forward buffered `.rs` changes to a

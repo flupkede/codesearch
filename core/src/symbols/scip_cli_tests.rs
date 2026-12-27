@@ -463,6 +463,19 @@ fn rebuild_persists_definition_positions_from_a_real_scip() {
         .expect("rebuild succeeds");
     assert_eq!(summary.symbols_indexed, 1, "got: {summary:?}");
 
+    // The rebuild-START key rides in the same txn as the end timestamp:
+    // it must exist, be in the past, and not exceed the rebuild's own
+    // start (the sync layer diffs the tree against it, todo #384).
+    let start = crate::symbols::rust_lsp::rebuild_start_secs(&db)
+        .expect("rebuild-start key written by the rebuild");
+    assert!(
+        start
+            <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+    );
+
     let indexer = ScipCliIndexer::rust();
     let pos = indexer
         .definition_position(&db, sym)
@@ -893,5 +906,202 @@ fn merge_resident_refs_verifies_the_anchor_identifier_before_querying() {
             .iter()
             .any(|w| w.contains("cannot verify the definition anchor")),
         "got: {warnings:?}"
+    );
+}
+
+// ── Pre-query resident sync (todo #384 stage 1) ───────────────────
+
+use crate::symbols::resident::{ResidentRefs, UpdateOutcome};
+
+/// A fake resident for the global RUST pool: records every update push
+/// and answers a fixed reference set from `find_refs_at`.
+struct FakeResident {
+    pushed: std::sync::Mutex<Vec<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    answer: Vec<SymbolReference>,
+}
+
+impl FakeResident {
+    fn new(answer: Vec<SymbolReference>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            pushed: std::sync::Mutex::new(Vec::new()),
+            answer,
+        })
+    }
+}
+
+impl crate::symbols::resident::ClientLike for FakeResident {
+    fn find_refs(&self, _symbol: &str) -> Result<ResidentRefs> {
+        anyhow::bail!("fake answers by position only")
+    }
+
+    fn find_refs_at(&self, _file: &Path, _line: u32, _col: u32) -> Result<ResidentRefs> {
+        Ok(ResidentRefs {
+            references: self.answer.clone(),
+            warnings: Vec::new(),
+        })
+    }
+
+    fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
+        self.pushed
+            .lock()
+            .unwrap()
+            .push((changed.to_vec(), deleted.to_vec()));
+        Ok(UpdateOutcome::Applied(changed.len() + deleted.len()))
+    }
+
+    fn kill(&self) {}
+}
+
+/// The merged-answer fixture for the sync tests: a repo whose stored
+/// index anchors `add1` at src/lib.rs (9,6) 0-based with the identifier
+/// in place, a start key of `start`, and the given files written after
+/// it. Returns (root, db, canonical add1).
+fn sync_answer_fixture(start: u64, late_edits: &[&str]) -> (tempfile::TempDir, PathBuf, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      add(1);\n",
+    )
+    .unwrap();
+    let db = root.join("db");
+    let (add1, _add2, _mul) = populate_ambiguity_fixture(&db);
+    // Backdate Cargo.toml so the fixture counts as workspace-stable; the
+    // anchor file stays fresh (within the start slack) on purpose.
+    {
+        use std::fs::FileTimes;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("Cargo.toml"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    {
+        let env = crate::symbols::get_shared_scip_env(&db).unwrap();
+        let meta = open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        meta.put(
+            &mut wtxn,
+            crate::constants::SCIP_RUST_REBUILD_START_KEY,
+            start.to_string().as_str(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+    for rel in late_edits {
+        std::fs::write(root.join(rel), "fn late() {}\n").unwrap();
+    }
+    (dir, db, add1)
+}
+
+/// The watcher is OFF in this test: the edit reaches the resident only
+/// through the pre-query sync — the pushed file list must contain every
+/// file the tree diff discovered, and the merged answer must contain the
+/// resident's live reference.
+#[test]
+#[serial_test::serial]
+fn query_syncs_edits_to_the_resident_before_trusting_it() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, add1) = sync_answer_fixture(now, &["src/edited.rs"]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+    crate::symbols::rust_lsp::clear_flushed_files(&root);
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 5,
+        end_line: 5,
+        kind: "call".to_string(),
+    };
+    let fake = FakeResident::new(vec![live_ref.clone()]);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("merged answer");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    // The sync ran before the query: every discovered change was pushed.
+    let pushed = fake.pushed.lock().unwrap();
+    let pushed_changed: Vec<PathBuf> = pushed
+        .iter()
+        .flat_map(|(changed, _)| changed.clone())
+        .collect();
+    assert!(
+        pushed_changed.iter().any(|p| p.ends_with("lib.rs")),
+        "the anchor file (within the start slack) is pushed: {pushed_changed:?}"
+    );
+    assert!(
+        pushed_changed.iter().any(|p| p.ends_with("edited.rs")),
+        "the post-start edit is pushed: {pushed_changed:?}"
+    );
+    // The live half is in the merged answer.
+    assert!(
+        refs.iter().any(|r| r.file == PathBuf::from("src/live.rs")),
+        "the resident's answer merged in: {refs:?}"
+    );
+}
+
+/// A `Cargo.toml` change since the rebuild evicts the resident and the
+/// query answers from the stored index behind the crate-graph warning.
+#[test]
+#[serial_test::serial]
+fn a_cargo_change_evicts_the_resident_and_answers_stored() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Start two hours before now: the fixture's Cargo.toml (backdated
+    // one hour) still counts as changed since the rebuild.
+    let (_dir, db, add1) = sync_answer_fixture(now.saturating_sub(7200), &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 5,
+        end_line: 5,
+        kind: "call".to_string(),
+    };
+    let fake = FakeResident::new(vec![live_ref]);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("stored answer");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    assert!(
+        !refs.iter().any(|r| r.file == PathBuf::from("src/live.rs")),
+        "the evicted resident never answered: {refs:?}"
+    );
+    assert!(
+        crate::symbols::rust_lsp::RUST_WORKSPACE_POOL
+            .query_if_resident(&root, |_| Ok(()))
+            .unwrap()
+            .is_none(),
+        "the resident is gone"
+    );
+    let warnings = ScipCliIndexer::rust().lookup_warnings(&db, &add1);
+    assert!(
+        warnings.iter().any(|w| w.contains("crate graph is stale")),
+        "the eviction is named in the warnings: {warnings:?}"
+    );
+    assert!(
+        fake.pushed.lock().unwrap().is_empty(),
+        "no sync happens for a stale crate graph"
     );
 }

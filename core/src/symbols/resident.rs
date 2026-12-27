@@ -505,6 +505,37 @@ impl WorkspacePool {
         outcome.map(Some)
     }
 
+    /// Whether a resident workspace is loaded for `solution` — the cheap
+    /// gate callers use to skip work that only matters when one exists
+    /// (the pre-query tree diff, todo #384). `update` bumps the
+    /// generation before checking, so an unconditional sync would keep
+    /// in-flight spawns from ever installing.
+    pub(crate) fn has_resident(&self, solution: &Path) -> bool {
+        self.entries
+            .lock()
+            .expect("workspace pool poisoned")
+            .contains_key(solution)
+    }
+
+    /// Test seam (todo #384): install a fake client as the resident for
+    /// `workspace`, bypassing the spawn fn. Tests evict afterwards; the
+    /// drop/kill backstops make a leaked fake harmless.
+    #[cfg(test)]
+    pub(crate) fn install_for_test(&self, workspace: &Path, client: Arc<dyn ClientLike>) {
+        self.entries
+            .lock()
+            .expect("workspace pool poisoned")
+            .insert(
+                workspace.to_path_buf(),
+                PoolEntry {
+                    client,
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    doomed: Arc::new(AtomicBool::new(false)),
+                    last_used: Instant::now(),
+                },
+            );
+    }
+
     /// Run `op` against the resident workspace for `solution`, spawning it
     /// first when absent. `op` runs exactly once, also on a workspace that
     /// predates a concurrent `evict` (then it is killed after the answer

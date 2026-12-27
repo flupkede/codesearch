@@ -242,16 +242,114 @@ fn references_map_to_pipeline_refs_with_the_anchor_as_definition() {
     client.kill();
 }
 
+/// `update` pushes the CURRENT DISK TEXT: first push is a
+/// `textDocument/didOpen` carrying the text (client-owned doc), second
+/// push of the same file a full-text `didChange` with a bumped version,
+/// a deleted file a `didClose` plus a Deleted watched-files event. The
+/// text push — not `didChangeWatchedFiles` — is what guarantees the
+/// next request sees the change (todo #384).
 #[test]
-fn update_sends_did_change_watched_files() {
-    let client = connected_client();
+#[serial_test::serial]
+fn update_pushes_disk_text_via_did_open_then_did_change() {
+    let (client, mut server) = connected_with_test_driven_server();
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+
+    let read_method = |server: &mut std::net::TcpStream| {
+        let mut reader = BufReader::new(server.try_clone().unwrap());
+        loop {
+            let Some(body) = read_frame(&mut reader) else {
+                panic!("server side closed")
+            };
+            let msg: Value = serde_json::from_slice(&body).unwrap();
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                return (method.to_string(), msg);
+            }
+        }
+    };
+
+    std::fs::write(&file, "fn one() {}\n").unwrap();
     let outcome = client
-        .update(
-            &[PathBuf::from(r"C:\repo\src\a.rs")],
-            &[PathBuf::from(r"C:\repo\src\b.rs")],
-        )
-        .expect("notification accepted");
-    assert_eq!(outcome, UpdateOutcome::Applied(2));
+        .update(std::slice::from_ref(&file), &[])
+        .expect("push accepted");
+    assert_eq!(outcome, UpdateOutcome::Applied(1));
+    let (method, msg) = read_method(&mut server);
+    assert_eq!(method, "textDocument/didOpen");
+    assert_eq!(
+        msg.pointer("/params/textDocument/text")
+            .and_then(Value::as_str),
+        Some("fn one() {}\n"),
+        "the disk text travels with the open: {msg}"
+    );
+    assert_eq!(
+        msg.pointer("/params/textDocument/languageId")
+            .and_then(Value::as_str),
+        Some("rust")
+    );
+
+    std::fs::write(&file, "fn one() {}\nfn two() {}\n").unwrap();
+    client.update(std::slice::from_ref(&file), &[]).unwrap();
+    let (method, msg) = read_method(&mut server);
+    assert_eq!(method, "textDocument/didChange");
+    assert_eq!(
+        msg.pointer("/params/contentChanges/0/text")
+            .and_then(Value::as_str),
+        Some("fn one() {}\nfn two() {}\n"),
+        "the re-push carries the new text: {msg}"
+    );
+    assert_eq!(
+        msg.pointer("/params/textDocument/version")
+            .and_then(Value::as_i64),
+        Some(2),
+        "version bumps per push: {msg}"
+    );
+
+    // A deleted file: didClose (the doc was client-owned) + a Deleted
+    // watched-files event so the server forgets it.
+    std::fs::remove_file(&file).unwrap();
+    client.update(&[], std::slice::from_ref(&file)).unwrap();
+    let (method, _) = read_method(&mut server);
+    assert_eq!(method, "textDocument/didClose");
+    let (method, msg) = read_method(&mut server);
+    assert_eq!(method, "workspace/didChangeWatchedFiles");
+    assert_eq!(
+        msg.pointer("/params/changes/0/type")
+            .and_then(Value::as_i64),
+        Some(3)
+    );
+    client.kill();
+}
+
+/// A changed file that vanished between discovery and the push is a
+/// deletion, not a failed flush: the push reports it and the client
+/// closes it like a deleted file.
+#[test]
+#[serial_test::serial]
+fn update_treats_a_vanished_changed_file_as_deleted() {
+    let (client, server) = connected_with_test_driven_server();
+    let dir = tempfile::TempDir::new().unwrap();
+    let ghost = dir.path().join("ghost.rs"); // never written to disk
+
+    let outcome = client
+        .update(std::slice::from_ref(&ghost), &[])
+        .expect("vanish handled");
+    assert_eq!(outcome, UpdateOutcome::Applied(1));
+
+    let mut reader = BufReader::new(server.try_clone().unwrap());
+    let mut saw_deleted_event = false;
+    for _ in 0..2 {
+        let Some(body) = read_frame(&mut reader) else {
+            break;
+        };
+        let msg: Value = serde_json::from_slice(&body).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("workspace/didChangeWatchedFiles") {
+            saw_deleted_event = msg.pointer("/params/changes/0/type") == Some(&json!(3));
+        }
+    }
+    assert!(
+        saw_deleted_event,
+        "the vanished file is announced as a deletion"
+    );
     client.kill();
 }
 
@@ -441,5 +539,176 @@ fn flushed_files_record_and_clear() {
     assert!(
         flushed_files(root).is_empty(),
         "rebuild resets the registry"
+    );
+}
+
+// ── Pre-query sync: tree diff against the rebuild start (todo #384) ──
+
+/// Write the rebuild-start meta key the rebuild writes in its final txn.
+fn write_start_key(db_path: &Path, start: u64) {
+    let env = crate::symbols::get_shared_scip_env(db_path).expect("shared env");
+    let meta = open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let mut wtxn = env.write_txn().unwrap();
+    meta.put(
+        &mut wtxn,
+        crate::constants::SCIP_RUST_REBUILD_START_KEY,
+        start.to_string().as_str(),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+}
+
+/// Write one indexed-file coverage entry, the shape the rebuild stores.
+fn write_indexed_file(db_path: &Path, rel: &str) {
+    use heed::types::Bytes;
+    let env = crate::symbols::get_shared_scip_env(db_path).expect("shared env");
+    let files = open_named_db::<Str, Bytes>(&env, crate::constants::SCIP_FILES_DB_NAME)
+        .unwrap()
+        .unwrap();
+    let key = crate::symbols::scip_parse::indexed_file_key(crate::constants::SCIP_SCHEME_RUST, rel);
+    let mut wtxn = env.write_txn().unwrap();
+    files.put(&mut wtxn, key.as_str(), &[]).unwrap();
+    wtxn.commit().unwrap();
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Backdate a file's mtime one hour: fixture files must read as
+/// "unchanged since the rebuild" against a start of `now`.
+fn backdate(path: &Path) {
+    use std::fs::FileTimes;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_times(FileTimes::new().set_modified(old)).unwrap();
+}
+
+/// A minimal Rust repo: Cargo.toml, one untouched `.rs` file, the db
+/// with a start key and one indexed-but-deleted file. All pre-existing
+/// files are backdated so only the test's own edits read as changed.
+fn sync_fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn untouched() {}\n").unwrap();
+    backdate(&root.join("Cargo.toml"));
+    backdate(&root.join("src/lib.rs"));
+    let db = root.join("db");
+    write_start_key(&db, now_secs());
+    write_indexed_file(&db, "src/gone.rs");
+    (dir, db)
+}
+
+#[test]
+#[serial_test::serial]
+fn sync_plan_answers_no_start_without_the_baseline() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+    assert!(matches!(sync_plan(dir.path(), &db), SyncPlan::NoStart));
+}
+
+#[test]
+#[serial_test::serial]
+fn sync_plan_diffs_against_the_start_cutoff() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let (_dir, db) = sync_fixture();
+    let root = db.parent().unwrap();
+    clear_tree_scan(root);
+
+    // Start = now: nothing changed since the rebuild (the fixture files
+    // predate it), the deleted indexed file is still reported.
+    let changes = match sync_plan(root, &db) {
+        SyncPlan::Sync(changes) => changes,
+        other => panic!("expected Sync, got {other:?}"),
+    };
+    assert!(
+        changes.changed.is_empty(),
+        "nothing edited since the start: {changes:?}"
+    );
+    assert_eq!(
+        changes.deleted,
+        vec![root.join("src").join("gone.rs")],
+        "indexed-but-missing files are deletions: {changes:?}"
+    );
+
+    // An edit after the start: the file enters the changed list.
+    std::fs::write(root.join("src/edited.rs"), "fn edited() {}\n").unwrap();
+    let changes = match sync_plan(root, &db) {
+        SyncPlan::Sync(changes) => changes,
+        other => panic!("expected Sync, got {other:?}"),
+    };
+    assert_eq!(
+        changes.changed,
+        vec![root.join("src").join("edited.rs")],
+        "the edit is discovered: {changes:?}"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn sync_plan_reports_workspace_inputs_changed() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let (_dir, db) = sync_fixture();
+    let root = db.parent().unwrap();
+    clear_tree_scan(root);
+
+    // Start long before the fixture wrote (and backdated) Cargo.toml:
+    // the workspace inputs changed since the rebuild.
+    write_start_key(&db, now_secs().saturating_sub(7200));
+    assert!(matches!(
+        sync_plan(root, &db),
+        SyncPlan::WorkspaceInputsChanged
+    ));
+}
+
+/// The scan cache bounds the cost: within the minimum interval the tree
+/// is not rewalked, so a file created after the cached scan is not
+/// discovered until the interval lapses (or the rebuild clears the
+/// cache). With the interval at 0 every call rescans.
+#[test]
+#[serial_test::serial]
+fn sync_scan_cache_bounds_rewalks() {
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV,
+        "600000",
+    )]);
+    let (_dir, db) = sync_fixture();
+    let root = db.parent().unwrap();
+    clear_tree_scan(root);
+
+    // Prime the cache.
+    assert!(matches!(sync_plan(root, &db), SyncPlan::Sync(_)));
+    // A file created now is invisible while the cached scan is fresh.
+    std::fs::write(root.join("src/late.rs"), "").unwrap();
+    let changes = match sync_plan(root, &db) {
+        SyncPlan::Sync(changes) => changes,
+        other => panic!("expected Sync, got {other:?}"),
+    };
+    assert!(
+        !changes.changed.iter().any(|p| p.ends_with("late.rs")),
+        "the fresh cache serves the stale list: {changes:?}"
+    );
+
+    // The rebuild path clears the cache — the next query sees the file.
+    clear_tree_scan(root);
+    let changes = match sync_plan(root, &db) {
+        SyncPlan::Sync(changes) => changes,
+        other => panic!("expected Sync, got {other:?}"),
+    };
+    assert!(
+        changes.changed.iter().any(|p| p.ends_with("late.rs")),
+        "after the clear the scan is fresh: {changes:?}"
     );
 }

@@ -1196,6 +1196,27 @@ pub fn symbol_refresh_timeout_secs() -> u64 {
 /// (shared `scip_meta` table, language-prefixed like every TS key).
 pub const SCIP_RUST_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:rust";
 
+/// LMDB metadata key for the wall-clock START of the last Rust batch
+/// rebuild (whole seconds), written in the same transaction as
+/// [`SCIP_RUST_REBUILD_TIMESTAMP_KEY`] (which records the END). The
+/// resident sync layer diffs the working tree against this instant: a
+/// file with `mtime >= start - slack` changed since the rebuild and must
+/// be forwarded to a resident rust-analyzer before it is trusted.
+pub const SCIP_RUST_REBUILD_START_KEY: &str = "rebuild_start_ts:rust";
+
+/// Slack subtracted from the rebuild-start timestamp when judging a
+/// file's mtime: whole-second timestamps plus filesystem mtime
+/// granularity can otherwise miss a file edited in the same second the
+/// rebuild started.
+pub const SCIP_RUST_SYNC_SLACK_SECS: u64 = 2;
+
+/// Minimum interval between full `.rs` tree scans of one repo on the
+/// resident-sync path (env `CODESEARCH_SCIP_RUST_SYNC_SCAN_MIN_MS`).
+/// Bounds the scan cost when queries arrive in bursts; a shorter
+/// interval only buys back files whose mtime is not yet visible.
+pub const SCIP_RUST_SYNC_SCAN_MIN_MS: u64 = 2_000;
+pub const SCIP_RUST_SYNC_SCAN_MIN_MS_ENV: &str = "CODESEARCH_SCIP_RUST_SYNC_SCAN_MIN_MS";
+
 /// Set to `1` to render the TUI's language indicators as the plain-text
 /// tags (`C#·`) instead of Nerd Font glyphs — for terminals whose font
 /// cannot show the private-use-area codepoints (tofu blocks).

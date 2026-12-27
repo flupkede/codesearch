@@ -102,6 +102,17 @@ impl Lang {
         }
     }
 
+    /// The rebuild-START meta key, written in the same txn as
+    /// `meta_rebuild_ts` (which records the end). Rust only — the
+    /// resident sync layer diffs the working tree against it; Python has
+    /// no resident backend to sync.
+    fn meta_rebuild_start(self) -> Option<&'static str> {
+        match self {
+            Lang::Rust => Some(crate::constants::SCIP_RUST_REBUILD_START_KEY),
+            Lang::Python => None,
+        }
+    }
+
     fn meta_head_sha(self) -> &'static str {
         match self {
             Lang::Rust => SCIP_RUST_HEAD_SHA_KEY,
@@ -532,6 +543,71 @@ impl ScipCliIndexer {
             return Ok(stored);
         }
 
+        // Pre-query sync (todo #384): a resident only knows the tree as
+        // of its last push — diff the working tree against the batch
+        // rebuild's start and forward the result before trusting the
+        // live half. No start key (pre-#384 index) means no baseline:
+        // nothing is synced and nothing will be dropped.
+        if super::rust_lsp::rust_resident_enabled() {
+            match super::rust_lsp::sync_plan(&repo_root, db_path) {
+                super::rust_lsp::SyncPlan::NoStart => {}
+                super::rust_lsp::SyncPlan::WorkspaceInputsChanged => {
+                    // The crate graph itself moved: a resident's answers
+                    // are stale by definition — evict, answer from the
+                    // stored index as unavailable.
+                    super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
+                    let warning = "Cargo.toml/Cargo.lock changed since the batch rebuild — \
+                                   the resident rust-analyzer's crate graph is stale; answering \
+                                   from the stored index"
+                        .to_string();
+                    tracing::warn!("{warning} (symbol '{canonical}')");
+                    self.store_ref_warnings(db_path, canonical, &[warning]);
+                    return Ok(stored);
+                }
+                super::rust_lsp::SyncPlan::Sync(changes) => {
+                    // `update` bumps the generation before its resident
+                    // check, which would keep an in-flight spawn from
+                    // installing — so gate on `has_resident` first.
+                    if super::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&repo_root)
+                        && (!changes.changed.is_empty() || !changes.deleted.is_empty())
+                    {
+                        match super::rust_lsp::RUST_WORKSPACE_POOL.update(
+                            &repo_root,
+                            &changes.changed,
+                            &changes.deleted,
+                            super::resident::resident_update_timeout(),
+                        ) {
+                            Ok(super::resident::UpdateOutcome::Applied(_))
+                            | Ok(super::resident::UpdateOutcome::NotResident) => {}
+                            outcome => {
+                                // NeedsReload or a failed push: the
+                                // resident's view is not current — do not
+                                // trust the live half for this query.
+                                if matches!(
+                                    outcome,
+                                    Ok(super::resident::UpdateOutcome::NeedsReload(_))
+                                ) {
+                                    super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
+                                }
+                                let reason = match outcome {
+                                    Ok(super::resident::UpdateOutcome::NeedsReload(r)) => r,
+                                    Err(ref e) => format!("{e:#}"),
+                                    _ => unreachable!("matched above"),
+                                };
+                                let warning = format!(
+                                    "resident sync failed ({reason}) — answering from the \
+                                     stored index, which may lag uncommitted changes"
+                                );
+                                tracing::warn!("{warning} (symbol '{canonical}')");
+                                self.store_ref_warnings(db_path, canonical, &[warning]);
+                                return Ok(stored);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         match super::rust_lsp::RUST_WORKSPACE_POOL.query_if_resident(&repo_root, |client| {
             client.find_refs_at(&anchor_abs, anchor.line, anchor.col)
         }) {
@@ -632,6 +708,13 @@ impl SymbolIndexer for ScipCliIndexer {
         scope: RebuildScope,
     ) -> Result<RebuildSummary> {
         let start = Instant::now();
+        // The rebuild-START wall clock, persisted beside the end
+        // timestamp: the resident sync layer diffs the working tree
+        // against this instant (todo #384).
+        let start_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let invocation = self.detect_helper().ok_or_else(|| {
             anyhow::anyhow!(
                 "{} helper not available — install it or set {}",
@@ -845,6 +928,9 @@ impl SymbolIndexer for ScipCliIndexer {
             self.lang.meta_rebuild_ts(),
             now.to_string().as_str(),
         )?;
+        if let Some(start_key) = self.lang.meta_rebuild_start() {
+            meta_db.put(&mut wtxn, start_key, start_secs.to_string().as_str())?;
+        }
         meta_db.put(
             &mut wtxn,
             self.lang.meta_symbol_count(),
@@ -871,8 +957,11 @@ impl SymbolIndexer for ScipCliIndexer {
 
         // The stored index is fresh: flushed-file staleness resets, so a
         // later merged answer keeps the rebuilt refs for those files.
+        // The tree-scan cache resets too — the new start timestamp is
+        // the baseline the next sync diffs against.
         if matches!(self.lang, Lang::Rust) {
             super::rust_lsp::clear_flushed_files(repo_path);
+            super::rust_lsp::clear_tree_scan(repo_path);
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
