@@ -6434,13 +6434,22 @@ async fn run_phase_2_symbols_skips_on_demand_languages() {
 // ── serve-mode refresh_symbol_index (stage 4, todo #339) ──────────────
 
 /// Git-init `repo` with an identity and one empty commit; returns HEAD.
+/// Create a standalone git repo at `repo` and return its HEAD sha.
+///
+/// Spawns are scrubbed of git's hook-context variables: the pre-push QC
+/// gate runs this binary with GIT_DIR/GIT_WORK_TREE exported, and an
+/// unscrubbed `git init`/`commit` then targets the OUTER repository —
+/// every fixture commit landed on the real branch during two gate runs
+/// before the scrub.
 fn git_head(repo: &std::path::Path) -> String {
     let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .output()
-            .expect("git on PATH");
+        let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+            &mut std::process::Command::new("git"),
+        )
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("git on PATH");
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",
@@ -6451,12 +6460,41 @@ fn git_head(repo: &std::path::Path) -> String {
     run(&["config", "user.email", "t@example.test"]);
     run(&["config", "user.name", "t"]);
     run(&["commit", "--allow-empty", "-q", "-m", "init"]);
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo)
-        .output()
-        .expect("git on PATH");
+    let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+        &mut std::process::Command::new("git"),
+    )
+    .args(["rev-parse", "HEAD"])
+    .current_dir(repo)
+    .output()
+    .expect("git on PATH");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `git_head` must ignore git's hook-context variables: the pre-push QC
+/// gate runs this binary with GIT_DIR exported, and an unscrubbed
+/// `git init` then (re)initializes the OUTER repository instead of the
+/// fixture — two gate runs committed five stray "init" commits onto the
+/// real branch before this pin existed.
+#[test]
+#[serial]
+fn git_head_ignores_hook_git_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bogus_git_dir = tmp.path().join("bogus-git-dir");
+    std::fs::create_dir_all(&bogus_git_dir).unwrap();
+    let _env =
+        crate::testing::EnvRestore::set(&[("GIT_DIR", bogus_git_dir.to_string_lossy().as_ref())]);
+
+    let sha = git_head(tmp.path());
+
+    assert!(
+        tmp.path().join(".git").exists(),
+        "the fixture repo must be created in the temp dir, not at GIT_DIR"
+    );
+    assert_eq!(sha.len(), 40, "a 40-hex HEAD sha resolves in the fixture");
+    assert!(
+        !bogus_git_dir.join("HEAD").exists(),
+        "git init must never touch the exported GIT_DIR"
+    );
 }
 
 /// Mark the rust scip index as built at `sha` — the same meta keys the

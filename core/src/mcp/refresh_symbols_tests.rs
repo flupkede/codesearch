@@ -35,12 +35,16 @@ async fn tool_text(service: &CodesearchService, req: RefreshSymbolsRequest) -> S
         .clone()
 }
 
+/// Fixture git, scrubbed of hook-context env — the pre-push QC gate runs
+/// with GIT_DIR exported; see `scrub_hook_git_env`.
 fn git(repo: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .expect("git on PATH");
+    let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+        &mut std::process::Command::new("git"),
+    )
+    .args(args)
+    .current_dir(repo)
+    .output()
+    .expect("git on PATH");
     assert!(
         out.status.success(),
         "git {:?} failed: {}",
