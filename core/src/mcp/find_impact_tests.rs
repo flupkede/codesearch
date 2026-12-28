@@ -258,6 +258,7 @@ fn fingerprint_fields_present_when_set_and_omitted_when_none() {
             current_head_sha: current_head_sha.clone(),
             index_stale: matches!((&index_head_sha, &current_head_sha),
                 (Some(a), Some(b)) if a != b),
+            resident: None,
             symbol_index: Vec::new(),
         }
     };
@@ -325,6 +326,7 @@ fn index_age_sentinel_serializes_as_null_and_real_ages_as_numbers() {
         index_head_sha: None,
         current_head_sha: None,
         index_stale: false,
+        resident: None,
         symbol_index: Vec::new(),
     };
 

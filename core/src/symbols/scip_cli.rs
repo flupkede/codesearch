@@ -498,9 +498,19 @@ impl ScipCliIndexer {
         stored: Vec<SymbolReference>,
     ) -> Result<Vec<SymbolReference>> {
         let Some(anchor) = self.definition_position(db_path, canonical) else {
+            self.store_resident_state(
+                db_path,
+                canonical,
+                crate::constants::RESIDENT_STATE_UNAVAILABLE,
+            );
             return Ok(stored);
         };
         let Some(invocation) = self.detect_helper() else {
+            self.store_resident_state(
+                db_path,
+                canonical,
+                crate::constants::RESIDENT_STATE_UNAVAILABLE,
+            );
             return Ok(stored);
         };
         let repo_root = db_path.parent().unwrap_or(db_path).to_path_buf();
@@ -540,68 +550,100 @@ impl ScipCliIndexer {
         if let Some(warning) = verified {
             tracing::warn!("{warning} (symbol '{canonical}')");
             self.store_ref_warnings(db_path, canonical, &[warning]);
+            self.store_resident_state(
+                db_path,
+                canonical,
+                crate::constants::RESIDENT_STATE_UNAVAILABLE,
+            );
             return Ok(stored);
         }
 
+        // Layer off: no resident state to report beyond `disabled`, which
+        // the read side derives from the env var — and no resident query.
+        if !super::rust_lsp::rust_resident_enabled() {
+            return Ok(stored);
+        }
+
+        // The drop list is the discovery diff itself: durable across
+        // serve restarts and rebuild-safe, where an in-memory flushed
+        // registry was not (a rebuild cleared it, losing edits made
+        // while it ran). Empty when nothing changed since the rebuild
+        // start — then nothing is dropped.
+        let mut synced: std::collections::HashSet<String> = Default::default();
+        let mut synced_deleted: std::collections::HashSet<String> = Default::default();
         // Pre-query sync (todo #384): a resident only knows the tree as
         // of its last push — diff the working tree against the batch
         // rebuild's start and forward the result before trusting the
         // live half. No start key (pre-#384 index) means no baseline:
         // nothing is synced and nothing will be dropped.
-        if super::rust_lsp::rust_resident_enabled() {
-            match super::rust_lsp::sync_plan(&repo_root, db_path) {
-                super::rust_lsp::SyncPlan::NoStart => {}
-                super::rust_lsp::SyncPlan::WorkspaceInputsChanged => {
-                    // The crate graph itself moved: a resident's answers
-                    // are stale by definition — evict, answer from the
-                    // stored index as unavailable.
-                    super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
-                    let warning = "Cargo.toml/Cargo.lock changed since the batch rebuild — \
+        match super::rust_lsp::sync_plan(&repo_root, db_path) {
+            super::rust_lsp::SyncPlan::NoStart => {}
+            super::rust_lsp::SyncPlan::WorkspaceInputsChanged => {
+                // The crate graph itself moved: a resident's answers
+                // are stale by definition — evict, answer from the
+                // stored index as unavailable.
+                super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
+                let warning = "Cargo.toml/Cargo.lock changed since the batch rebuild — \
                                    the resident rust-analyzer's crate graph is stale; answering \
                                    from the stored index"
-                        .to_string();
-                    tracing::warn!("{warning} (symbol '{canonical}')");
-                    self.store_ref_warnings(db_path, canonical, &[warning]);
-                    return Ok(stored);
+                    .to_string();
+                tracing::warn!("{warning} (symbol '{canonical}')");
+                self.store_ref_warnings(db_path, canonical, &[warning]);
+                self.store_resident_state(
+                    db_path,
+                    canonical,
+                    crate::constants::RESIDENT_STATE_UNAVAILABLE,
+                );
+                return Ok(stored);
+            }
+            super::rust_lsp::SyncPlan::Sync(changes) => {
+                for path in changes.changed.iter() {
+                    synced.insert(super::rust_lsp::synced_file_key(&repo_root, path));
                 }
-                super::rust_lsp::SyncPlan::Sync(changes) => {
-                    // `update` bumps the generation before its resident
-                    // check, which would keep an in-flight spawn from
-                    // installing — so gate on `has_resident` first.
-                    if super::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&repo_root)
-                        && (!changes.changed.is_empty() || !changes.deleted.is_empty())
-                    {
-                        match super::rust_lsp::RUST_WORKSPACE_POOL.update(
-                            &repo_root,
-                            &changes.changed,
-                            &changes.deleted,
-                            super::resident::resident_update_timeout(),
-                        ) {
-                            Ok(super::resident::UpdateOutcome::Applied(_))
-                            | Ok(super::resident::UpdateOutcome::NotResident) => {}
-                            outcome => {
-                                // NeedsReload or a failed push: the
-                                // resident's view is not current — do not
-                                // trust the live half for this query.
-                                if matches!(
-                                    outcome,
-                                    Ok(super::resident::UpdateOutcome::NeedsReload(_))
-                                ) {
-                                    super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
-                                }
-                                let reason = match outcome {
-                                    Ok(super::resident::UpdateOutcome::NeedsReload(r)) => r,
-                                    Err(ref e) => format!("{e:#}"),
-                                    _ => unreachable!("matched above"),
-                                };
-                                let warning = format!(
-                                    "resident sync failed ({reason}) — answering from the \
-                                     stored index, which may lag uncommitted changes"
-                                );
-                                tracing::warn!("{warning} (symbol '{canonical}')");
-                                self.store_ref_warnings(db_path, canonical, &[warning]);
-                                return Ok(stored);
+                for path in changes.deleted.iter() {
+                    let key = super::rust_lsp::synced_file_key(&repo_root, path);
+                    synced_deleted.insert(key.clone());
+                    synced.insert(key);
+                }
+                // `update` bumps the generation before its resident
+                // check, which would keep an in-flight spawn from
+                // installing — so gate on `has_resident` first.
+                if super::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&repo_root)
+                    && (!changes.changed.is_empty() || !changes.deleted.is_empty())
+                {
+                    match super::rust_lsp::RUST_WORKSPACE_POOL.update(
+                        &repo_root,
+                        &changes.changed,
+                        &changes.deleted,
+                        super::resident::resident_update_timeout(),
+                    ) {
+                        Ok(super::resident::UpdateOutcome::Applied(_))
+                        | Ok(super::resident::UpdateOutcome::NotResident) => {}
+                        outcome => {
+                            // NeedsReload or a failed push: the
+                            // resident's view is not current — do not
+                            // trust the live half for this query.
+                            if matches!(outcome, Ok(super::resident::UpdateOutcome::NeedsReload(_)))
+                            {
+                                super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
                             }
+                            let reason = match outcome {
+                                Ok(super::resident::UpdateOutcome::NeedsReload(r)) => r,
+                                Err(ref e) => format!("{e:#}"),
+                                _ => unreachable!("matched above"),
+                            };
+                            let warning = format!(
+                                "resident sync failed ({reason}) — answering from the \
+                                     stored index, which may lag uncommitted changes"
+                            );
+                            tracing::warn!("{warning} (symbol '{canonical}')");
+                            self.store_ref_warnings(db_path, canonical, &[warning]);
+                            self.store_resident_state(
+                                db_path,
+                                canonical,
+                                crate::constants::RESIDENT_STATE_UNAVAILABLE,
+                            );
+                            return Ok(stored);
                         }
                     }
                 }
@@ -612,21 +654,35 @@ impl ScipCliIndexer {
             client.find_refs_at(&anchor_abs, anchor.line, anchor.col)
         }) {
             Ok(Some(resident)) => {
-                // The live half IS the current tree. Stored refs in files
-                // the watcher has flushed since the batch rebuild are
-                // redundant at best (the live answer covers them) and ghost
-                // call sites at worst (deleted or moved since the index was
+                // The live half IS the current tree for the synced files:
+                // their stored refs are redundant at best and ghost call
+                // sites at worst (deleted or moved since the index was
                 // built) — drop them instead of unioning them back in.
-                let flushed = super::rust_lsp::flushed_files(&repo_root);
-                let stored = if flushed.is_empty() {
+                // A synced file that loses all its stored refs and gets
+                // none back is named in a warning: it may sit outside the
+                // resident's workspace, and the loss must not be silent.
+                let mut warnings = resident.warnings;
+                let stored = if synced.is_empty() {
                     stored
                 } else {
-                    drop_stored_in_flushed(stored, &flushed)
+                    let (stored, lost) = drop_stored_in_synced(
+                        stored,
+                        &resident.references,
+                        &synced,
+                        &synced_deleted,
+                    );
+                    warnings.extend(lost);
+                    stored
                 };
                 let merged = merge_live_and_stored(resident.references, stored);
                 // A live answer IS the current tree: clear any fallback
                 // warning a previous query left behind.
-                self.store_ref_warnings(db_path, canonical, &resident.warnings);
+                self.store_ref_warnings(db_path, canonical, &warnings);
+                self.store_resident_state(
+                    db_path,
+                    canonical,
+                    crate::constants::RESIDENT_STATE_LIVE,
+                );
                 Ok(merged)
             }
             Ok(None) => {
@@ -634,6 +690,11 @@ impl ScipCliIndexer {
                 // get live answers — never inline, a cold load outruns
                 // every query budget. This query still answers from the
                 // stored index.
+                self.store_resident_state(
+                    db_path,
+                    canonical,
+                    crate::constants::RESIDENT_STATE_NOT_LOADED,
+                );
                 super::rust_lsp::maybe_spawn_resident(&repo_root, &helper_path);
                 Ok(stored)
             }
@@ -644,6 +705,11 @@ impl ScipCliIndexer {
                 );
                 tracing::warn!("{warning} (symbol '{canonical}')");
                 self.store_ref_warnings(db_path, canonical, &[warning]);
+                self.store_resident_state(
+                    db_path,
+                    canonical,
+                    crate::constants::RESIDENT_STATE_UNAVAILABLE,
+                );
                 Ok(stored)
             }
         }
@@ -663,6 +729,29 @@ impl ScipCliIndexer {
             return;
         };
         if super::csharp::store_ref_warnings(&db, &mut wtxn, canonical, warnings).is_ok() {
+            let _ = wtxn.commit();
+        }
+    }
+
+    /// Persist the resident's part for this canonical key — the state the
+    /// answer envelope reports beside `index_stale`, and a warm retry
+    /// reads back after a budget overrun. Best-effort, same policy as
+    /// the per-symbol warnings. `create_named_db`: the db may not exist
+    /// yet on a fresh index (`open_named_db` only finds).
+    fn store_resident_state(&self, db_path: &Path, canonical: &str, state: &str) {
+        let Ok(env) = self.open_scip_env(db_path) else {
+            return;
+        };
+        let Ok(db) = crate::lmdb_registry::create_named_db::<Str, Str>(
+            &env,
+            crate::constants::SCIP_RESIDENT_STATE_DB_NAME,
+        ) else {
+            return;
+        };
+        let Ok(mut wtxn) = env.write_txn() else {
+            return;
+        };
+        if db.put(&mut wtxn, canonical, state).is_ok() {
             let _ = wtxn.commit();
         }
     }
@@ -955,12 +1044,11 @@ impl SymbolIndexer for ScipCliIndexer {
 
         wtxn.commit()?;
 
-        // The stored index is fresh: flushed-file staleness resets, so a
-        // later merged answer keeps the rebuilt refs for those files.
-        // The tree-scan cache resets too — the new start timestamp is
-        // the baseline the next sync diffs against.
+        // The stored index is fresh: the tree-scan cache resets — the
+        // new start timestamp is the baseline the next sync diffs
+        // against (the drop list is derived from it, nothing in-memory
+        // to clear).
         if matches!(self.lang, Lang::Rust) {
-            super::rust_lsp::clear_flushed_files(repo_path);
             super::rust_lsp::clear_tree_scan(repo_path);
         }
 
@@ -1111,6 +1199,25 @@ impl SymbolIndexer for ScipCliIndexer {
         out
     }
 
+    fn resident_state(&self, db_path: &Path, canonical: &str) -> Option<String> {
+        // Python has no resident backend: the answer omits the field.
+        if self.lang != Lang::Rust {
+            return None;
+        }
+        if !super::rust_lsp::rust_resident_enabled() {
+            return Some(crate::constants::RESIDENT_STATE_DISABLED.to_string());
+        }
+        let env = self.open_scip_env(db_path).ok()?;
+        let db = open_named_db::<Str, Str>(&env, crate::constants::SCIP_RESIDENT_STATE_DB_NAME)
+            .ok()??;
+        let rtxn = env.read_txn().ok()?;
+        let state = db.get(&rtxn, canonical).ok()?.map(str::to_string);
+        drop(rtxn);
+        // A pre-#384 index never wrote a state: the resident's part is
+        // unknown, not absent — report unavailable rather than omitting.
+        Some(state.unwrap_or_else(|| crate::constants::RESIDENT_STATE_UNAVAILABLE.to_string()))
+    }
+
     fn index_age(&self, db_path: &Path) -> u64 {
         let env = match self.open_scip_env(db_path) {
             Ok(e) => e,
@@ -1248,17 +1355,43 @@ pub fn rust_applies_to(repo_path: &Path) -> bool {
     Lang::Rust.applies_to(repo_path)
 }
 
-/// Stored refs whose file the watcher flushed since the batch rebuild: the
-/// live answer covers those files as the tree is now, so the stored half
-/// only adds ghost call sites. Pure so the drop rule is unit-testable.
-fn drop_stored_in_flushed(
+/// Stored refs from files the pre-query sync forwarded to the resident:
+/// the live answer covers those files as the tree is now, so the stored
+/// half only adds ghost call sites. A synced file that had stored refs and
+/// gets none back from the resident is named in a warning — it may sit
+/// outside the resident's workspace, and the dropped sites must not vanish
+/// silently. Deleted files drop without a warning: no live refs for a gone
+/// file is the correct answer, not a suspicious one. Pure so the drop rule
+/// is unit-testable.
+fn drop_stored_in_synced(
     stored: Vec<SymbolReference>,
-    flushed: &std::collections::HashSet<String>,
-) -> Vec<SymbolReference> {
-    stored
+    live: &[SymbolReference],
+    synced: &std::collections::HashSet<String>,
+    deleted: &std::collections::HashSet<String>,
+) -> (Vec<SymbolReference>, Vec<String>) {
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let had_stored: std::collections::HashSet<String> = stored
+        .iter()
+        .map(|r| norm(&r.file))
+        .filter(|key| synced.contains(key))
+        .collect();
+    let live_files: std::collections::HashSet<String> =
+        live.iter().map(|r| norm(&r.file)).collect();
+    let warnings = had_stored
         .into_iter()
-        .filter(|r| !flushed.contains(&r.file.to_string_lossy().replace('\\', "/")))
-        .collect()
+        .filter(|key| !deleted.contains(key) && !live_files.contains(key))
+        .map(|key| {
+            format!(
+                "no live references came back for synced file {key} — it may be outside \
+                 the resident's workspace; its stored call sites were dropped"
+            )
+        })
+        .collect();
+    let kept = stored
+        .into_iter()
+        .filter(|r| !synced.contains(&norm(&r.file)))
+        .collect();
+    (kept, warnings)
 }
 
 /// Union of the live (working-tree) and stored (indexed-commit) reference

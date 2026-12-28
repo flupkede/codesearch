@@ -96,23 +96,22 @@ fn connected_client_with(report_quiescent: bool) -> RustAnalyzerClient {
 
 /// Client wired to a socket whose server side the TEST drives directly —
 /// a background thread accepts and hands the server-side stream back
-/// through a channel, then drains reads so test writes never block. For
-/// tests that need frame-exact control over what the "server" sends.
+/// through a channel. The TEST owns all reads of the client's frames; no
+/// drain thread may compete for them (a second reader eating a frame
+/// left the frame-exact tests hanging on a read that never came — the
+/// kernel wakes one of two competing readers unpredictably).
 fn connected_with_test_driven_server() -> (RustAnalyzerClient, std::net::TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<std::net::TcpStream>();
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        // Signal the server side first, then drain: frames the test writes
-        // before draining starts are still buffered by the kernel.
         let _ = tx.send(stream);
-        while read_frame(&mut reader).is_some() {}
     });
     // Connect BEFORE waiting on the channel: accept() blocks until a
     // connection arrives, and the kernel backlog holds it between connect
-    // and accept, so this order cannot deadlock.
+    // and accept, so this order cannot deadlock. The client's few small
+    // frames sit in the kernel buffers until the test reads them.
     let client_side = std::net::TcpStream::connect(addr).unwrap();
     let server_side = rx
         .recv_timeout(std::time::Duration::from_secs(5))
@@ -255,16 +254,18 @@ fn update_pushes_disk_text_via_did_open_then_did_change() {
     let dir = tempfile::TempDir::new().unwrap();
     let file = dir.path().join("lib.rs");
 
-    let read_method = |server: &mut std::net::TcpStream| {
-        let mut reader = BufReader::new(server.try_clone().unwrap());
-        loop {
-            let Some(body) = read_frame(&mut reader) else {
-                panic!("server side closed")
-            };
-            let msg: Value = serde_json::from_slice(&body).unwrap();
-            if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                return (method.to_string(), msg);
-            }
+    // ONE persistent reader for the whole test: a fresh BufReader per
+    // read would swallow a back-to-back frame into its dropped buffer
+    // (didClose + didChangeWatchedFiles arrive together) and the next
+    // read would block forever on bytes already consumed.
+    let mut server_reader = BufReader::new(server.try_clone().unwrap());
+    let read_method = |reader: &mut BufReader<std::net::TcpStream>| loop {
+        let Some(body) = read_frame(reader) else {
+            panic!("server side closed")
+        };
+        let msg: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(method) = msg.get("method").and_then(Value::as_str) {
+            return (method.to_string(), msg);
         }
     };
 
@@ -273,7 +274,7 @@ fn update_pushes_disk_text_via_did_open_then_did_change() {
         .update(std::slice::from_ref(&file), &[])
         .expect("push accepted");
     assert_eq!(outcome, UpdateOutcome::Applied(1));
-    let (method, msg) = read_method(&mut server);
+    let (method, msg) = read_method(&mut server_reader);
     assert_eq!(method, "textDocument/didOpen");
     assert_eq!(
         msg.pointer("/params/textDocument/text")
@@ -289,7 +290,7 @@ fn update_pushes_disk_text_via_did_open_then_did_change() {
 
     std::fs::write(&file, "fn one() {}\nfn two() {}\n").unwrap();
     client.update(std::slice::from_ref(&file), &[]).unwrap();
-    let (method, msg) = read_method(&mut server);
+    let (method, msg) = read_method(&mut server_reader);
     assert_eq!(method, "textDocument/didChange");
     assert_eq!(
         msg.pointer("/params/contentChanges/0/text")
@@ -308,9 +309,9 @@ fn update_pushes_disk_text_via_did_open_then_did_change() {
     // watched-files event so the server forgets it.
     std::fs::remove_file(&file).unwrap();
     client.update(&[], std::slice::from_ref(&file)).unwrap();
-    let (method, _) = read_method(&mut server);
+    let (method, _) = read_method(&mut server_reader);
     assert_eq!(method, "textDocument/didClose");
-    let (method, msg) = read_method(&mut server);
+    let (method, msg) = read_method(&mut server_reader);
     assert_eq!(method, "workspace/didChangeWatchedFiles");
     assert_eq!(
         msg.pointer("/params/changes/0/type")
@@ -337,6 +338,9 @@ fn update_treats_a_vanished_changed_file_as_deleted() {
 
     let mut reader = BufReader::new(server.try_clone().unwrap());
     let mut saw_deleted_event = false;
+    // The ghost produces exactly ONE frame (didChangeWatchedFiles Deleted
+    // — the doc was never opened, so no didClose): read until it is seen,
+    // never a fixed frame count that would block on a frame never sent.
     for _ in 0..2 {
         let Some(body) = read_frame(&mut reader) else {
             break;
@@ -344,6 +348,9 @@ fn update_treats_a_vanished_changed_file_as_deleted() {
         let msg: Value = serde_json::from_slice(&body).unwrap();
         if msg.get("method").and_then(Value::as_str) == Some("workspace/didChangeWatchedFiles") {
             saw_deleted_event = msg.pointer("/params/changes/0/type") == Some(&json!(3));
+            if saw_deleted_event {
+                break;
+            }
         }
     }
     assert!(
@@ -510,35 +517,27 @@ fn clearing_staleness_keeps_the_batch_warnings() {
     );
 }
 
-/// A successful flush records the forwarded files; a batch rebuild clears
-/// the registry. The merge consults this set to drop ghost call sites.
+/// The sync list's key shape: repo-relative, `/`-separated, backslashes
+/// normalized; paths outside the repo keep their absolute form (they can
+/// never match a stored ref's repo-relative file).
 #[test]
-#[serial_test::serial]
-fn flushed_files_record_and_clear() {
+fn synced_file_key_normalizes_to_repo_relative_slashes() {
     let dir = tempfile::TempDir::new().unwrap();
     let root = dir.path();
-    clear_flushed_files(root);
-
-    record_flushed_files(
-        root,
-        &[root.join("src").join("lib.rs"), root.join("src\\back.rs")],
-        &[root.join("old.rs")],
+    assert_eq!(
+        synced_file_key(root, &root.join("src").join("lib.rs")),
+        "src/lib.rs"
     );
-    let flushed = flushed_files(root);
-    assert!(flushed.contains("src/lib.rs"), "got: {flushed:?}");
-    assert!(
-        flushed.contains("src/back.rs"),
-        "backslashes normalize, got: {flushed:?}"
+    assert_eq!(
+        synced_file_key(root, &root.join(r"src\back.rs")),
+        "src/back.rs",
+        "backslashes normalize"
     );
-    assert!(
-        flushed.contains("old.rs"),
-        "deleted files register too, got: {flushed:?}"
-    );
-
-    clear_flushed_files(root);
-    assert!(
-        flushed_files(root).is_empty(),
-        "rebuild resets the registry"
+    let outside = PathBuf::from("C:/elsewhere/other.rs");
+    assert_eq!(
+        synced_file_key(root, &outside),
+        "C:/elsewhere/other.rs",
+        "outside paths stay absolute"
     );
 }
 

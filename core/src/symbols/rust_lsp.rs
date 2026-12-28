@@ -350,6 +350,23 @@ impl ClientLike for RustAnalyzerClient {
         })
     }
 
+    /// Hierarchical document symbols, flattened with their ancestor
+    /// names — the relocation source for a stale stored anchor. The
+    /// `selectionRange.start` is the position a references query accepts.
+    fn document_symbols(&self, file: &Path) -> Result<Vec<DocSymbol>> {
+        self.wait_quiescent(rust_indexing_timeout())?;
+        let result = self.request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": path_to_uri(file) } }),
+            Duration::from_secs(crate::constants::SCIP_RESIDENT_REQUEST_TIMEOUT_SECS),
+        )?;
+        let mut out = Vec::new();
+        for sym in result.as_array().cloned().unwrap_or_default() {
+            flatten_doc_symbol(&sym, &mut Vec::new(), &mut out);
+        }
+        Ok(out)
+    }
+
     /// Push on-disk changes into the server's VFS so its answers stay
     /// current between batch rebuilds. Changed files go through
     /// `didOpen`/`didChange` with the disk text (guaranteed visible to
@@ -656,52 +673,13 @@ pub const RUST_WATCHER_STALE_WARNING: &str =
      index may lag uncommitted changes; run `codesearch index reindex --symbols` \
      to refresh";
 
-/// Files successfully forwarded to a resident rust-analyzer since the last
-/// batch rebuild, per repo root: repo-relative paths, `/`-normalized. The
-/// live half of a merged answer is authoritative for these files, so the
-/// stored half must not contribute ghost call sites from them (a site the
-/// index knows but the tree deleted or moved). Cleared when a batch rebuild
-/// makes the stored index fresh again.
-static FLUSHED_FILES: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PathBuf, std::collections::HashSet<String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-/// Normalize one changed/deleted path to the registry's key shape:
-/// repo-relative, `/`-separated. Paths outside the repo keep their absolute
-/// normalized form — they can never match a stored ref's repo-relative file.
-fn flushed_key(repo: &Path, path: &Path) -> String {
+/// Normalize one changed/deleted path to the sync list's key shape:
+/// repo-relative, `/`-separated. Paths outside the repo keep their
+/// absolute normalized form — they can never match a stored ref's
+/// repo-relative file.
+pub(crate) fn synced_file_key(repo: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(repo).unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
-}
-
-/// Record a successful flush: the resident now reflects the working tree
-/// for these files.
-fn record_flushed_files(repo: &Path, changed: &[PathBuf], deleted: &[PathBuf]) {
-    if changed.is_empty() && deleted.is_empty() {
-        return;
-    }
-    if let Ok(mut map) = FLUSHED_FILES.lock() {
-        let set = map.entry(repo.to_path_buf()).or_default();
-        for path in changed.iter().chain(deleted.iter()) {
-            set.insert(flushed_key(repo, path));
-        }
-    }
-}
-
-/// The flushed-file set for `repo` (empty when nothing was flushed).
-pub(crate) fn flushed_files(repo: &Path) -> std::collections::HashSet<String> {
-    FLUSHED_FILES
-        .lock()
-        .map(|map| map.get(repo).cloned().unwrap_or_default())
-        .unwrap_or_default()
-}
-
-/// Drop the registry for `repo` — the batch rebuild made the stored index
-/// fresh, so flushed-file staleness resets.
-pub(crate) fn clear_flushed_files(repo: &Path) {
-    if let Ok(mut map) = FLUSHED_FILES.lock() {
-        map.remove(repo);
-    }
 }
 
 // ── Working-tree diff for the pre-query sync (todo #384) ──────────
@@ -941,10 +919,10 @@ pub fn watcher_flush(
     match outcome {
         Ok(UpdateOutcome::Applied(_)) => {
             // The resident now reflects the working tree; a previous
-            // staleness note no longer describes the merged answers, and
-            // these files' stored refs must not surface as ghost call
-            // sites in a later merged answer.
-            record_flushed_files(repo_path, changed, deleted);
+            // staleness note no longer describes the merged answers. The
+            // pre-query sync's tree diff (not an in-memory registry)
+            // carries these files into the next merged answer's drop
+            // list.
             set_rust_index_warning(db_path, None);
             tracing::debug!(
                 "forwarded {} change(s) to the resident rust-analyzer",

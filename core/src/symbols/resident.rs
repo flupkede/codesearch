@@ -44,6 +44,19 @@ pub(crate) enum UpdateOutcome {
     NeedsReload(String),
 }
 
+/// One entry of a `textDocument/documentSymbol` answer, flattened with
+/// its ancestor names (innermost last) — the shape anchor relocation
+/// narrows by. Position is `selectionRange.start`, 0-based.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocSymbol {
+    pub name: String,
+    /// Enclosing symbol names, outermost first (e.g. `["S"]` for a method
+    /// of `impl S`).
+    pub containers: Vec<String>,
+    pub line: u32,
+    pub col: u32,
+}
+
 /// Behaviour seam so the pool can be unit-tested without real processes.
 pub(crate) trait ClientLike: Send + Sync {
     fn find_refs(&self, symbol: &str) -> Result<ResidentRefs>;
@@ -54,6 +67,13 @@ pub(crate) trait ClientLike: Send + Sync {
     fn find_refs_at(&self, _file: &Path, _line: u32, _col: u32) -> Result<ResidentRefs> {
         let _ = (_file, _line, _col);
         bail!("this resident client resolves references by symbol string, not position")
+    }
+    /// Hierarchical document symbols of one file — the anchor-relocation
+    /// source when the stored anchor no longer holds. Default:
+    /// unsupported.
+    fn document_symbols(&self, _file: &Path) -> Result<Vec<DocSymbol>> {
+        let _ = _file;
+        bail!("this resident client cannot list document symbols")
     }
     /// Apply on-disk text of `changed` and drop `deleted` documents; never
     /// answers `NotResident`.

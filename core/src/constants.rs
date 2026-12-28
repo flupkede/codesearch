@@ -1057,6 +1057,26 @@ pub const SCIP_REF_CACHE_DB_NAME: &str = "scip_ref_cache";
 /// a later clean re-resolution clears a stale warning.
 pub const SCIP_REF_WARNINGS_DB_NAME: &str = "scip_ref_warnings";
 
+/// Per-symbol record of the resident rust-analyzer's part in the last
+/// find_impact answer for that key (`live`/`not_loaded`/`unavailable` —
+/// the persisted states; `disabled` is derived from the env var at read
+/// time and never stored). Key: full SCIP symbol key. Value: the state
+/// string. Written by the Rust merge path on every exit so the answer
+/// envelope (and a warm retry) can report it beside `index_stale`.
+pub const SCIP_RESIDENT_STATE_DB_NAME: &str = "scip_resident_state";
+
+/// Resident rust-analyzer answered live — the answer merged the current
+/// working tree, so `index_stale` alone does not require a refresh.
+pub const RESIDENT_STATE_LIVE: &str = "live";
+/// No resident was loaded when the query ran; a background load was
+/// kicked off and later queries get live answers.
+pub const RESIDENT_STATE_NOT_LOADED: &str = "not_loaded";
+/// The resident exists but did not contribute: still indexing, dead,
+/// sync failed, crate graph stale, or no usable definition anchor.
+pub const RESIDENT_STATE_UNAVAILABLE: &str = "unavailable";
+/// The resident layer is switched off (`CODESEARCH_SCIP_RUST_RESIDENT=0`).
+pub const RESIDENT_STATE_DISABLED: &str = "disabled";
+
 /// Language identifier for the C# symbol indexer.
 /// Used as a key in `SymbolIndexerRegistry` lookups and TUI status maps.
 pub const LANG_CSHARP: &str = "csharp";
