@@ -292,6 +292,16 @@ impl QueryCacheStats {
 pub struct PersistentEmbeddingCache {
     env: TrackedEnv,
     db: Database<'static, Str, SerdeBincode<Vec<f32>>>,
+    /// Insertion-order index: zero-padded insertion sequence → content hash.
+    /// Fixed-width keys make lexicographic order equal numeric order, so a
+    /// forward cursor walk yields oldest-first eviction candidates. The
+    /// sequence is allocated inside each write transaction from the index's
+    /// own last key, so two processes writing the same model's cache (serve
+    /// plus a CLI index) serialize on the LMDB write lock instead of
+    /// colliding on a process-local counter. Rows written before this index
+    /// existed have no row here; eviction falls back to lexicographic hash
+    /// order for those.
+    order_db: Database<'static, Str, Str>,
     cache_dir: PathBuf,
     /// Model name — used as the key into [`LIVE_CACHE_STATS`] and needed in
     /// [`Drop`] to unregister the entry.
@@ -417,7 +427,7 @@ impl PersistentEmbeddingCache {
         // exactly once per process via this constructor.
         // TrackedEnv additionally prevents double-open within the same process.
         let mut opts = EnvOpenOptions::new();
-        opts.map_size(initial_mb * 1024 * 1024).max_dbs(1);
+        opts.map_size(initial_mb * 1024 * 1024).max_dbs(2);
         // SAFETY: `NO_TLS` only changes reader-slot tracking. See `BASE_ENV_FLAGS`.
         unsafe { opts.flags(crate::lmdb_registry::BASE_ENV_FLAGS) };
         let env = unsafe {
@@ -429,10 +439,40 @@ impl PersistentEmbeddingCache {
         };
 
         let db = create_named_db::<Str, SerdeBincode<Vec<f32>>>(&env, "embeddings")?;
+        let order_db = create_named_db::<Str, Str>(&env, "insertion_order")?;
 
+        // Self-heal legacy or foreign-writer state: the order index must carry
+        // exactly one row per embeddings row. Rebuilding walks the embeddings
+        // keys lexicographically, so pre-existing entries evict before
+        // anything written after this open.
+        let emb_count = {
+            let rtxn = env.read_txn()?;
+            db.len(&rtxn)?
+        };
+        let ord_count = {
+            let rtxn = env.read_txn()?;
+            order_db.len(&rtxn)?
+        };
+        if emb_count != ord_count {
+            let keys: Vec<String> = {
+                let rtxn = env.read_txn()?;
+                let collected = db
+                    .iter(&rtxn)?
+                    .map(|row| row.map(|(k, _)| k.to_string()))
+                    .collect::<heed::Result<Vec<_>>>()?;
+                collected
+            };
+            let mut wtxn = env.write_txn()?;
+            order_db.clear(&mut wtxn)?;
+            for (i, key) in keys.iter().enumerate() {
+                order_db.put(&mut wtxn, &format!("{:020}", i), key)?;
+            }
+            wtxn.commit()?;
+        }
         let cache = Self {
             env,
             db,
+            order_db,
             cache_dir,
             model_name: model_name.to_string(),
         };
@@ -597,11 +637,37 @@ impl PersistentEmbeddingCache {
     }
 
     /// Implementation of [`put`](Self::put) without the retry loop.
+    ///
+    /// An existing hash is skipped: the cache is content-addressed per model,
+    /// so a re-put carries an identical value and must not move the entry to
+    /// the newest insertion sequence.
     fn put_impl(&self, content_hash: &str, embedding: &[f32]) -> Result<()> {
         let mut wtxn = self.env.write_txn()?;
-        self.db.put(&mut wtxn, content_hash, &embedding.to_vec())?;
+        if self.db.get(&wtxn, content_hash)?.is_none() {
+            self.db.put(&mut wtxn, content_hash, &embedding.to_vec())?;
+            self.append_order_row(&mut wtxn, content_hash)?;
+        }
         wtxn.commit()?;
         self.refresh_live_stats();
+        Ok(())
+    }
+
+    /// Append one order row for `content_hash`, allocating the sequence from
+    /// the index's own last key inside the write transaction. Two processes
+    /// writing the same model's cache serialize on the LMDB write lock, so
+    /// the transaction sees the other process's committed rows; a
+    /// process-local counter would hand out colliding sequence keys.
+    fn append_order_row(&self, wtxn: &mut heed::RwTxn<'_>, content_hash: &str) -> Result<()> {
+        let seq = match self.order_db.last(wtxn)? {
+            Some((key, _)) => {
+                key.parse::<u64>()
+                    .map_err(|e| anyhow::anyhow!("corrupt insertion_order key {:?}: {}", key, e))?
+                    + 1
+            }
+            None => 0,
+        };
+        self.order_db
+            .put(wtxn, &format!("{:020}", seq), content_hash)?;
         Ok(())
     }
 
@@ -643,11 +709,16 @@ impl PersistentEmbeddingCache {
         }
     }
 
-    /// Implementation of [`put_batch`](Self::put_batch) without the retry loop.
+    /// Implementation of [`put_batch`](Self::put_batch) without the retry
+    /// loop. Same skip-if-exists contract as [`put_impl`](Self::put_impl).
     fn put_batch_impl(&self, entries: &[(&str, &[f32])]) -> Result<()> {
         let mut wtxn = self.env.write_txn()?;
         for (hash, embedding) in entries {
+            if self.db.get(&wtxn, hash)?.is_some() {
+                continue;
+            }
             self.db.put(&mut wtxn, hash, &embedding.to_vec())?;
+            self.append_order_row(&mut wtxn, hash)?;
         }
         wtxn.commit()?;
         self.refresh_live_stats();
@@ -672,54 +743,78 @@ impl PersistentEmbeddingCache {
         })
     }
 
-    /// Evict entries when cache exceeds max size
+    /// Evict entries when the cache exceeds `max_entries`.
     ///
-    #[allow(dead_code)]
-    /// Deletes first N entries (by lexicographic key order) to get back under limit.
-    /// Returns number of entries deleted. Note: LMDB `Str` keys iterate in
-    /// lexicographic order, not insertion order. For SHA256 hashes this means
-    /// eviction is effectively random, not LRU — but still correctly bounds size.
+    /// Deletes oldest-inserted entries first (via the insertion-order index),
+    /// trimming to 90% of the cap so a steady write rate does not re-trigger
+    /// eviction on every batch. Entries without an order row (pre-index
+    /// caches, or rows dropped by an older binary's eviction) fall back to
+    /// lexicographic hash order, which still bounds size. Returns the number
+    /// of entries deleted.
     pub fn evict_if_needed(&self, max_entries: usize) -> Result<usize> {
-        let rtxn = self.env.read_txn()?;
-        let count = self.db.len(&rtxn)? as usize;
-        drop(rtxn);
-
+        let count = self.len()?;
         if count <= max_entries {
             return Ok(0);
         }
+        let target = max_entries.saturating_sub(max_entries / 10).max(1);
+        let to_delete = count.saturating_sub(target);
 
-        // Delete first entries (LMDB iterates in lexicographic b-tree order, not insertion order)
-        let to_delete = count - max_entries;
+        // Oldest first: the order index walks in insertion sequence.
+        let victims: Vec<(String, String)> = {
+            let rtxn = self.env.read_txn()?;
+            let mut out = Vec::new();
+            for row in self.order_db.iter(&rtxn)? {
+                let (seq, hash) = row?;
+                out.push((seq.to_string(), hash.to_string()));
+                if out.len() >= to_delete {
+                    break;
+                }
+            }
+            out
+        };
 
-        // Collect keys first to avoid borrow checker issues with iterator
-        let rtxn = self.env.read_txn()?;
-        let keys_to_delete: Vec<String> = self
-            .db
-            .iter(&rtxn)?
-            .take(to_delete)
-            .map(|result| {
-                result
-                    .map(|(key, _)| key.to_string())
-                    .map_err(|e| anyhow::anyhow!("Failed to collect key: {}", e))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        drop(rtxn);
-
-        // Now delete the collected keys
-        let mut wtxn = self.env.write_txn()?;
-        for key in &keys_to_delete {
-            self.db.delete(&mut wtxn, key)?;
+        // Legacy entries have no order rows: fill the remainder with the
+        // lexicographically-first hashes not already among the victims.
+        let mut extra: Vec<String> = Vec::new();
+        if victims.len() < to_delete {
+            let victim_hashes: std::collections::HashSet<&str> =
+                victims.iter().map(|(_, h)| h.as_str()).collect();
+            let rtxn = self.env.read_txn()?;
+            for row in self.db.iter(&rtxn)? {
+                let (key, _) = row?;
+                if !victim_hashes.contains(key) {
+                    extra.push(key.to_string());
+                    if extra.len() >= to_delete - victims.len() {
+                        break;
+                    }
+                }
+            }
         }
 
+        let mut deleted = 0usize;
+        let mut wtxn = self.env.write_txn()?;
+        for (seq, hash) in &victims {
+            // A stale order row (its hash was already evicted by an older
+            // binary) only cleans up its own row and does not count.
+            if self.db.delete(&mut wtxn, hash)? {
+                deleted += 1;
+            }
+            self.order_db.delete(&mut wtxn, seq)?;
+        }
+        for hash in &extra {
+            self.db.delete(&mut wtxn, hash)?;
+            deleted += 1;
+        }
         wtxn.commit()?;
         self.refresh_live_stats();
-        Ok(keys_to_delete.len())
+        Ok(deleted)
     }
 
     /// Clear all cached embeddings
     pub fn clear(&self) -> Result<()> {
         let mut wtxn = self.env.write_txn()?;
         self.db.clear(&mut wtxn)?;
+        self.order_db.clear(&mut wtxn)?;
         wtxn.commit()?;
         self.refresh_live_stats();
         Ok(())
@@ -1417,6 +1512,195 @@ mod tests {
             1024,
             "cache should reopen at the persisted size, not the default"
         );
+
+        drop(cache);
+        drop(temp_dir);
+    }
+
+    #[test]
+    fn test_eviction_removes_oldest_not_lowest_hashes() {
+        // The pre-index eviction deleted the lexicographically-first hashes,
+        // so freshly written low-hash entries were evicted again immediately.
+        // Oldest-first eviction must remove the earliest INSERTED entries and
+        // keep the new low-hash ones.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let model = format!("evict-order-{}-{}", std::process::id(), now.as_nanos());
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join(&model);
+        let cache = PersistentEmbeddingCache::open_with_cache_dir(&model, cache_dir).unwrap();
+        let emb: Vec<f32> = (0..384).map(|x| x as f32).collect();
+
+        let high: Vec<String> = (0..10).map(|i| format!("ff{:062}", i)).collect();
+        let low: Vec<String> = (0..5).map(|i| format!("00{:062}", i)).collect();
+        for hash in &high {
+            cache.put(hash, &emb).unwrap();
+        }
+        for hash in &low {
+            cache.put(hash, &emb).unwrap();
+        }
+        assert_eq!(cache.len().unwrap(), 15);
+
+        cache.evict_if_needed(10).unwrap();
+
+        assert_eq!(
+            cache.len().unwrap(),
+            9,
+            "eviction must trim to 90% of the cap"
+        );
+        for hash in &low {
+            assert!(
+                cache.get(hash).unwrap().is_some(),
+                "newly written low-hash entry {} must survive eviction",
+                hash
+            );
+        }
+        for hash in high.iter().take(6) {
+            assert!(
+                cache.get(hash).unwrap().is_none(),
+                "oldest entry {} must be evicted first",
+                hash
+            );
+        }
+        for hash in high.iter().skip(6) {
+            assert!(cache.get(hash).unwrap().is_some());
+        }
+
+        drop(cache);
+        drop(temp_dir);
+    }
+
+    #[test]
+    fn test_eviction_trims_below_cap_and_stays_quiet() {
+        // One over-cap eviction trims to 90%; afterwards, steady writes must
+        // not re-trigger deletion on every batch.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let model = format!("evict-trim-{}-{}", std::process::id(), now.as_nanos());
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join(&model);
+        let cache = PersistentEmbeddingCache::open_with_cache_dir(&model, cache_dir).unwrap();
+        let emb: Vec<f32> = (0..384).map(|x| x as f32).collect();
+
+        for i in 0..30 {
+            cache.put(&format!("bb{:062}", i), &emb).unwrap();
+        }
+        assert_eq!(cache.evict_if_needed(10).unwrap(), 21);
+        assert_eq!(cache.len().unwrap(), 9);
+        assert_eq!(cache.evict_if_needed(10).unwrap(), 0);
+
+        cache
+            .put(
+                "cc0620000000000000000000000000000000000000000000000000000000",
+                &emb,
+            )
+            .unwrap();
+        assert_eq!(cache.evict_if_needed(10).unwrap(), 0);
+
+        drop(cache);
+        drop(temp_dir);
+    }
+
+    #[test]
+    fn test_legacy_cache_rebuilds_order_index_on_open() {
+        // A cache written before the order index existed (order rows wiped
+        // here to simulate it) must stay readable: the reopen rebuilds the
+        // index from the embeddings rows, and entries written after the
+        // rebuild outlive the rebuilt (older) rows under eviction.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let model = format!("evict-legacy-{}-{}", std::process::id(), now.as_nanos());
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join(&model);
+        let cache =
+            PersistentEmbeddingCache::open_with_cache_dir(&model, cache_dir.clone()).unwrap();
+        let emb: Vec<f32> = (0..384).map(|x| x as f32).collect();
+
+        for i in 0..5 {
+            cache.put(&format!("bb{:062}", i), &emb).unwrap();
+        }
+        {
+            let mut wtxn = cache.env.write_txn().unwrap();
+            cache.order_db.clear(&mut wtxn).unwrap();
+            wtxn.commit().unwrap();
+        }
+        drop(cache);
+
+        let cache = PersistentEmbeddingCache::open_with_cache_dir(&model, cache_dir).unwrap();
+        assert_eq!(
+            cache.len().unwrap(),
+            5,
+            "existing entries must stay readable"
+        );
+
+        // "aa..." sorts lexicographically first — the old eviction would have
+        // deleted it first; oldest-first must keep it.
+        cache
+            .put(
+                "aa0620000000000000000000000000000000000000000000000000000000",
+                &emb,
+            )
+            .unwrap();
+        cache.evict_if_needed(3).unwrap();
+        assert!(
+            cache
+                .get("aa0620000000000000000000000000000000000000000000000000000000")
+                .unwrap()
+                .is_some(),
+            "entry written after the rebuild must survive eviction"
+        );
+        assert_eq!(cache.len().unwrap(), 3);
+
+        drop(cache);
+        drop(temp_dir);
+    }
+
+    #[test]
+    fn test_reput_existing_hash_keeps_original_order_row() {
+        // The skip-if-exists contract: a re-put carries an identical value and
+        // must not append a second order row, or re-embedded content would
+        // stay permanently fresh under oldest-first eviction.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let model = format!("evict-reput-{}-{}", std::process::id(), now.as_nanos());
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join(&model);
+        let cache = PersistentEmbeddingCache::open_with_cache_dir(&model, cache_dir).unwrap();
+        let emb: Vec<f32> = (0..384).map(|x| x as f32).collect();
+
+        let aa = format!("aa{:062}", 0);
+        let bb = format!("bb{:062}", 0);
+        let cc = format!("cc{:062}", 0);
+        cache.put(&aa, &emb).unwrap();
+        cache.put(&bb, &emb).unwrap();
+        cache.put(&aa, &emb).unwrap();
+        cache.put(&cc, &emb).unwrap();
+        assert_eq!(cache.len().unwrap(), 3);
+        {
+            let rtxn = cache.env.read_txn().unwrap();
+            assert_eq!(
+                cache.order_db.len(&rtxn).unwrap(),
+                3,
+                "a re-put must not append a second order row"
+            );
+        }
+
+        cache.evict_if_needed(2).unwrap();
+
+        assert!(
+            cache.get(&aa).unwrap().is_none(),
+            "a re-put must not refresh the entry's insertion order: the original oldest row must evict"
+        );
+        assert!(cache.get(&bb).unwrap().is_some());
+        assert!(cache.get(&cc).unwrap().is_some());
 
         drop(cache);
         drop(temp_dir);

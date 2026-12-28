@@ -8328,7 +8328,8 @@ async fn add_repo_handler(
             if parent_usable {
                 tracing::info!(
                     "'{}' is a worktree of registered repo '{}' whose index is usable — \
-                     the shared embedding cache is already warm",
+                     unchanged chunks resolve from the shared content-hash embedding \
+                     cache when present (per-pass hit/miss counts are logged)",
                     alias_bg,
                     parent_alias
                 );
