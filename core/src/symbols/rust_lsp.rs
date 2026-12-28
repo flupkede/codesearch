@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::resident::{ClientLike, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool};
+use super::resident::{ClientLike, DocSymbol, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool};
 use crate::constants::env_resolved;
 use crate::lmdb_registry::open_named_db;
 use crate::symbols::SymbolReference;
@@ -225,7 +225,13 @@ impl RustAnalyzerClient {
                 "processId": std::process::id(),
                 "rootUri": Value::Null,
                 "capabilities": {
-                    "experimental": { "serverStatusNotification": true }
+                    "experimental": { "serverStatusNotification": true },
+                    // Hierarchical symbols carry the container chain the
+                    // anchor relocation narrows by; flat SymbolInformation
+                    // would lose it.
+                    "textDocument": { "documentSymbol": {
+                        "hierarchicalDocumentSymbolSupport": true
+                    } }
                 },
             }),
             Duration::from_secs(crate::constants::SCIP_RESIDENT_INIT_TIMEOUT_SECS),
@@ -439,6 +445,41 @@ impl Drop for RustAnalyzerClient {
 /// call-site read. Paths arrive absolute and are relativized against the
 /// workspace root so the live answer matches the stored index's
 /// repo-relative shape (the merge dedups on the path string).
+/// Flatten one hierarchical DocumentSymbol with its ancestor names
+/// (outermost first). `selectionRange.start` is the position a
+/// references query accepts; entries without it are skipped — a symbol
+/// the server cannot place cannot relocate an anchor.
+fn flatten_doc_symbol(sym: &Value, containers: &mut Vec<String>, out: &mut Vec<DocSymbol>) {
+    let name = sym.get("name").and_then(Value::as_str).unwrap_or_default();
+    if !name.is_empty() {
+        if let Some(start) = sym.pointer("/selectionRange/start") {
+            let (line, col) = (
+                start.get("line").and_then(Value::as_u64),
+                start.get("character").and_then(Value::as_u64),
+            );
+            if let (Some(line), Some(col)) = (line, col) {
+                out.push(DocSymbol {
+                    name: name.to_string(),
+                    containers: containers.clone(),
+                    line: line as u32,
+                    col: col as u32,
+                });
+            }
+        }
+        containers.push(name.to_string());
+    }
+    for child in sym
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap_or(&Vec::new())
+    {
+        flatten_doc_symbol(child, containers, out);
+    }
+    if !name.is_empty() {
+        containers.pop();
+    }
+}
+
 fn location_to_ref(
     loc: &Value,
     workspace: &Path,

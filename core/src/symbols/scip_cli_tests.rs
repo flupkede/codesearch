@@ -665,6 +665,62 @@ fn drop_stored_in_synced_removes_synced_files_and_warns_on_lost_ones() {
     );
 }
 
+/// Anchor relocation: a unique name match wins; several narrow by the
+/// key's container chain; absent or still-ambiguous → None (fail closed
+/// — a guessed anchor would merge another symbol's references in).
+#[test]
+fn relocate_anchor_narrows_by_name_then_containers() {
+    use crate::symbols::resident::DocSymbol;
+    let doc = |name: &str, containers: &[&str], line: u32| DocSymbol {
+        name: name.to_string(),
+        containers: containers.iter().map(|s| s.to_string()).collect(),
+        line,
+        col: 4,
+    };
+    let symbols = vec![
+        doc("add", &["Calculator"], 10),
+        doc("add", &["Other"], 30),
+        doc("mul", &["Calculator"], 20),
+    ];
+    // Unique name match: containers are not even consulted.
+    assert_eq!(
+        super::relocate_anchor(
+            &symbols,
+            "rust-analyzer cargo p 0.1.0 impl#[Calculator]mul().",
+            "mul"
+        ),
+        Some((20, 4))
+    );
+    // Two `add`s narrow by the key's impl container.
+    assert_eq!(
+        super::relocate_anchor(
+            &symbols,
+            "rust-analyzer cargo p 0.1.0 impl#[Calculator]add().",
+            "add"
+        ),
+        Some((10, 4))
+    );
+    assert_eq!(
+        super::relocate_anchor(
+            &symbols,
+            "rust-analyzer cargo p 0.1.0 impl#[Other]add().",
+            "add"
+        ),
+        Some((30, 4))
+    );
+    // Ambiguous with no containers to narrow (top-level key, two matches).
+    assert_eq!(
+        super::relocate_anchor(&symbols, "rust-analyzer cargo p 0.1.0 add().", "add"),
+        None,
+        "fail closed rather than guess"
+    );
+    // Not present at all.
+    assert_eq!(
+        super::relocate_anchor(&symbols, "rust-analyzer cargo p 0.1.0 div().", "div"),
+        None
+    );
+}
+
 /// Per-symbol and per-index warnings concatenate: a non-empty per-symbol
 /// list must not mask "index may be incomplete" or the watcher-stale note.
 #[test]
@@ -953,18 +1009,23 @@ fn merge_resident_refs_verifies_the_anchor_identifier_before_querying() {
 
 use crate::symbols::resident::{ResidentRefs, UpdateOutcome};
 
-/// A fake resident for the global RUST pool: records every update push
-/// and answers a fixed reference set from `find_refs_at`.
+/// A fake resident for the global RUST pool: records every update push,
+/// every `find_refs_at` position, and answers a fixed reference set;
+/// `document_symbols` serves the entries it was given.
 struct FakeResident {
     pushed: std::sync::Mutex<Vec<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    queried_at: std::sync::Mutex<Vec<(u32, u32)>>,
     answer: Vec<SymbolReference>,
+    doc_symbols: Vec<crate::symbols::resident::DocSymbol>,
 }
 
 impl FakeResident {
     fn new(answer: Vec<SymbolReference>) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             pushed: std::sync::Mutex::new(Vec::new()),
+            queried_at: std::sync::Mutex::new(Vec::new()),
             answer,
+            doc_symbols: Vec::new(),
         })
     }
 }
@@ -974,11 +1035,16 @@ impl crate::symbols::resident::ClientLike for FakeResident {
         anyhow::bail!("fake answers by position only")
     }
 
-    fn find_refs_at(&self, _file: &Path, _line: u32, _col: u32) -> Result<ResidentRefs> {
+    fn find_refs_at(&self, _file: &Path, line: u32, col: u32) -> Result<ResidentRefs> {
+        self.queried_at.lock().unwrap().push((line, col));
         Ok(ResidentRefs {
             references: self.answer.clone(),
             warnings: Vec::new(),
         })
+    }
+
+    fn document_symbols(&self, _file: &Path) -> Result<Vec<crate::symbols::resident::DocSymbol>> {
+        Ok(self.doc_symbols.clone())
     }
 
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
@@ -1169,6 +1235,69 @@ fn a_cargo_change_evicts_the_resident_and_answers_stored() {
     assert!(
         fake.pushed.lock().unwrap().is_empty(),
         "no sync happens for a stale crate graph"
+    );
+}
+
+/// The relocation wiring end to end: a stale anchor (the identifier at
+/// the stored position moved) with a resident that lists a unique
+/// `add` at a new position — the live half is queried AT THE RELOCATED
+/// position, merges in, and no honesty warning is emitted.
+#[test]
+#[serial_test::serial]
+fn a_stale_anchor_relocates_through_the_residents_document_symbols() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    // The identifier at the stored anchor (9, 6) is no longer `add`.
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      mul(1);\n",
+    )
+    .unwrap();
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 5,
+        end_line: 5,
+        kind: "call".to_string(),
+    };
+    let mut fake = FakeResident::new(vec![live_ref.clone()]);
+    std::sync::Arc::get_mut(&mut fake).unwrap().doc_symbols =
+        vec![crate::symbols::resident::DocSymbol {
+            name: "add".to_string(),
+            containers: Vec::new(),
+            line: 20,
+            col: 4,
+        }];
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("merged answer");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    assert!(
+        refs.iter()
+            .any(|r| r.file == live_ref.file && r.start_line == live_ref.start_line),
+        "the relocated anchor's live answer merged in: {refs:?}"
+    );
+    assert_eq!(
+        *fake.queried_at.lock().unwrap(),
+        vec![(20, 4)],
+        "find_refs_at ran at the RELOCATED position, not the stale one"
+    );
+    assert!(
+        ScipCliIndexer::rust()
+            .lookup_warnings(&db, &add1)
+            .iter()
+            .all(|w| !w.contains("no longer holds")),
+        "a successful relocation does not leave the drift warning: {:?}",
+        ScipCliIndexer::rust().lookup_warnings(&db, &add1)
     );
 }
 

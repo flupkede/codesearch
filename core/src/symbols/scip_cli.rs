@@ -523,22 +523,53 @@ impl ScipCliIndexer {
         // The anchor was written at batch rebuild; an edit that inserts or
         // removes lines above the definition moves the text under the fixed
         // position, and a resident query there would return ANOTHER
-        // symbol's references merged in as this one's callers. Verify the
+        // symbol's references merged in as this one's. Verify the
         // identifier at the anchor still matches the symbol's simple name
-        // before trusting the live half; on mismatch (or an unreadable
-        // file — fail closed) answer from the stored index behind the
-        // honesty warning, the same channel a failed resident uses.
+        // before trusting the live half; on mismatch within a readable
+        // file, relocate the anchor via the resident's document symbols
+        // (narrowed by the key's container path — `new`/`from`/`default`
+        // repeat per impl). No unique match, or an unreadable file — fail
+        // closed: answer from the stored index behind the honesty warning.
         let expected = super::scip_parse::extract_simple_name(canonical);
+        let (mut anchor_line, mut anchor_col) = (anchor.line, anchor.col);
         let verified =
             match anchor_identifier_matches(&anchor_abs, anchor.line, anchor.col, &expected) {
                 Ok(true) => None,
-                Ok(false) => Some(format!(
-                    "definition anchor {}:{}:{} no longer holds '{expected}' — the tree moved \
-                 since the batch rebuild; answering from the stored index",
-                    anchor.file.display(),
-                    anchor.line,
-                    anchor.col
-                )),
+                Ok(false) => {
+                    let relocated = super::rust_lsp::RUST_WORKSPACE_POOL
+                        .query_if_resident(&repo_root, |client| {
+                            Ok(relocate_anchor(
+                                &client.document_symbols(&anchor_abs)?,
+                                canonical,
+                                &expected,
+                            ))
+                        })
+                        .ok()
+                        .flatten()
+                        .flatten();
+                    match relocated {
+                        Some((line, col)) => {
+                            tracing::debug!(
+                                "anchor for '{canonical}' relocated within {} from {}:{} to {}:{}",
+                                anchor.file.display(),
+                                anchor.line,
+                                anchor.col,
+                                line,
+                                col
+                            );
+                            anchor_line = line;
+                            anchor_col = col;
+                            None
+                        }
+                        None => Some(format!(
+                            "definition anchor {}:{}:{} no longer holds '{expected}' — the tree \
+                         moved since the batch rebuild; answering from the stored index",
+                            anchor.file.display(),
+                            anchor.line,
+                            anchor.col
+                        )),
+                    }
+                }
                 Err(e) => Some(format!(
                     "cannot verify the definition anchor at {}:{}:{} ({e:#}); answering from \
                  the stored index",
@@ -651,7 +682,7 @@ impl ScipCliIndexer {
         }
 
         match super::rust_lsp::RUST_WORKSPACE_POOL.query_if_resident(&repo_root, |client| {
-            client.find_refs_at(&anchor_abs, anchor.line, anchor.col)
+            client.find_refs_at(&anchor_abs, anchor_line, anchor_col)
         }) {
             Ok(Some(resident)) => {
                 // The live half IS the current tree for the synced files:
@@ -1353,6 +1384,39 @@ fn count_source_files(repo_path: &Path, extensions: &[&str]) -> usize {
 /// Free fn because `Lang` itself is private.
 pub fn rust_applies_to(repo_path: &Path) -> bool {
     Lang::Rust.applies_to(repo_path)
+}
+
+/// Relocate a stale definition anchor among the resident's document
+/// symbols: a unique name match wins; several narrow by the key's
+/// container chain (`new`/`from`/`default` repeat per impl); still
+/// ambiguous or absent → None — a guessed anchor would merge ANOTHER
+/// symbol's references in as this one's, so the caller fails closed.
+/// Pure so the narrowing rule is unit-testable.
+fn relocate_anchor(
+    symbols: &[super::resident::DocSymbol],
+    canonical: &str,
+    expected: &str,
+) -> Option<(u32, u32)> {
+    let candidates: Vec<&super::resident::DocSymbol> =
+        symbols.iter().filter(|s| s.name == expected).collect();
+    match candidates.as_slice() {
+        [] => None,
+        [one] => Some((one.line, one.col)),
+        many => {
+            let containers = super::scip_parse::extract_container_names(canonical);
+            if containers.is_empty() {
+                return None;
+            }
+            let narrowed: Vec<&&super::resident::DocSymbol> = many
+                .iter()
+                .filter(|s| s.containers.ends_with(&containers))
+                .collect();
+            match narrowed.as_slice() {
+                [one] => Some((one.line, one.col)),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Stored refs from files the pre-query sync forwarded to the resident:

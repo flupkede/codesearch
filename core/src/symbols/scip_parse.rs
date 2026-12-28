@@ -298,6 +298,27 @@ pub fn indexed_file_key(scheme: &str, file: &str) -> String {
     format!("{} {}", scheme, file)
 }
 
+/// Container names enclosing the symbol in a rust-analyzer SCIP key
+/// (`impl#[Calculator]add().` → `["Calculator"]`, nested impl chains in
+/// order), outermost first — the sequence anchor relocation narrows
+/// document symbols by. A top-level symbol has none.
+pub fn extract_container_names(scip_symbol: &str) -> Vec<String> {
+    let tail = scip_symbol.split_whitespace().last().unwrap_or(scip_symbol);
+    let mut containers = Vec::new();
+    let mut rest = tail;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']').map(|i| open + i) else {
+            break;
+        };
+        let inner = &rest[open + 1..close];
+        if !inner.is_empty() {
+            containers.push(inner.to_string());
+        }
+        rest = &rest[close + 1..];
+    }
+    containers
+}
+
 /// Extract a symbol's simple name from a canonical SCIP key. Every key
 /// shape ends in a whitespace-delimited tail whose bare name is the last
 /// `#`/`.`/`/`-joined segment — with one rust-analyzer quirk: an
@@ -448,6 +469,25 @@ fn role_to_kind(roles: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_container_names() {
+        assert_eq!(
+            extract_container_names("rust-analyzer cargo probe 0.1.0 impl#[Calculator]add()."),
+            vec!["Calculator".to_string()],
+            "one impl container"
+        );
+        assert_eq!(
+            extract_container_names("rust-analyzer cargo probe 0.1.0 impl#[A]impl#[B]add()."),
+            vec!["A".to_string(), "B".to_string()],
+            "nested impl chains keep outermost-first order"
+        );
+        assert_eq!(
+            extract_container_names("rust-analyzer cargo probe 0.1.0 add()."),
+            Vec::<String>::new(),
+            "a top-level symbol has no containers"
+        );
+    }
 
     #[test]
     fn test_role_to_kind() {

@@ -517,6 +517,38 @@ fn clearing_staleness_keeps_the_batch_warnings() {
     );
 }
 
+/// Flatten one hierarchical documentSymbol answer: every symbol carries
+/// its ancestor names (outermost first) and its `selectionRange.start`
+/// position; entries without a position are skipped.
+#[test]
+fn flatten_doc_symbol_carries_containers_and_positions() {
+    let doc = json!({
+        "name": "Calculator",
+        "selectionRange": { "start": { "line": 3, "character": 10 } },
+        "children": [
+            {
+                "name": "add",
+                "selectionRange": { "start": { "line": 8, "character": 12 } },
+                "children": []
+            },
+            { "name": "no_position", "children": [] }
+        ]
+    });
+    let mut out = Vec::new();
+    flatten_doc_symbol(&doc, &mut Vec::new(), &mut out);
+    assert_eq!(out.len(), 2, "the positionless child is skipped: {out:?}");
+    assert_eq!(out[0].name, "Calculator");
+    assert!(out[0].containers.is_empty(), "top level has no containers");
+    assert_eq!((out[0].line, out[0].col), (3, 10));
+    assert_eq!(out[1].name, "add");
+    assert_eq!(
+        out[1].containers,
+        vec!["Calculator".to_string()],
+        "the method names its enclosing type"
+    );
+    assert_eq!((out[1].line, out[1].col), (8, 12));
+}
+
 /// The sync list's key shape: repo-relative, `/`-separated, backslashes
 /// normalized; paths outside the repo keep their absolute form (they can
 /// never match a stored ref's repo-relative file).
