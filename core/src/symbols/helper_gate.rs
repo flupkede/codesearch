@@ -24,10 +24,26 @@ use crate::constants::{
 static GLOBAL: LazyLock<Arc<HelperGate>> =
     LazyLock::new(|| Arc::new(HelperGate::new(scip_helper_concurrency())));
 
+/// The Rust batch budget, separate from the C# helpers' gate: a batch
+/// rust-analyzer holds a full crate graph, so runs cap at 1 and a
+/// queued Rust rebuild must not consume the C# helpers' slots
+/// (todo #384).
+static RUST_BATCH: LazyLock<Arc<HelperGate>> = LazyLock::new(|| {
+    Arc::new(HelperGate::new(crate::constants::env_resolved(
+        crate::constants::SCIP_RUST_BATCH_CONCURRENCY_ENV,
+        crate::constants::DEFAULT_SCIP_RUST_BATCH_CONCURRENCY,
+    )))
+});
+
 /// The process-wide gate; capacity read once from
 /// `CODESEARCH_SCIP_HELPER_CONCURRENCY` (or `CSHARP_SCIP_CONCURRENCY`).
 pub(crate) fn global() -> &'static Arc<HelperGate> {
     &GLOBAL
+}
+
+/// The Rust-only batch gate (default 1, `CODESEARCH_SCIP_RUST_BATCH_CONCURRENCY`).
+pub(crate) fn rust_batch() -> &'static Arc<HelperGate> {
+    &RUST_BATCH
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

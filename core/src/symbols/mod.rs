@@ -122,6 +122,15 @@ pub struct FindImpactResult {
     /// code) without a second round-trip to repo info. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub symbol_index: Vec<SymbolIndexStatus>,
+    /// Rust only: the resident rust-analyzer's part in this answer —
+    /// `live` (the resident answered; with `live`, `index_stale` alone
+    /// does not require a refresh), `not_loaded` (a background load was
+    /// kicked off, this answer is from the stored index),
+    /// `unavailable` (still indexing, dead, sync failed, no usable
+    /// anchor), `disabled` (`CODESEARCH_SCIP_RUST_RESIDENT=0`). Omitted
+    /// for other languages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident: Option<String>,
 }
 
 /// Serialize `index_age_seconds`, mapping the internal unknown-age sentinel
@@ -622,6 +631,55 @@ pub trait SymbolIndexer: Send + Sync {
     /// warnings were persisted with it so the partial answer can never
     /// pass for complete. Entries name what failed.
     fn lookup_warnings(&self, db_path: &Path, canonical: &str) -> Vec<String>;
+
+    /// The resident rust-analyzer's part in the last answer for this
+    /// canonical key (`live`/`not_loaded`/`unavailable`/`disabled`) —
+    /// a plain LMDB read of the state the Rust merge path persisted,
+    /// NEVER invoking a helper. `None` for languages without a resident
+    /// backend (the answer omits the field).
+    fn resident_state(&self, _db_path: &Path, _canonical: &str) -> Option<String> {
+        None
+    }
+
+    /// Key-less live path for position queries (Rust resident only):
+    /// the references for whatever symbol sits at `line` (1-based) of
+    /// the repo-relative `file`, without a canonical SCIP key — the
+    /// batch index never saw the symbol or the position drifted.
+    /// `Ok(None)` = no resident part (not Rust, layer off, nothing
+    /// loaded, or a stale crate graph); `Some(Busy)` = loaded but still
+    /// indexing. Runs the same pre-query sync as the keyed path.
+    fn resident_position_lookup(
+        &self,
+        _db_path: &Path,
+        _file: &Path,
+        _line: u32,
+    ) -> Result<Option<resident::PositionLookup>> {
+        Ok(None)
+    }
+
+    /// Key-less name path (Rust resident only): `workspace/symbol` hits
+    /// for a name the batch index never saw, narrowed to exact matches.
+    /// `Ok(None)` = no resident part (not Rust, layer off, nothing
+    /// loaded, or a not-current view); `Some(Live(hits))` = the narrowed
+    /// list (possibly empty — the resident knows no such name either);
+    /// `Some(Busy)` = the resident is still indexing.
+    fn resident_name_lookup(
+        &self,
+        _db_path: &Path,
+        _name: &str,
+    ) -> Result<Option<resident::NameLookup>> {
+        Ok(None)
+    }
+
+    /// Did `file` change since the batch rebuild's start (Rust only)?
+    /// `Some(true)` = on the discovery diff's changed/deleted list (or
+    /// the workspace inputs moved) — the stored position table's lines
+    /// cannot be trusted for this file. `Some(false)` = unchanged.
+    /// `None` = no baseline (pre-#384 index) or not applicable: the
+    /// stored table is all there is.
+    fn file_changed_since_rebuild(&self, _db_path: &Path, _file: &Path) -> Option<bool> {
+        None
+    }
 
     /// How old is the current symbol index (seconds since last rebuild)?
     fn index_age(&self, db_path: &Path) -> u64;

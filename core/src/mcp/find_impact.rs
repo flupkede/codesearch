@@ -23,11 +23,13 @@ fn resolve_find_impact_budget_secs() -> u64 {
         .unwrap_or(crate::constants::DEFAULT_FIND_IMPACT_BUDGET_SECS)
 }
 
-/// Outcome of a budget-bounded `find_impact` lookup.
-pub(crate) enum ImpactLookupOutcome {
+/// Outcome of a budget-bounded `find_impact` lookup. Generic over the
+/// lookup's payload: the keyed path resolves references, the key-less
+/// position path a `PositionLookup`.
+pub(crate) enum ImpactLookupOutcome<T = Vec<SymbolReference>> {
     /// The lookup finished within the budget (or the budget is disabled).
     /// `Err` preserves the store/helper failure for the caller to report.
-    Done(Result<Vec<SymbolReference>, anyhow::Error>),
+    Done(Result<T, anyhow::Error>),
     /// The budget overran; the lookup keeps running in the background.
     Busy {
         /// What is still running (goes into the busy envelope verbatim).
@@ -46,13 +48,13 @@ pub(crate) enum ImpactLookupOutcome {
 /// hinted by the busy answer is served warm. `budget_secs == 0` disables the
 /// race entirely. Kept generic over the future so tests can plant a sleeping
 /// handler instead of a real SCIP helper.
-pub async fn find_impact_with_budget<F>(
+pub async fn find_impact_with_budget<F, T>(
     budget_secs: u64,
     state: String,
     lookup: F,
-) -> ImpactLookupOutcome
+) -> ImpactLookupOutcome<T>
 where
-    F: std::future::Future<Output = Result<Vec<SymbolReference>, anyhow::Error>>,
+    F: std::future::Future<Output = Result<T, anyhow::Error>>,
 {
     if budget_secs == 0 {
         return ImpactLookupOutcome::Done(lookup.await);
@@ -369,7 +371,7 @@ impl CodesearchService {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Symbol impact analysis — find all references to a symbol with IDE-class precision (SCIP).\n\nThe right tool for \"who calls X?\" / \"what breaks if I rename X?\". Returns transitive call-sites with file/line precision, enabling agents to plan refactors without missing a caller. More accurate than text-based `find kind=\"usages\"` because it understands language semantics.\n\nInput variants (mutually exclusive):\n- By name: `{ \"symbol_name\": \"FieldDefinition.Validate\", \"project\": \"myrepo\" }`\n- By position: `{ \"file\": \"src/Validation/FieldDefinition.cs\", \"line\": 42, \"project\": \"myrepo\" }`\n- By exact canonical key: `{ \"symbol_key\": \"csharp . . . FieldDefinition#Validate().\", \"project\": \"myrepo\" }`\n\nAMBIGUITY: if several stored symbols match (overloads, same-line definitions), the answer is `{\"ambiguous\": true, \"query\": ..., \"candidates\": [...]}` — pick one candidate and re-call with `symbol_key` set to it verbatim. A resolved answer names the selected canonical key in `resolved_symbol`; never assume which overload answered.\n\nWARNINGS: a resolved answer may carry a `\"warnings\": [\"...\"]` array — non-empty means the reference list may be INCOMPLETE because a helper failure was survived rather than fatal (a project that failed to compile, an exception during reference resolution, a non-zero scip-typescript exit). Each entry names what failed. Treat warnings as a prompt to reindex the project (or cross-check with `find` `kind=\"usages\"`) before concluding \"no callers\" — absent or empty means the answer is as complete as the index knows.\n\nSYMBOL INDEX: resolved and empty answers carry `\"symbol_index\": [{\"language\", \"state\", \"age_seconds\", ...}]` — the state of the SCIP index that produced the answer (`ready` | `degraded` | `stale` | `restore-pending` | `install-pending` | `absent`). Check it before trusting `references: []`: `absent`/`stale`/`restore-pending`/`install-pending` means the empty answer reflects an unusable or outdated index, not verified absence of callers — trigger/await a reindex and re-call instead of concluding.\n\nLANGUAGE: if `language` is omitted it is resolved from the `symbol_key` scheme, the file extension, the languages that apply to the repo, or the one index that holds `symbol_name`. If that still leaves several, the answer is `{\"ambiguous_language\": true, \"languages\": [...], \"retry_with\": [...]}` — copy one `retry_with` entry verbatim as the next call. A `language` that contradicts the `symbol_key` is refused.\n\nPrecision backends (SCIP) ship per language: C# (bundled `scip-csharp` helper, `-with-csharp` releases), TypeScript (via `npx` or `CODESEARCH_SCIP_TYPESCRIPT`), Rust (via `rust-analyzer` on PATH or `CODESEARCH_SCIP_RUST_ANALYZER`) and Python (via `scip-python` on PATH or `CODESEARCH_SCIP_PYTHON`). If no backend is installed for the target language, the response reports it — fall back to `find` with `kind=\"usages\"` (lexical) only then.\n\nOn a busy answer (`\"busy\": true`): sleep `retry_after_seconds` and retry the SAME call. Busy is progress, not failure — never fall back to text search on busy.\n\nIMPORTANT (multi-repo): always specify `project` (single repo). Omitting `project` in multi-repo mode returns a `scope_required` error."
+        description = "Symbol impact analysis — find all references to a symbol with IDE-class precision (SCIP).\n\nThe right tool for \"who calls X?\" / \"what breaks if I rename X?\". Returns transitive call-sites with file/line precision, enabling agents to plan refactors without missing a caller. More accurate than text-based `find kind=\"usages\"` because it understands language semantics.\n\nInput variants (mutually exclusive):\n- By name: `{ \"symbol_name\": \"FieldDefinition.Validate\", \"project\": \"myrepo\" }`\n- By position: `{ \"file\": \"src/Validation/FieldDefinition.cs\", \"line\": 42, \"project\": \"myrepo\" }`\n- By exact canonical key: `{ \"symbol_key\": \"csharp . . . FieldDefinition#Validate().\", \"project\": \"myrepo\" }`\n\nAMBIGUITY: if several stored symbols match (overloads, same-line definitions), the answer is `{\"ambiguous\": true, \"query\": ..., \"candidates\": [...]}` — pick one candidate and re-call with `symbol_key` set to it verbatim. A resolved answer names the selected canonical key in `resolved_symbol`; never assume which overload answered.\n\nWARNINGS: a resolved answer may carry a `\"warnings\": [\"...\"]` array — non-empty means the reference list may be INCOMPLETE because a helper failure was survived rather than fatal (a project that failed to compile, an exception during reference resolution, a non-zero scip-typescript exit). Each entry names what failed. Treat warnings as a prompt to reindex the project (or cross-check with `find` `kind=\"usages\"`) before concluding \"no callers\" — absent or empty means the answer is as complete as the index knows.\n\nSYMBOL INDEX: resolved and empty answers carry `\"symbol_index\": [{\"language\", \"state\", \"age_seconds\", ...}]` — the state of the SCIP index that produced the answer (`ready` | `degraded` | `stale` | `restore-pending` | `install-pending` | `absent`). Check it before trusting `references: []`: `absent`/`stale`/`restore-pending`/`install-pending` means the empty answer reflects an unusable or outdated index, not verified absence of callers — trigger/await a reindex and re-call instead of concluding.\n\nRUST RESIDENT: resolved Rust answers carry `\"resident\": \"live\" | \"not_loaded\" | \"unavailable\" | \"disabled\"` — the resident rust-analyzer's part in the answer. `live` means the answer merged the resident's view of the current working tree: `index_stale` alone does NOT require a refresh then. `not_loaded` means a background load was kicked off (this answer is from the stored index; the next call may be live). `unavailable`/`disabled` mean the stored index is all there is.\n\nLANGUAGE: if `language` is omitted it is resolved from the `symbol_key` scheme, the file extension, the languages that apply to the repo, or the one index that holds `symbol_name`. If that still leaves several, the answer is `{\"ambiguous_language\": true, \"languages\": [...], \"retry_with\": [...]}` — copy one `retry_with` entry verbatim as the next call. A `language` that contradicts the `symbol_key` is refused.\n\nPrecision backends (SCIP) ship per language: C# (bundled `scip-csharp` helper, `-with-csharp` releases), TypeScript (via `npx` or `CODESEARCH_SCIP_TYPESCRIPT`), Rust (via `rust-analyzer` on PATH or `CODESEARCH_SCIP_RUST_ANALYZER`) and Python (via `scip-python` on PATH or `CODESEARCH_SCIP_PYTHON`). If no backend is installed for the target language, the response reports it — fall back to `find` with `kind=\"usages\"` (lexical) only then.\n\nOn a busy answer (`\"busy\": true`): sleep `retry_after_seconds` and retry the SAME call. Busy is progress, not failure — never fall back to text search on busy.\n\nIMPORTANT (multi-repo): always specify `project` (single repo). Omitting `project` in multi-repo mode returns a `scope_required` error."
     )]
     pub async fn find_impact(
         &self,
@@ -658,9 +660,19 @@ impl CodesearchService {
         // response through this one closure.
         let build_impact = |references: Vec<crate::symbols::SymbolReference>,
                             resolved_symbol: Option<String>,
-                            warnings: Vec<String>|
+                            warnings: Vec<String>,
+                            resident_override: Option<String>|
          -> crate::symbols::FindImpactResult {
             let indexed_head = indexer.index_head_sha(&db_path);
+            // Read before the struct move below; a warm retry reads the
+            // same persisted state. The override carries the key-less
+            // position path's live answer (no canonical key exists to
+            // read a persisted state for).
+            let resident = resident_override.or_else(|| {
+                resolved_symbol
+                    .as_ref()
+                    .and_then(|key| indexer.resident_state(&db_path, key))
+            });
             crate::symbols::FindImpactResult {
                 symbol: echo.clone(),
                 resolved_symbol,
@@ -676,6 +688,7 @@ impl CodesearchService {
                 current_head_sha: current_head_sha.clone(),
                 index_stale: matches!((&indexed_head, &current_head_sha),
                     (Some(indexed), Some(current)) if indexed != current),
+                resident,
                 symbol_index: symbol_index_status.clone(),
             }
         };
@@ -689,6 +702,43 @@ impl CodesearchService {
         // partially loaded solution produces an index whose reference lists
         // are incomplete EVEN WHEN the lookup succeeds, and that honesty
         // rides on every answer from this index.
+        // The budget paths share their envelopes: every busy differs only
+        // in state and advice flavor, every failure only in its error text.
+        let budget_busy_json = |state: String, waited_ms: u64| -> String {
+            let busy = crate::symbols::SymbolLookupBusy {
+                busy: true,
+                state,
+                waited_ms,
+                advice: format!(
+                    "retry the same call in ~{}s; the lookup keeps running in the background",
+                    budget_secs.max(1)
+                ),
+                retry_after_seconds: budget_secs.max(1),
+            };
+            serde_json::to_string(&busy).unwrap_or_else(|_| "{\"busy\":true}".to_string())
+        };
+        let resident_busy_json = || -> String {
+            let busy = crate::symbols::SymbolLookupBusy {
+                busy: true,
+                state: "the resident rust-analyzer is still indexing".to_string(),
+                waited_ms: 0,
+                advice: format!(
+                    "retry the same call in ~{}s; the resident answers once its initial load \
+                     finishes",
+                    budget_secs.max(1)
+                ),
+                retry_after_seconds: budget_secs.max(1),
+            };
+            serde_json::to_string(&busy).unwrap_or_else(|_| "{\"busy\":true}".to_string())
+        };
+        let failure_json = |err: anyhow::Error| -> String {
+            let failure = crate::symbols::SymbolLookupFailure::classify(
+                format!("{err:#}"),
+                indexer.index_age(&db_path),
+            );
+            serde_json::to_string(&failure).unwrap_or_else(|_| failure.error.clone())
+        };
+
         let registry_for_resolve = self.symbol_registry.clone();
         let language_for_resolve = language_for_lookup.clone();
         let db_path_for_resolve = db_path.clone();
@@ -702,10 +752,30 @@ impl CodesearchService {
                         language_for_resolve
                     )
                 })?;
-            let resolution = retain_owned_keys(
-                indexer,
-                indexer.resolve_query(&db_path_for_resolve, &query_for_resolve)?,
-            );
+            // A Rust position query into a file the discovery diff says
+            // changed skips the stored position table entirely: its
+            // lines predate the edit, so a hit would answer the symbol
+            // that USED to sit on the line. Forcing NotFound routes the
+            // query into the key-less resident path (or the loud
+            // failure), never the stale table.
+            let mut skip_stored_position = false;
+            if let crate::symbols::ImpactQuery::Position { file, .. } = &query_for_resolve {
+                if indexer.language() == crate::constants::LANG_RUST
+                    && indexer
+                        .file_changed_since_rebuild(&db_path_for_resolve, file)
+                        .unwrap_or(false)
+                {
+                    skip_stored_position = true;
+                }
+            }
+            let resolution = if skip_stored_position {
+                crate::symbols::KeyMatch::NotFound
+            } else {
+                retain_owned_keys(
+                    indexer,
+                    indexer.resolve_query(&db_path_for_resolve, &query_for_resolve)?,
+                )
+            };
             let mut index_warnings = indexer.index_warnings(&db_path_for_resolve);
             // A rebuild waiting out a restore (issue #225) refreshes nothing:
             // every answer from this index comes from the previous one and
@@ -808,11 +878,254 @@ impl CodesearchService {
                 // a heavily-called method had zero call sites because the
                 // position query missed). Loud failure, not silence.
                 if !has_position {
+                    // Key-less name path (Rust only): a name the batch
+                    // index never saw may still live in a loaded
+                    // resident. One exact hit answers live (via its
+                    // position); several list as candidates with file
+                    // and line — never a silent pick.
+                    if language_for_lookup == crate::constants::LANG_RUST && has_name {
+                        let name = request.symbol_name.clone().expect("has_name checked");
+                        let registry_for_name = self.symbol_registry.clone();
+                        let db_for_name = db_path.clone();
+                        let name_lookup = async move {
+                            tokio::task::spawn_blocking(move || {
+                                let indexer = registry_for_name
+                                    .get(crate::constants::LANG_RUST)
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "symbol indexer for 'rust' disappeared mid-request"
+                                        )
+                                    })?;
+                                indexer.resident_name_lookup(&db_for_name, &name)
+                            })
+                            .await
+                            .map_err(|e| anyhow::anyhow!("resident name task failed: {e:#}"))?
+                        };
+                        let name_busy_state =
+                            format!("querying the resident rust-analyzer for '{what}'");
+                        match find_impact_with_budget(budget_secs, name_busy_state, name_lookup)
+                            .await
+                        {
+                            ImpactLookupOutcome::Done(Ok(Some(
+                                crate::symbols::resident::NameLookup::Live(hits),
+                            ))) if hits.len() == 1 => {
+                                let hit = &hits[0];
+                                let registry_for_refs = self.symbol_registry.clone();
+                                let db_for_refs = db_path.clone();
+                                let hit_file = hit.file.clone();
+                                let hit_line = hit.line;
+                                let refs_lookup = async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        let indexer = registry_for_refs
+                                            .get(crate::constants::LANG_RUST)
+                                            .ok_or_else(|| {
+                                                anyhow::anyhow!(
+                                                    "symbol indexer for 'rust' disappeared mid-request"
+                                                )
+                                            })?;
+                                        indexer.resident_position_lookup(
+                                            &db_for_refs,
+                                            &hit_file,
+                                            hit_line,
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("resident position task failed: {e:#}")
+                                    })?
+                                };
+                                let refs_busy_state = format!(
+                                    "querying the resident rust-analyzer for the symbol at {}:{}",
+                                    hit.file.display(),
+                                    hit.line
+                                );
+                                match find_impact_with_budget(
+                                    budget_secs,
+                                    refs_busy_state,
+                                    refs_lookup,
+                                )
+                                .await
+                                {
+                                    ImpactLookupOutcome::Done(Ok(Some(
+                                        crate::symbols::resident::PositionLookup::Live {
+                                            references,
+                                            mut warnings,
+                                        },
+                                    ))) => {
+                                        warnings.push(
+                                            "key-less live answer from the resident \
+                                             rust-analyzer — the batch index does not know this \
+                                             name; there is no canonical symbol key to pass to a \
+                                             later call"
+                                                .to_string(),
+                                        );
+                                        let impact = build_impact(
+                                            references,
+                                            None,
+                                            answer_warnings(warnings),
+                                            Some(crate::constants::RESIDENT_STATE_LIVE.to_string()),
+                                        );
+                                        let json = serde_json::to_string(&impact)
+                                            .unwrap_or_else(|_| "{}".to_string());
+                                        return Ok(CallToolResult::success(vec![
+                                            ContentBlock::text(json),
+                                        ]));
+                                    }
+                                    ImpactLookupOutcome::Done(Ok(Some(
+                                        crate::symbols::resident::PositionLookup::Busy,
+                                    ))) => {
+                                        return Ok(CallToolResult::success(vec![
+                                            ContentBlock::text(resident_busy_json()),
+                                        ]));
+                                    }
+                                    // No live answer for the hit: the empty
+                                    // answer below is the honest fallback.
+                                    ImpactLookupOutcome::Done(Ok(None)) => {}
+                                    ImpactLookupOutcome::Done(Err(e)) => {
+                                        return Ok(CallToolResult::success(vec![
+                                            ContentBlock::text(failure_json(e)),
+                                        ]));
+                                    }
+                                    ImpactLookupOutcome::Busy { state, waited_ms } => {
+                                        return Ok(CallToolResult::success(vec![
+                                            ContentBlock::text(budget_busy_json(state, waited_ms)),
+                                        ]));
+                                    }
+                                }
+                            }
+                            ImpactLookupOutcome::Done(Ok(Some(
+                                crate::symbols::resident::NameLookup::Live(hits),
+                            ))) if !hits.is_empty() => {
+                                // Several exact hits: list them, never
+                                // pick one — the caller disambiguates by
+                                // file and line.
+                                let candidates: Vec<String> = hits
+                                    .iter()
+                                    .map(|h| {
+                                        format!("{} ({}:{})", h.name, h.file.display(), h.line)
+                                    })
+                                    .collect();
+                                let ambiguity = crate::symbols::SymbolAmbiguity {
+                                    ambiguous: true,
+                                    query: what.clone(),
+                                    candidates,
+                                    hint_for_agent: "The resident rust-analyzer lists several \
+                                        exact matches. Re-call find_impact with the `file` and \
+                                        `line` of exactly one of `candidates`."
+                                        .to_string(),
+                                };
+                                let json = serde_json::to_string(&ambiguity)
+                                    .unwrap_or_else(|_| "{\"ambiguous\":true}".to_string());
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                            }
+                            // No resident part, no exact hit, or the
+                            // resident is still indexing and answered
+                            // Busy: the busy envelope says so; otherwise
+                            // the historical empty answer below stands.
+                            ImpactLookupOutcome::Done(Ok(Some(
+                                crate::symbols::resident::NameLookup::Busy,
+                            ))) => {
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                    resident_busy_json(),
+                                )]));
+                            }
+                            ImpactLookupOutcome::Done(Ok(_)) => {}
+                            ImpactLookupOutcome::Done(Err(e)) => {
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                    failure_json(e),
+                                )]));
+                            }
+                            ImpactLookupOutcome::Busy { state, waited_ms } => {
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                    budget_busy_json(state, waited_ms),
+                                )]));
+                            }
+                        }
+                    }
                     let mut warnings = answer_warnings(Vec::new());
                     warnings.extend(heal_warning.iter().cloned());
-                    let impact = build_impact(Vec::new(), None, warnings);
+                    let impact = build_impact(Vec::new(), None, warnings, None);
                     let json = serde_json::to_string(&impact).unwrap_or_else(|_| "{}".to_string());
                     return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                }
+                // Key-less live path (Rust only): the stored position table
+                // missed, but a loaded resident may know the symbol at this
+                // line — added since the rebuild, or the lines shifted.
+                // Resident calls are budgeted like every lookup; the
+                // answer carries no canonical key, so `resolved_symbol`
+                // stays absent and the resident state rides the override.
+                if language_for_lookup == crate::constants::LANG_RUST {
+                    let (file_rel, line) = match &query {
+                        crate::symbols::ImpactQuery::Position { file, line } => {
+                            (file.clone(), *line)
+                        }
+                        _ => unreachable!("has_position checked"),
+                    };
+                    let registry_for_position = self.symbol_registry.clone();
+                    let db_for_position = db_path.clone();
+                    let resident_lookup = async move {
+                        tokio::task::spawn_blocking(move || {
+                            let indexer = registry_for_position
+                                .get(crate::constants::LANG_RUST)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "symbol indexer for 'rust' disappeared mid-request"
+                                    )
+                                })?;
+                            indexer.resident_position_lookup(&db_for_position, &file_rel, line)
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("resident position task failed: {e:#}"))?
+                    };
+                    let resident_busy_state =
+                        format!("querying the resident rust-analyzer for the symbol at {what}");
+                    match find_impact_with_budget(budget_secs, resident_busy_state, resident_lookup)
+                        .await
+                    {
+                        ImpactLookupOutcome::Done(Ok(Some(
+                            crate::symbols::resident::PositionLookup::Live {
+                                references,
+                                mut warnings,
+                            },
+                        ))) => {
+                            warnings.push(
+                                "key-less live answer from the resident rust-analyzer — the \
+                                 batch index does not know this position; there is no \
+                                 canonical symbol key to pass to a later call"
+                                    .to_string(),
+                            );
+                            let impact = build_impact(
+                                references,
+                                None,
+                                answer_warnings(warnings),
+                                Some(crate::constants::RESIDENT_STATE_LIVE.to_string()),
+                            );
+                            let json =
+                                serde_json::to_string(&impact).unwrap_or_else(|_| "{}".to_string());
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                        }
+                        ImpactLookupOutcome::Done(Ok(Some(
+                            crate::symbols::resident::PositionLookup::Busy,
+                        ))) => {
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                resident_busy_json(),
+                            )]));
+                        }
+                        // No resident part (layer off, nothing loaded, or a
+                        // not-current view): the stored miss wording below
+                        // is the honest answer.
+                        ImpactLookupOutcome::Done(Ok(None)) => {}
+                        ImpactLookupOutcome::Done(Err(e)) => {
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                failure_json(e),
+                            )]));
+                        }
+                        ImpactLookupOutcome::Busy { state, waited_ms } => {
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                budget_busy_json(state, waited_ms),
+                            )]));
+                        }
+                    }
                 }
                 // Warnings ride on EVERY answer shape — the failure must
                 // not advise an action that is already running (heal) or
@@ -875,6 +1188,7 @@ impl CodesearchService {
                     references,
                     Some(canonical.clone()),
                     answer_warnings(warnings),
+                    None,
                 );
                 let json = serde_json::to_string(&impact).unwrap_or_else(|_| "{}".to_string());
                 return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
@@ -931,7 +1245,8 @@ impl CodesearchService {
                 // Surface what the lookup survived: a partial answer must
                 // say so in its own payload, not only in a log line.
                 let warnings = indexer.lookup_warnings(&db_path, &canonical);
-                let impact = build_impact(references, Some(canonical), answer_warnings(warnings));
+                let impact =
+                    build_impact(references, Some(canonical), answer_warnings(warnings), None);
                 let json = serde_json::to_string(&impact).unwrap_or_else(|_| "{}".to_string());
                 Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }

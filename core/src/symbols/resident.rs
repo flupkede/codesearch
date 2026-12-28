@@ -44,6 +44,57 @@ pub(crate) enum UpdateOutcome {
     NeedsReload(String),
 }
 
+/// One entry of a `textDocument/documentSymbol` answer, flattened with
+/// its ancestor names (innermost last) — the shape anchor relocation
+/// narrows by. `line`/`col` is `selectionRange.start` (0-based); the
+/// `range_*` lines bound the symbol's full extent (0-based, inclusive),
+/// the containment test the key-less position path uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocSymbol {
+    pub name: String,
+    /// Enclosing symbol names, outermost first (e.g. `["S"]` for a method
+    /// of `impl S`).
+    pub containers: Vec<String>,
+    pub line: u32,
+    pub col: u32,
+    pub range_start_line: u32,
+    pub range_end_line: u32,
+}
+
+/// Key-less position answer from a resident: the references for whatever
+/// symbol sits at the queried line, without a canonical SCIP key.
+#[derive(Debug, Clone)]
+pub enum PositionLookup {
+    /// Live answer; `warnings` carries the resident's own completeness
+    /// notes.
+    Live {
+        references: Vec<SymbolReference>,
+        warnings: Vec<String>,
+    },
+    /// The resident is loaded but still indexing after the wait budget —
+    /// the caller answers busy, never empty.
+    Busy,
+}
+
+/// Key-less name path result: the narrowed hits, or `Busy` while the
+/// resident is still on its initial load — never a silent empty list
+/// that would read as "no such symbol" (the position path's rule).
+#[derive(Debug, Clone)]
+pub enum NameLookup {
+    Live(Vec<WsSymbolHit>),
+    Busy,
+}
+
+/// One `workspace/symbol` hit for a name the batch index does not know:
+/// display name, repo-relative file, 1-based line. Container narrowing
+/// (splitting `Type.method`) happens in the pure filter, not here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsSymbolHit {
+    pub name: String,
+    pub file: PathBuf,
+    pub line: u32,
+}
+
 /// Behaviour seam so the pool can be unit-tested without real processes.
 pub(crate) trait ClientLike: Send + Sync {
     fn find_refs(&self, symbol: &str) -> Result<ResidentRefs>;
@@ -55,9 +106,31 @@ pub(crate) trait ClientLike: Send + Sync {
         let _ = (_file, _line, _col);
         bail!("this resident client resolves references by symbol string, not position")
     }
+    /// Hierarchical document symbols of one file — the anchor-relocation
+    /// source when the stored anchor no longer holds. Default:
+    /// unsupported.
+    fn document_symbols(&self, _file: &Path) -> Result<Vec<DocSymbol>> {
+        let _ = _file;
+        bail!("this resident client cannot list document symbols")
+    }
     /// Apply on-disk text of `changed` and drop `deleted` documents; never
     /// answers `NotResident`.
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome>;
+    /// References for whatever symbol sits at `line` (1-based, editor
+    /// convention) of `file` — the key-less position path. `Busy` when the
+    /// server is still indexing after the wait budget. Default:
+    /// unsupported.
+    fn refs_for_line(&self, _file: &Path, _line: u32) -> Result<PositionLookup> {
+        let _ = (_file, _line);
+        bail!("this resident client cannot answer key-less position queries")
+    }
+    /// `workspace/symbol` hits for a name query — the key-less name path
+    /// when the batch index never saw the symbol. `Busy` while the
+    /// resident is still indexing. Default: unsupported.
+    fn workspace_symbols(&self, _query: &str) -> Result<NameLookup> {
+        let _ = _query;
+        bail!("this resident client cannot answer workspace symbol queries")
+    }
     /// Kill the helper process. Must be idempotent and return only once the
     /// process has exited, also when another thread's kill is in progress.
     fn kill(&self);
@@ -503,6 +576,37 @@ impl WorkspacePool {
         let outcome = op(&client);
         self.release_parts(&in_flight, &doomed, &client);
         outcome.map(Some)
+    }
+
+    /// Whether a resident workspace is loaded for `solution` — the cheap
+    /// gate callers use to skip work that only matters when one exists
+    /// (the pre-query tree diff, todo #384). `update` bumps the
+    /// generation before checking, so an unconditional sync would keep
+    /// in-flight spawns from ever installing.
+    pub(crate) fn has_resident(&self, solution: &Path) -> bool {
+        self.entries
+            .lock()
+            .expect("workspace pool poisoned")
+            .contains_key(solution)
+    }
+
+    /// Test seam (todo #384): install a fake client as the resident for
+    /// `workspace`, bypassing the spawn fn. Tests evict afterwards; the
+    /// drop/kill backstops make a leaked fake harmless.
+    #[cfg(test)]
+    pub(crate) fn install_for_test(&self, workspace: &Path, client: Arc<dyn ClientLike>) {
+        self.entries
+            .lock()
+            .expect("workspace pool poisoned")
+            .insert(
+                workspace.to_path_buf(),
+                PoolEntry {
+                    client,
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    doomed: Arc::new(AtomicBool::new(false)),
+                    last_used: Instant::now(),
+                },
+            );
     }
 
     /// Run `op` against the resident workspace for `solution`, spawning it

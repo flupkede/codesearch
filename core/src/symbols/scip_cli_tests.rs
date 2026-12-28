@@ -463,6 +463,19 @@ fn rebuild_persists_definition_positions_from_a_real_scip() {
         .expect("rebuild succeeds");
     assert_eq!(summary.symbols_indexed, 1, "got: {summary:?}");
 
+    // The rebuild-START key rides in the same txn as the end timestamp:
+    // it must exist, be in the past, and not exceed the rebuild's own
+    // start (the sync layer diffs the tree against it, todo #384).
+    let start = crate::symbols::rust_lsp::rebuild_start_secs(&db)
+        .expect("rebuild-start key written by the rebuild");
+    assert!(
+        start
+            <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+    );
+
     let indexer = ScipCliIndexer::rust();
     let pos = indexer
         .definition_position(&db, sym)
@@ -587,17 +600,37 @@ fn merge_live_and_stored_dedups_on_normalized_paths() {
     assert_eq!(merged[2].file.to_str().unwrap(), "src/new.rs");
 }
 
-/// Stored refs in files the watcher flushed since the batch rebuild are
-/// dropped from the merged answer: the live half is the current tree, the
-/// stored half would only add ghost call sites from deleted or moved code.
+/// Stored refs from synced files drop from the merged answer (the live
+/// half is the current tree); a synced file that had stored refs and got
+/// none back from the resident is named in a warning — it may sit
+/// outside the resident's workspace. A deleted file drops silently: no
+/// live refs for a gone file is the correct answer.
 #[test]
-fn drop_stored_in_flushed_removes_only_flushed_files() {
-    let flushed: std::collections::HashSet<String> = ["src/lib.rs".to_string()].into();
+fn drop_stored_in_synced_removes_synced_files_and_warns_on_lost_ones() {
+    let synced: std::collections::HashSet<String> = [
+        "src/lib.rs".to_string(),
+        "src/gone.rs".to_string(),
+        "src/live.rs".to_string(),
+    ]
+    .into();
+    let deleted: std::collections::HashSet<String> = ["src/gone.rs".to_string()].into();
     let stored = vec![
         SymbolReference {
             file: PathBuf::from(r"src\lib.rs"),
             start_line: 10,
             end_line: 10,
+            kind: "call".to_string(),
+        },
+        SymbolReference {
+            file: PathBuf::from("src/gone.rs"),
+            start_line: 3,
+            end_line: 3,
+            kind: "call".to_string(),
+        },
+        SymbolReference {
+            file: PathBuf::from("src/live.rs"),
+            start_line: 7,
+            end_line: 7,
             kind: "call".to_string(),
         },
         SymbolReference {
@@ -607,9 +640,87 @@ fn drop_stored_in_flushed_removes_only_flushed_files() {
             kind: "call".to_string(),
         },
     ];
-    let kept = super::drop_stored_in_flushed(stored, &flushed);
-    assert_eq!(kept.len(), 1, "only the flushed file's refs drop: {kept:?}");
+    let live = vec![SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 9,
+        end_line: 9,
+        kind: "call".to_string(),
+    }];
+    let (kept, warnings) = super::drop_stored_in_synced(stored, &live, &synced, &deleted);
+    assert_eq!(
+        kept.len(),
+        1,
+        "only unsynced files keep their refs: {kept:?}"
+    );
     assert_eq!(kept[0].file.to_str().unwrap(), "src/other.rs");
+    assert_eq!(
+        warnings.len(),
+        1,
+        "lib.rs lost its refs with none back; gone.rs is deleted (no warning); \
+         live.rs got live refs: {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("src/lib.rs"),
+        "the warning names the file: {warnings:?}"
+    );
+}
+
+/// Anchor relocation: a unique name match wins; several narrow by the
+/// key's container chain; absent or still-ambiguous → None (fail closed
+/// — a guessed anchor would merge another symbol's references in).
+#[test]
+fn relocate_anchor_narrows_by_name_then_containers() {
+    use crate::symbols::resident::DocSymbol;
+    let doc = |name: &str, containers: &[&str], line: u32| DocSymbol {
+        name: name.to_string(),
+        containers: containers.iter().map(|s| s.to_string()).collect(),
+        line,
+        col: 4,
+        range_start_line: line,
+        range_end_line: line,
+    };
+    let symbols = vec![
+        doc("add", &["Calculator"], 10),
+        doc("add", &["Other"], 30),
+        doc("mul", &["Calculator"], 20),
+    ];
+    // Unique name match: containers are not even consulted.
+    assert_eq!(
+        super::relocate_anchor(
+            &symbols,
+            "rust-analyzer cargo p 0.1.0 impl#[Calculator]mul().",
+            "mul"
+        ),
+        Some((20, 4))
+    );
+    // Two `add`s narrow by the key's impl container.
+    assert_eq!(
+        super::relocate_anchor(
+            &symbols,
+            "rust-analyzer cargo p 0.1.0 impl#[Calculator]add().",
+            "add"
+        ),
+        Some((10, 4))
+    );
+    assert_eq!(
+        super::relocate_anchor(
+            &symbols,
+            "rust-analyzer cargo p 0.1.0 impl#[Other]add().",
+            "add"
+        ),
+        Some((30, 4))
+    );
+    // Ambiguous with no containers to narrow (top-level key, two matches).
+    assert_eq!(
+        super::relocate_anchor(&symbols, "rust-analyzer cargo p 0.1.0 add().", "add"),
+        None,
+        "fail closed rather than guess"
+    );
+    // Not present at all.
+    assert_eq!(
+        super::relocate_anchor(&symbols, "rust-analyzer cargo p 0.1.0 div().", "div"),
+        None
+    );
 }
 
 /// Per-symbol and per-index warnings concatenate: a non-empty per-symbol
@@ -894,4 +1005,701 @@ fn merge_resident_refs_verifies_the_anchor_identifier_before_querying() {
             .any(|w| w.contains("cannot verify the definition anchor")),
         "got: {warnings:?}"
     );
+}
+
+// ── Pre-query resident sync (todo #384 stage 1) ───────────────────
+
+use crate::symbols::resident::{ResidentRefs, UpdateOutcome};
+
+/// A fake resident for the global RUST pool: records every update push,
+/// every `find_refs_at` position, and answers a fixed reference set;
+/// `document_symbols` serves the entries it was given.
+struct FakeResident {
+    pushed: std::sync::Mutex<Vec<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    queried_at: std::sync::Mutex<Vec<(u32, u32)>>,
+    answer: Vec<SymbolReference>,
+    doc_symbols: Vec<crate::symbols::resident::DocSymbol>,
+    /// The key-less position path's canned answer; unset → the call
+    /// errors (no test reaches it by accident).
+    line_answer: Option<crate::symbols::resident::PositionLookup>,
+    /// The key-less name path's canned answer; unset → the call
+    /// errors (no test reaches it by accident).
+    ws_hits: Option<Vec<crate::symbols::resident::WsSymbolHit>>,
+}
+
+impl FakeResident {
+    fn new(answer: Vec<SymbolReference>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            pushed: std::sync::Mutex::new(Vec::new()),
+            queried_at: std::sync::Mutex::new(Vec::new()),
+            answer,
+            doc_symbols: Vec::new(),
+            line_answer: None,
+            ws_hits: None,
+        })
+    }
+}
+
+impl crate::symbols::resident::ClientLike for FakeResident {
+    fn find_refs(&self, _symbol: &str) -> Result<ResidentRefs> {
+        anyhow::bail!("fake answers by position only")
+    }
+
+    fn find_refs_at(&self, _file: &Path, line: u32, col: u32) -> Result<ResidentRefs> {
+        self.queried_at.lock().unwrap().push((line, col));
+        Ok(ResidentRefs {
+            references: self.answer.clone(),
+            warnings: Vec::new(),
+        })
+    }
+
+    fn document_symbols(&self, _file: &Path) -> Result<Vec<crate::symbols::resident::DocSymbol>> {
+        Ok(self.doc_symbols.clone())
+    }
+
+    fn refs_for_line(
+        &self,
+        _file: &Path,
+        _line: u32,
+    ) -> Result<crate::symbols::resident::PositionLookup> {
+        self.line_answer
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("fake has no key-less line answer configured"))
+    }
+
+    fn workspace_symbols(&self, _query: &str) -> Result<crate::symbols::resident::NameLookup> {
+        match &self.ws_hits {
+            Some(hits) => Ok(crate::symbols::resident::NameLookup::Live(hits.clone())),
+            None => anyhow::bail!("fake has no workspace symbol answer configured"),
+        }
+    }
+
+    fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
+        self.pushed
+            .lock()
+            .unwrap()
+            .push((changed.to_vec(), deleted.to_vec()));
+        Ok(UpdateOutcome::Applied(changed.len() + deleted.len()))
+    }
+
+    fn kill(&self) {}
+}
+
+/// The merged-answer fixture for the sync tests: a repo whose stored
+/// index anchors `add1` at src/lib.rs (9,6) 0-based with the identifier
+/// in place, a start key of `start`, and the given files written after
+/// it. Returns (root, db, canonical add1).
+fn sync_answer_fixture(start: u64, late_edits: &[&str]) -> (tempfile::TempDir, PathBuf, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      add(1);\n",
+    )
+    .unwrap();
+    let db = root.join("db");
+    let (add1, _add2, _mul) = populate_ambiguity_fixture(&db);
+    // Backdate Cargo.toml so the fixture counts as workspace-stable; the
+    // anchor file stays fresh (within the start slack) on purpose.
+    {
+        use std::fs::FileTimes;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("Cargo.toml"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    {
+        let env = crate::symbols::get_shared_scip_env(&db).unwrap();
+        let meta = open_named_db::<Str, Str>(&env, crate::constants::SCIP_META_DB_NAME)
+            .unwrap()
+            .unwrap();
+        let mut wtxn = env.write_txn().unwrap();
+        meta.put(
+            &mut wtxn,
+            crate::constants::SCIP_RUST_REBUILD_START_KEY,
+            start.to_string().as_str(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+    for rel in late_edits {
+        std::fs::write(root.join(rel), "fn late() {}\n").unwrap();
+    }
+    (dir, db, add1)
+}
+
+/// The watcher is OFF in this test: the edit reaches the resident only
+/// through the pre-query sync — the pushed file list must contain every
+/// file the tree diff discovered, and the merged answer must contain the
+/// resident's live reference.
+#[test]
+#[serial_test::serial]
+fn query_syncs_edits_to_the_resident_before_trusting_it() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, add1) = sync_answer_fixture(now, &["src/edited.rs"]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 5,
+        end_line: 5,
+        kind: "call".to_string(),
+    };
+    let fake = FakeResident::new(vec![live_ref.clone()]);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("merged answer");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    // The sync ran before the query: every discovered change was pushed.
+    let pushed = fake.pushed.lock().unwrap();
+    let pushed_changed: Vec<PathBuf> = pushed
+        .iter()
+        .flat_map(|(changed, _)| changed.clone())
+        .collect();
+    assert!(
+        pushed_changed.iter().any(|p| p.ends_with("lib.rs")),
+        "the anchor file (within the start slack) is pushed: {pushed_changed:?}"
+    );
+    assert!(
+        pushed_changed.iter().any(|p| p.ends_with("edited.rs")),
+        "the post-start edit is pushed: {pushed_changed:?}"
+    );
+    // The live half is in the merged answer.
+    assert!(
+        refs.iter().any(|r| r.file == Path::new("src/live.rs")),
+        "the resident's answer merged in: {refs:?}"
+    );
+    // The anchor file is within the start slack, so it counts as synced:
+    // its stored ref (the fixture's only one) drops in favour of the
+    // live half, and the fake resident's silence about it surfaces as a
+    // warning naming the file. No in-memory registry exists to seed —
+    // the drop list is derived from disk + the start key, so the same
+    // answer would follow a serve restart between the edit and here.
+    assert!(
+        !refs.iter().any(|r| r.file == Path::new("src/lib.rs")),
+        "the synced file's stored refs drop: {refs:?}"
+    );
+    let warnings = ScipCliIndexer::rust().lookup_warnings(&db, &add1);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("src/lib.rs") && w.contains("synced file")),
+        "the file that lost its refs is named: {warnings:?}"
+    );
+    assert_eq!(
+        ScipCliIndexer::rust().resident_state(&db, &add1).as_deref(),
+        Some(crate::constants::RESIDENT_STATE_LIVE),
+        "the resident answered → live"
+    );
+}
+
+/// A `Cargo.toml` change since the rebuild evicts the resident and the
+/// query answers from the stored index behind the crate-graph warning.
+#[test]
+#[serial_test::serial]
+fn a_cargo_change_evicts_the_resident_and_answers_stored() {
+    let _env =
+        crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0")]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Start two hours before now: the fixture's Cargo.toml (backdated
+    // one hour) still counts as changed since the rebuild.
+    let (_dir, db, add1) = sync_answer_fixture(now.saturating_sub(7200), &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 5,
+        end_line: 5,
+        kind: "call".to_string(),
+    };
+    let fake = FakeResident::new(vec![live_ref]);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("stored answer");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    assert!(
+        !refs.iter().any(|r| r.file == Path::new("src/live.rs")),
+        "the evicted resident never answered: {refs:?}"
+    );
+    assert!(
+        crate::symbols::rust_lsp::RUST_WORKSPACE_POOL
+            .query_if_resident(&root, |_| Ok(()))
+            .unwrap()
+            .is_none(),
+        "the resident is gone"
+    );
+    let warnings = ScipCliIndexer::rust().lookup_warnings(&db, &add1);
+    assert!(
+        warnings.iter().any(|w| w.contains("crate graph is stale")),
+        "the eviction is named in the warnings: {warnings:?}"
+    );
+    assert_eq!(
+        ScipCliIndexer::rust().resident_state(&db, &add1).as_deref(),
+        Some(crate::constants::RESIDENT_STATE_UNAVAILABLE),
+        "a stale crate graph answers unavailable"
+    );
+    assert!(
+        fake.pushed.lock().unwrap().is_empty(),
+        "no sync happens for a stale crate graph"
+    );
+}
+
+/// The relocation wiring end to end: a stale anchor (the identifier at
+/// the stored position moved) with a resident that lists a unique
+/// `add` at a new position — the live half is queried AT THE RELOCATED
+/// position, merges in, and no honesty warning is emitted.
+#[test]
+#[serial_test::serial]
+fn a_stale_anchor_relocates_through_the_residents_document_symbols() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    // The identifier at the stored anchor (9, 6) is no longer `add`.
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "use std;\n\nfn main() {}\n\nstruct S;\n\nimpl S {\n    fn x(&self) {}\n}\n      mul(1);\n",
+    )
+    .unwrap();
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/live.rs"),
+        start_line: 5,
+        end_line: 5,
+        kind: "call".to_string(),
+    };
+    let mut fake = FakeResident::new(vec![live_ref.clone()]);
+    std::sync::Arc::get_mut(&mut fake).unwrap().doc_symbols =
+        vec![crate::symbols::resident::DocSymbol {
+            name: "add".to_string(),
+            containers: Vec::new(),
+            line: 20,
+            col: 4,
+            range_start_line: 18,
+            range_end_line: 22,
+        }];
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("merged answer");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    assert!(
+        refs.iter()
+            .any(|r| r.file == live_ref.file && r.start_line == live_ref.start_line),
+        "the relocated anchor's live answer merged in: {refs:?}"
+    );
+    assert_eq!(
+        *fake.queried_at.lock().unwrap(),
+        vec![(20, 4)],
+        "find_refs_at ran at the RELOCATED position, not the stale one"
+    );
+    assert!(
+        ScipCliIndexer::rust()
+            .lookup_warnings(&db, &add1)
+            .iter()
+            .all(|w| !w.contains("no longer holds")),
+        "a successful relocation does not leave the drift warning: {:?}",
+        ScipCliIndexer::rust().lookup_warnings(&db, &add1)
+    );
+}
+
+/// The key-less position path: a loaded resident answers for a line the
+/// batch index never saw; a busy resident (still indexing) maps to
+/// `Busy`; no resident at all maps to `None` — the caller falls back to
+/// the stored answer's own failure wording.
+#[test]
+#[serial_test::serial]
+fn resident_position_lookup_maps_live_busy_and_absent() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, _add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/lib.rs"),
+        start_line: 42,
+        end_line: 42,
+        kind: "definition".to_string(),
+    };
+    let mut fake = FakeResident::new(Vec::new());
+    std::sync::Arc::get_mut(&mut fake).unwrap().line_answer =
+        Some(crate::symbols::resident::PositionLookup::Live {
+            references: vec![live_ref.clone()],
+            warnings: Vec::new(),
+        });
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+    let lookup = ScipCliIndexer::rust()
+        .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
+        .expect("lookup runs");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    match lookup {
+        Some(crate::symbols::resident::PositionLookup::Live { references, .. }) => {
+            assert!(
+                references
+                    .iter()
+                    .any(|r| r.start_line == live_ref.start_line),
+                "the resident's line answer came through: {references:?}"
+            );
+        }
+        other => panic!("expected a live answer, got {other:?}"),
+    }
+
+    // Still indexing → Busy.
+    let mut fake = FakeResident::new(Vec::new());
+    std::sync::Arc::get_mut(&mut fake).unwrap().line_answer =
+        Some(crate::symbols::resident::PositionLookup::Busy);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    let lookup = ScipCliIndexer::rust()
+        .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
+        .expect("lookup runs");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    assert!(
+        matches!(lookup, Some(crate::symbols::resident::PositionLookup::Busy)),
+        "still indexing maps to Busy: {lookup:?}"
+    );
+
+    // Nothing resident → None.
+    let lookup = ScipCliIndexer::rust()
+        .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
+        .expect("lookup runs");
+    assert!(lookup.is_none(), "no resident maps to None: {lookup:?}");
+}
+
+/// The workspace/symbol narrowing rule: only exact name matches survive,
+/// `Type.method` splits into container and name, duplicates collapse.
+#[test]
+fn narrow_ws_hits_keeps_exact_matches_and_splits_containers() {
+    use crate::symbols::resident::WsSymbolHit;
+    let hit = |name: &str, file: &str, line: u32| WsSymbolHit {
+        name: name.to_string(),
+        file: PathBuf::from(file),
+        line,
+    };
+    let hits = vec![
+        hit("add", "src/lib.rs", 10),
+        hit("Calculator.add", "src/calc.rs", 30),
+        hit("addition", "src/other.rs", 5),
+        hit("Sub.add", "src/sub.rs", 8),
+        hit("add", "src/lib.rs", 10),
+    ];
+    let narrowed = super::narrow_ws_hits(hits, "add");
+    assert_eq!(
+        narrowed,
+        vec![
+            hit("add", "src/lib.rs", 10),
+            hit("Calculator.add", "src/calc.rs", 30),
+            hit("Sub.add", "src/sub.rs", 8),
+        ],
+        "exact method-name matches survive (Type.method splits), fuzzy ones and duplicates drop"
+    );
+    let narrowed = super::narrow_ws_hits(
+        vec![
+            hit("Calculator.add", "src/calc.rs", 30),
+            hit("Sub.add", "src/sub.rs", 8),
+        ],
+        "Calculator.add",
+    );
+    assert_eq!(
+        narrowed,
+        vec![hit("Calculator.add", "src/calc.rs", 30)],
+        "a container in the query narrows to that container"
+    );
+    // rust-analyzer qualifies workspace/symbol names with `::` — the
+    // same narrowing must hold across the wire shape.
+    let narrowed = super::narrow_ws_hits(
+        vec![
+            hit("Calculator::add", "src/calc.rs", 30),
+            hit("Sub::add", "src/sub.rs", 8),
+            hit("add", "src/lib.rs", 10),
+        ],
+        "Calculator.add",
+    );
+    assert_eq!(
+        narrowed,
+        vec![hit("Calculator::add", "src/calc.rs", 30)],
+        "`::`-qualified hits narrow by normalized container"
+    );
+    // `impl Trait for X` narrows to the implemented-for type, not the trait.
+    assert_eq!(
+        super::normalize_container("impl Display for Calculator"),
+        "Calculator"
+    );
+    assert_eq!(
+        super::normalize_container("impl#[Calculator]"),
+        "Calculator"
+    );
+    assert_eq!(super::normalize_container("impl Calculator"), "Calculator");
+    assert_eq!(super::normalize_container("Calculator"), "Calculator");
+}
+
+/// The key-less name path: a loaded resident's workspace/symbol answer
+/// is narrowed and returned; no resident maps to None; a transport
+/// error is loud, never a silent None.
+#[test]
+#[serial_test::serial]
+fn resident_name_lookup_narrows_and_fails_loud() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, _add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let mut fake = FakeResident::new(Vec::new());
+    std::sync::Arc::get_mut(&mut fake).unwrap().ws_hits = Some(vec![
+        crate::symbols::resident::WsSymbolHit {
+            name: "add".to_string(),
+            file: PathBuf::from("src/lib.rs"),
+            line: 10,
+        },
+        crate::symbols::resident::WsSymbolHit {
+            name: "add".to_string(),
+            file: PathBuf::from("src/lib.rs"),
+            line: 10,
+        },
+        crate::symbols::resident::WsSymbolHit {
+            name: "addition".to_string(),
+            file: PathBuf::from("src/other.rs"),
+            line: 5,
+        },
+    ]);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    let hits = match ScipCliIndexer::rust()
+        .resident_name_lookup(&db, "add")
+        .expect("lookup runs")
+        .expect("a resident answered")
+    {
+        crate::symbols::resident::NameLookup::Live(hits) => hits,
+        crate::symbols::resident::NameLookup::Busy => {
+            panic!("a quiescent fake must answer live")
+        }
+    };
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    assert_eq!(
+        hits,
+        vec![crate::symbols::resident::WsSymbolHit {
+            name: "add".to_string(),
+            file: PathBuf::from("src/lib.rs"),
+            line: 10,
+        }],
+        "narrowed to the single exact hit, duplicate collapsed: {hits:?}"
+    );
+
+    // No resident → None.
+    let none = ScipCliIndexer::rust()
+        .resident_name_lookup(&db, "add")
+        .expect("lookup runs");
+    assert!(none.is_none(), "no resident maps to None: {none:?}");
+
+    // Transport failure → loud Err, never None.
+    let fake = FakeResident::new(Vec::new());
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    let err = ScipCliIndexer::rust()
+        .resident_name_lookup(&db, "add")
+        .expect_err("an unconfigured fake fails loudly");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    assert!(
+        err.to_string().contains("workspace/symbol"),
+        "the error names the failed call: {err:#}"
+    );
+}
+
+/// The changed-file check a position query consults before trusting the
+/// stored position table: a file on the discovery diff says true, an
+/// untouched one false, and no rebuild-start baseline says None.
+#[test]
+#[serial_test::serial]
+fn file_changed_since_rebuild_reflects_the_discovery_diff() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, _add1) = sync_answer_fixture(now, &["src/edited.rs"]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let indexer = ScipCliIndexer::rust();
+    assert_eq!(
+        indexer.file_changed_since_rebuild(&db, Path::new("src/edited.rs")),
+        Some(true),
+        "the late edit is on the diff"
+    );
+    assert_eq!(
+        indexer.file_changed_since_rebuild(&db, Path::new("src/untouched.rs")),
+        Some(false),
+        "a file the diff never saw is unchanged"
+    );
+
+    // No baseline: the stored table is all there is.
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    let db = root.join("db");
+    populate_ambiguity_fixture(&db);
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+    assert_eq!(
+        indexer.file_changed_since_rebuild(&db, Path::new("src/lib.rs")),
+        None,
+        "no rebuild-start key means no baseline"
+    );
+}
+
+/// A Rust batch rebuild never runs next to a resident: the resident is
+/// evicted before the batch helper spawns (both hold a full crate
+/// graph), and Rust batch runs take their own gate, not the C# budget.
+/// The dummy helper fails to spawn — the eviction still must have run.
+#[test]
+#[serial_test::serial]
+fn a_rust_batch_rebuild_evicts_the_resident_before_spawning() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(root.join("dummy-helper.txt"), "not an executable\n").unwrap();
+    let db = root.join("db");
+    populate_ambiguity_fixture(&db);
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        root.join("dummy-helper.txt").to_str().unwrap(),
+    )]);
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let fake = FakeResident::new(Vec::new());
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    assert!(
+        crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&root),
+        "precondition: a resident is loaded"
+    );
+
+    let indexer = ScipCliIndexer::rust();
+    let invocation = indexer
+        .detect_helper()
+        .expect("the env override points at the dummy file");
+    let output = root.join("out.scip");
+    let result = indexer.invoke_index_helper(&invocation, &root, &db, &output);
+    // The dummy is not an executable: the spawn fails. The point is what
+    // happened before it.
+    assert!(result.is_err(), "the dummy helper cannot run: {result:?}");
+    assert!(
+        !crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&root),
+        "the resident was evicted before the batch spawn"
+    );
+}
+
+/// The resident's part is persisted per symbol and read back per value:
+/// `live` after a resident answered, `not_loaded` when only a background
+/// load was kicked off, `unavailable` when nothing resident can answer.
+/// `disabled` is derived from the env var, never stored; Python (no
+/// resident backend) omits the field entirely.
+#[test]
+#[serial_test::serial]
+fn resident_state_persists_per_symbol_and_reads_back_per_value() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    crate::symbols::get_shared_scip_env(&db).expect("shared env");
+    let indexer = ScipCliIndexer::rust();
+    let key = "rust-analyzer cargo probe 0.1.0 probe().";
+
+    for state in [
+        crate::constants::RESIDENT_STATE_LIVE,
+        crate::constants::RESIDENT_STATE_NOT_LOADED,
+        crate::constants::RESIDENT_STATE_UNAVAILABLE,
+    ] {
+        indexer.store_resident_state(&db, key, state);
+        assert_eq!(
+            indexer.resident_state(&db, key).as_deref(),
+            Some(state),
+            "state {state} round-trips"
+        );
+    }
+
+    // No stored state (pre-#384 index): unknown, not absent.
+    indexer.store_resident_state(&db, "other().", crate::constants::RESIDENT_STATE_LIVE);
+    assert_eq!(
+        indexer.resident_state(&db, "never-queried().").as_deref(),
+        Some(crate::constants::RESIDENT_STATE_UNAVAILABLE),
+        "an unqueried symbol reads unavailable, not None"
+    );
+
+    // Layer off: derived at read time, regardless of what is stored.
+    let _env = crate::testing::EnvRestore::set(&[(crate::constants::SCIP_RUST_RESIDENT_ENV, "0")]);
+    assert_eq!(
+        indexer.resident_state(&db, key).as_deref(),
+        Some(crate::constants::RESIDENT_STATE_DISABLED),
+        "env var off wins over the stored state"
+    );
+
+    // Python has no resident backend: the answer omits the field.
+    assert_eq!(
+        ScipCliIndexer::python().resident_state(&db, key),
+        None,
+        "non-Rust languages report no resident state"
+    );
+}
+
+/// A query with a detectable helper but nothing resident answers from the
+/// stored index and records `not_loaded` — a background load was kicked
+/// off, so the next call may be live. The helper override points at a
+/// dummy file so detection is deterministic on every machine (the
+/// background prewarm of the dummy fails fast and harmlessly).
+#[test]
+#[serial_test::serial]
+fn a_query_with_no_resident_records_not_loaded() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (dir, db, add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    std::fs::write(root.join("dummy-helper.txt"), "not an executable\n").unwrap();
+    let _env = crate::testing::EnvRestore::set(&[
+        (
+            crate::constants::SCIP_RUST_HELPER_ENV,
+            root.join("dummy-helper.txt").to_str().unwrap(),
+        ),
+        (crate::constants::SCIP_RUST_SYNC_SCAN_MIN_MS_ENV, "0"),
+    ]);
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    let refs = ScipCliIndexer::rust()
+        .find_references_for_key(&db, &add1)
+        .expect("stored answer");
+    assert!(!refs.is_empty(), "the stored refs answer: {refs:?}");
+    assert_eq!(
+        ScipCliIndexer::rust().resident_state(&db, &add1).as_deref(),
+        Some(crate::constants::RESIDENT_STATE_NOT_LOADED),
+        "no resident loaded → not_loaded, and the state survives for a warm retry"
+    );
+    drop(dir);
 }

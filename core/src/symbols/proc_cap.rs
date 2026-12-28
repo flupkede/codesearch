@@ -96,6 +96,41 @@ pub(crate) fn wait_deadline(
     }
 }
 
+/// Peak committed memory across the job's lifetime so far — the kernel's
+/// own high-water mark for every process the job ever contained. The
+/// measurement source for the resident rust-analyzer (todo #384 item
+/// 10). `None` on non-Windows or for handle 0. Test-only: the
+/// measurement harness is an `#[ignore]`d test.
+#[cfg(test)]
+pub(crate) fn query_job_peak_memory(raw: usize) -> Option<u64> {
+    #[cfg(windows)]
+    if raw != 0 {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+        unsafe {
+            let mut info =
+                windows::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let filled = QueryInformationJobObject(
+                Some(HANDLE(raw as *mut core::ffi::c_void)),
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of_val(&info) as u32,
+                None,
+            );
+            filled.ok().map(|_| info.PeakJobMemoryUsed as u64)
+        }
+    } else {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw;
+        None
+    }
+}
+
 /// Kill a child that overran its deadline and reap its whole tree: kill +
 /// wait the child, then close the Job Object handle so the kernel takes
 /// whatever it left running (MSBuild worker nodes, npm shells, conhosts).

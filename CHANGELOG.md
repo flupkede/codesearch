@@ -37,6 +37,20 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Added
 
+- **Rust resident freshness for `find_impact` (todo #384).** A resident rust-analyzer no longer
+  answers from a stale view: every query first diffs the working tree against the batch
+  rebuild's start (a new START meta key) and forwards changed/deleted files to the resident
+  (`didOpen`/`didChange` with text — `didChangeWatchedFiles` alone is not guaranteed to apply
+  before the next answer); a changed `Cargo.toml`/`Cargo.lock` evicts it and the query answers
+  `unavailable`. Answers carry a `resident` field (`live`/`not_loaded`/`unavailable`/`disabled`,
+  omitted for other languages): with `live`, `index_stale` alone does not require a refresh. A
+  stale definition anchor relocates through `textDocument/documentSymbol` (container-narrowed,
+  fail-closed); position queries into changed files skip the stored position table; names and
+  positions the batch index never saw answer key-less from the resident (references when unique,
+  candidates with file and line when not, `busy` while it indexes). One Rust resident max, and a
+  Rust batch rebuild evicts it first and runs under its own cap-1 gate. Peak-memory measurement
+  harness included; measured on this repo: 4.44 GB after load, 5.09 GB after an edit — above the
+  3 GiB default cap (see todo #390).
 - **Per-solution restore record in the C# helper (todo #377 stages 1+5).** `scip-csharp` no longer
   repeats a restore chain that cannot succeed: while the installed-SDK list and restore-input
   CONTENTS (csproj, `packages.lock.json`, `packages.config`, walk-up inputs) are unchanged and each

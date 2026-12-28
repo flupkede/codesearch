@@ -1057,6 +1057,33 @@ pub const SCIP_REF_CACHE_DB_NAME: &str = "scip_ref_cache";
 /// a later clean re-resolution clears a stale warning.
 pub const SCIP_REF_WARNINGS_DB_NAME: &str = "scip_ref_warnings";
 
+/// Per-symbol record of the resident rust-analyzer's part in the last
+/// find_impact answer for that key (`live`/`not_loaded`/`unavailable` —
+/// the persisted states; `disabled` is derived from the env var at read
+/// time and never stored). Key: full SCIP symbol key. Value: the state
+/// string. Written by the Rust merge path on every exit so the answer
+/// envelope (and a warm retry) can report it beside `index_stale`.
+pub const SCIP_RESIDENT_STATE_DB_NAME: &str = "scip_resident_state";
+
+/// Resident rust-analyzer answered live — the answer merged the current
+/// working tree, so `index_stale` alone does not require a refresh.
+pub const RESIDENT_STATE_LIVE: &str = "live";
+/// workspace/symbol search kind for the resident rust-analyzer: the
+/// default `only_types` hides plain functions added after the rebuild.
+pub const SCIP_RUST_WS_SYMBOL_KIND: &str = "all_symbols";
+/// workspace/symbol result limit for the resident rust-analyzer — the
+/// protocol default (128) is low for a workspace-wide name query.
+pub const DEFAULT_SCIP_RUST_WS_SYMBOL_LIMIT: u64 = 512;
+
+/// No resident was loaded when the query ran; a background load was
+/// kicked off and later queries get live answers.
+pub const RESIDENT_STATE_NOT_LOADED: &str = "not_loaded";
+/// The resident exists but did not contribute: still indexing, dead,
+/// sync failed, crate graph stale, or no usable definition anchor.
+pub const RESIDENT_STATE_UNAVAILABLE: &str = "unavailable";
+/// The resident layer is switched off (`CODESEARCH_SCIP_RUST_RESIDENT=0`).
+pub const RESIDENT_STATE_DISABLED: &str = "disabled";
+
 /// Language identifier for the C# symbol indexer.
 /// Used as a key in `SymbolIndexerRegistry` lookups and TUI status maps.
 pub const LANG_CSHARP: &str = "csharp";
@@ -1204,6 +1231,27 @@ pub fn symbol_refresh_timeout_secs() -> u64 {
 /// LMDB metadata key for the Rust indexer's last rebuild timestamp
 /// (shared `scip_meta` table, language-prefixed like every TS key).
 pub const SCIP_RUST_REBUILD_TIMESTAMP_KEY: &str = "last_rebuild_ts:rust";
+
+/// LMDB metadata key for the wall-clock START of the last Rust batch
+/// rebuild (whole seconds), written in the same transaction as
+/// [`SCIP_RUST_REBUILD_TIMESTAMP_KEY`] (which records the END). The
+/// resident sync layer diffs the working tree against this instant: a
+/// file with `mtime >= start - slack` changed since the rebuild and must
+/// be forwarded to a resident rust-analyzer before it is trusted.
+pub const SCIP_RUST_REBUILD_START_KEY: &str = "rebuild_start_ts:rust";
+
+/// Slack subtracted from the rebuild-start timestamp when judging a
+/// file's mtime: whole-second timestamps plus filesystem mtime
+/// granularity can otherwise miss a file edited in the same second the
+/// rebuild started.
+pub const SCIP_RUST_SYNC_SLACK_SECS: u64 = 2;
+
+/// Minimum interval between full `.rs` tree scans of one repo on the
+/// resident-sync path (env `CODESEARCH_SCIP_RUST_SYNC_SCAN_MIN_MS`).
+/// Bounds the scan cost when queries arrive in bursts; a shorter
+/// interval only buys back files whose mtime is not yet visible.
+pub const SCIP_RUST_SYNC_SCAN_MIN_MS: u64 = 2_000;
+pub const SCIP_RUST_SYNC_SCAN_MIN_MS_ENV: &str = "CODESEARCH_SCIP_RUST_SYNC_SCAN_MIN_MS";
 
 /// Set to `1` to render the TUI's language indicators as the plain-text
 /// tags (`C#·`) instead of Nerd Font glyphs — for terminals whose font
@@ -1430,9 +1478,17 @@ pub const DEFAULT_SCIP_RUST_RESIDENT: bool = true;
 pub const SCIP_RUST_RESIDENT_ENV: &str = "CODESEARCH_SCIP_RUST_RESIDENT";
 
 /// Max resident rust-analyzer workspaces, separate from the C# pool so the
-/// two languages never evict each other's workspaces (same default of 2).
-pub const DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES: usize = 2;
+/// two languages never evict each other's workspaces. One: a second
+/// resident doubles peak memory for a workload that almost always
+/// targets one repo, and the pool is LRU anyway.
+pub const DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES: usize = 1;
 pub const SCIP_RUST_MAX_RESIDENT_WORKSPACES_ENV: &str = "CODESEARCH_SCIP_RUST_MAX_RESIDENT";
+
+/// Concurrent Rust batch rebuilds (rust-analyzer scip), separate from
+/// the C# helpers' budget: each run holds a full crate graph, and a
+/// queued Rust rebuild must not consume the C# helpers' slots.
+pub const DEFAULT_SCIP_RUST_BATCH_CONCURRENCY: usize = 1;
+pub const SCIP_RUST_BATCH_CONCURRENCY_ENV: &str = "CODESEARCH_SCIP_RUST_BATCH_CONCURRENCY";
 
 /// Resident rust-analyzer workspaces idle longer than this are torn down by
 /// the same lazy reaping rule as the C# pool.
