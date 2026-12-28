@@ -86,6 +86,20 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Fixed
 
+- **Fresh worktrees index in seconds instead of ~25 min (todo #392).** The persistent
+  embedding cache sat at its 200,000-entry cap and evicted the lexicographically-lowest
+  hashes first, so entries written moments earlier were evicted again right away: on a
+  29k-chunk repo ~81% of chunks could never hit, and two BOIN worktrees indexed after each
+  other took 25 and 24 min with zero reuse. `PersistentEmbeddingCache` now keeps an
+  insertion-order LMDB index (`insertion_order`: zero-padded seq -> hash), evicts
+  oldest-first and trims to 90% of the cap so it does not re-run on every batch; caches
+  written by older binaries rebuild the index on open and stay readable. The default cap
+  rises to 1,000,000 entries (~3.2 GB at the measured ~3.2 KB per entry;
+  `CODESEARCH_EMBEDDING_CACHE_MAX_ENTRIES` still overrides). Per-pass persistent-cache
+  hit/miss counts now log at info level, and the serve worktree-seed message no longer
+  claims the cache is "already warm" without checking. Measured on BOIN: the second
+  worktree of the same repo drops from ~24 min to 25 s (28,260 of 28,260 chunks cache hits).
+
 - **A timed-out LMDB compaction no longer hangs its caller's runtime.** `compact_bounded`
   dropped the compact task's `JoinHandle` on timeout, detaching the still-running copy; the
   `#[tokio::test]` runtime drop joins in-flight blocking tasks, so a wedged copy hung

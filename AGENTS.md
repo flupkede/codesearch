@@ -376,9 +376,12 @@ Older entries: see `CHANGELOG.md`.
 
 ## Plan
 
-todo #392 — fast index for fresh worktrees: fix the embedding cache first, copy the parent index only if the measurement still says too slow.
+todo #392: fast index for fresh worktrees. Fix the embedding cache first, copy the
+parent index only if the measurement still says too slow.
 
-1. **Cache eviction (this stage)** — `PersistentEmbeddingCache` gains an insertion-order LMDB index (`insertion_order`: zero-padded seq → hash); `evict_if_needed` deletes oldest-first and trims to 90% of the cap; legacy caches rebuild the index on open (stay readable). `DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES` 200k → 1M (~3.2 GB at the measured ~3.2 KB/entry).
-2. **Observability** — per-pass cache hit/miss log at info level; the "already warm" worktree-seed log line checks the live cache stats instead of claiming warmth.
-3. **Measurement** — release build, two fresh BOIN worktrees indexed after each other in an isolated `CODESEARCH_HOME`; hits/misses/time posted to the card. Decides whether the parent-index copy stage starts.
+1. **Cache eviction (this stage)**: `PersistentEmbeddingCache` gains an insertion-order LMDB index (`insertion_order`: zero-padded seq -> hash); `evict_if_needed` deletes oldest-first and trims to 90% of the cap; legacy caches rebuild the index on open (stay readable). `DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES` 200k -> 1M (~3.2 GB at the measured ~3.2 KB/entry).
+2. **Observability**: per-pass cache hit/miss log at info level; the "already warm" worktree-seed log line no longer claims warmth it never checked.
+3. **Measurement**: release build, two fresh BOIN worktrees indexed after each other in an isolated `CODESEARCH_HOME`; hits/misses/time posted to the card. Decides whether the parent-index copy stage starts.
+
+Outcome: run1 69 min (25,308 misses), run2 25 s (28,260/28,260 hits). Stage 2 (parent-index copy) not started: the card's own threshold says not needed.
 
