@@ -1469,9 +1469,17 @@ pub const DEFAULT_SCIP_RUST_RESIDENT: bool = true;
 pub const SCIP_RUST_RESIDENT_ENV: &str = "CODESEARCH_SCIP_RUST_RESIDENT";
 
 /// Max resident rust-analyzer workspaces, separate from the C# pool so the
-/// two languages never evict each other's workspaces (same default of 2).
-pub const DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES: usize = 2;
+/// two languages never evict each other's workspaces. One: a second
+/// resident doubles peak memory for a workload that almost always
+/// targets one repo, and the pool is LRU anyway.
+pub const DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES: usize = 1;
 pub const SCIP_RUST_MAX_RESIDENT_WORKSPACES_ENV: &str = "CODESEARCH_SCIP_RUST_MAX_RESIDENT";
+
+/// Concurrent Rust batch rebuilds (rust-analyzer scip), separate from
+/// the C# helpers' budget: each run holds a full crate graph, and a
+/// queued Rust rebuild must not consume the C# helpers' slots.
+pub const DEFAULT_SCIP_RUST_BATCH_CONCURRENCY: usize = 1;
+pub const SCIP_RUST_BATCH_CONCURRENCY_ENV: &str = "CODESEARCH_SCIP_RUST_BATCH_CONCURRENCY";
 
 /// Resident rust-analyzer workspaces idle longer than this are torn down by
 /// the same lazy reaping rule as the C# pool.

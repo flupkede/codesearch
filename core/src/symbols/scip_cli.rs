@@ -304,12 +304,22 @@ impl ScipCliIndexer {
         // The heaviest helpers in the process (a batch rust-analyzer holds a
         // full crate graph; scip-python a whole project) share one bounded
         // budget with the C# side: per-worktree serialization plus the global
-        // helper-gate slots. Blocking is fine — both rebuild entrypoints
+        // helper-gate slots. Rust batch runs have their OWN gate (cap 1,
+        // separate from the C# budget) and never run next to a resident:
+        // both hold a full crate graph, so the resident is evicted before
+        // the batch spawn. Blocking is fine — both rebuild entrypoints
         // (trigger_symbol_rebuild, the fsw rebuild runner) run on blocking
         // threads. A shutdown while queued bails here and the rebuild reports
         // a typed failure.
-        let _permit = super::helper_gate::global()
-            .acquire(super::helper_gate::HelperPurpose::Rebuild, repo_path)?;
+        if self.lang == Lang::Rust {
+            super::rust_lsp::RUST_WORKSPACE_POOL.evict(repo_path);
+        }
+        let gate = if self.lang == Lang::Rust {
+            super::helper_gate::rust_batch()
+        } else {
+            super::helper_gate::global()
+        };
+        let _permit = gate.acquire(super::helper_gate::HelperPurpose::Rebuild, repo_path)?;
 
         let mut cmd = self.lang.command(invocation, repo_path, output_path);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

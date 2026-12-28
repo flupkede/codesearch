@@ -178,6 +178,20 @@ fn connected_with_responding_server() -> RustAnalyzerClient {
     RustAnalyzerClient::over(read_half, write_half, None, 0, PathBuf::from(r"C:\repo"))
 }
 
+/// The Rust resident pool holds ONE workspace by default: a second
+/// resident doubles peak memory for a workload that almost always
+/// targets one repo. Pin the default so a bump is a deliberate change.
+#[test]
+#[serial_test::serial]
+fn rust_resident_pool_defaults_to_one_workspace() {
+    let _env = crate::testing::EnvRestore::set(&[]);
+    assert_eq!(
+        crate::constants::DEFAULT_SCIP_RUST_MAX_RESIDENT_WORKSPACES,
+        1,
+        "bumping this doubles resident memory; see todo #384 item 8"
+    );
+}
+
 /// The innermost symbol containing a line wins: a method on the line
 /// beats its enclosing impl block (flatten order is outermost-first,
 /// so the LAST containing entry is the deepest).

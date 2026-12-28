@@ -1545,6 +1545,47 @@ fn file_changed_since_rebuild_reflects_the_discovery_diff() {
     );
 }
 
+/// A Rust batch rebuild never runs next to a resident: the resident is
+/// evicted before the batch helper spawns (both hold a full crate
+/// graph), and Rust batch runs take their own gate, not the C# budget.
+/// The dummy helper fails to spawn — the eviction still must have run.
+#[test]
+#[serial_test::serial]
+fn a_rust_batch_rebuild_evicts_the_resident_before_spawning() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(root.join("dummy-helper.txt"), "not an executable\n").unwrap();
+    let db = root.join("db");
+    populate_ambiguity_fixture(&db);
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_HELPER_ENV,
+        root.join("dummy-helper.txt").to_str().unwrap(),
+    )]);
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let fake = FakeResident::new(Vec::new());
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    assert!(
+        crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&root),
+        "precondition: a resident is loaded"
+    );
+
+    let indexer = ScipCliIndexer::rust();
+    let invocation = indexer
+        .detect_helper()
+        .expect("the env override points at the dummy file");
+    let output = root.join("out.scip");
+    let result = indexer.invoke_index_helper(&invocation, &root, &db, &output);
+    // The dummy is not an executable: the spawn fails. The point is what
+    // happened before it.
+    assert!(result.is_err(), "the dummy helper cannot run: {result:?}");
+    assert!(
+        !crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&root),
+        "the resident was evicted before the batch spawn"
+    );
+}
+
 /// The resident's part is persisted per symbol and read back per value:
 /// `live` after a resident answered, `not_loaded` when only a background
 /// load was kicked off, `unavailable` when nothing resident can answer.
