@@ -1128,6 +1128,15 @@ pub const SCIP_TYPESCRIPT_INDEX_WARNINGS_KEY: &str = "index_warnings:typescript"
 /// `installing` from a crashed run at the next rebuild entry.
 pub const SCIP_TYPESCRIPT_INSTALL_STATE_KEY: &str = "install_state:typescript";
 
+/// TypeScript failed-install record meta key (shared `scip_meta` table).
+/// Written after ONE failed package-manager run: JSON with the failure
+/// time, the newest lockfile mtime at the failure and the `node_modules`
+/// mtime after it (or absent). The next rebuild consults it before
+/// starting the package manager again: unchanged inputs skip the retry,
+/// a changed lockfile re-runs it, a newer `node_modules` (a manual
+/// install) is never overwritten. Cleared on a successful install.
+pub const SCIP_TYPESCRIPT_INSTALL_FAILED_KEY: &str = "install_failed:typescript";
+
 /// Debounce window (ms) for the TypeScript file-watcher symbol rebuild.
 /// Mirrors `SCIP_CSHARP_DEBOUNCE_MS` — a single quiet-period flush avoids
 /// spawning `scip-typescript` once per saved file during a burst of edits.

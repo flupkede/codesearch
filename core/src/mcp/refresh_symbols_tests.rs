@@ -35,12 +35,9 @@ async fn tool_text(service: &CodesearchService, req: RefreshSymbolsRequest) -> S
         .clone()
 }
 
+/// Fixture git, scrubbed of hook-context env — the pre-push QC gate runs
+/// with GIT_DIR exported; see `scrub_hook_git_env`.
 fn git(repo: &Path, args: &[&str]) -> String {
-    // Scrub the hook git env: under a pre-push QC gate the process
-    // inherits GIT_DIR/GIT_WORK_TREE of the REAL repo, and unscrubbed
-    // config/commit calls then land on the live branch instead of the
-    // fixture (observed as empty "init" commits on the checked-out
-    // branch during gate runs).
     let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
         &mut std::process::Command::new("git"),
     )

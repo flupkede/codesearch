@@ -363,9 +363,7 @@ impl ScipCliIndexer {
         let status = super::proc_cap::wait_deadline(&mut child, timeout_secs)?;
 
         let Some(status) = status else {
-            let _ = child.kill();
-            let _ = child.wait();
-            super::proc_cap::close_job_handle(job);
+            super::proc_cap::reap_on_deadline(&mut child, job);
             let stderr = stderr_reader.join().unwrap_or_default();
             for line in String::from_utf8_lossy(&stderr).lines() {
                 if !line.is_empty() {

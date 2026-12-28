@@ -78,7 +78,7 @@ Step "cargo test --workspace --lib" {
 # ── Step 6: cargo clippy load-dynamic (CI: test-linux) ──
 if (-not $Fast) {
     Step "cargo test --workspace (integration)" {
-        cargo test --workspace --test '*' -- --nocapture --skip ignore 2>&1 | Write-Host
+        cargo test --workspace --test '*' -- --nocapture 2>&1 | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "integration tests failed" }
     }
     Step "cargo clippy (load-dynamic)" {

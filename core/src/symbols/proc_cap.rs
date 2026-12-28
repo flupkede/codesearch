@@ -7,7 +7,9 @@
 //!   machine) and reaps the child's whole tree when the handle closes,
 //!   however the parent ended.
 //! - Unix: `RLIMIT_AS` via `pre_exec` — the closest portable equivalent;
-//!   the helper aborts at the address-space cap.
+//!   the helper aborts at the address-space cap — plus an own process
+//!   group at spawn, so the deadline reap can `kill -pgid` the whole tree
+//!   (the Job Object sweep's counterpart).
 //!
 //! `heap_cap == 0` means no memory cap (documented escape hatch) — the
 //! Windows Job Object is still created, so tree-reaping is unconditional.
@@ -129,6 +131,26 @@ pub(crate) fn query_job_peak_memory(raw: usize) -> Option<u64> {
     }
 }
 
+/// Kill a child that overran its deadline and reap its whole tree: kill +
+/// wait the child, then close the Job Object handle so the kernel takes
+/// whatever it left running (MSBuild worker nodes, npm shells, conhosts).
+/// Joining pipe readers and rendering the failure stay with the caller —
+/// the sweep must come first, a survivor holds the pipes open.
+pub(crate) fn reap_on_deadline(child: &mut Child, job: usize) {
+    // Unix counterpart of the Job Object sweep: spawn_capped puts the child
+    // in its own process group, so kill -pgid takes the whole tree. Killing
+    // only the child leaves a shell's grandchildren (npm's node, a
+    // script's sleep) alive — they hold the pipes open and the caller's
+    // drain then blocks far past the budget.
+    #[cfg(not(windows))]
+    unsafe {
+        let _ = libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    close_job_handle(job);
+}
+
 // ── Windows: Job Object ────────────────────────────────────────────────
 
 #[cfg(windows)]
@@ -197,10 +219,16 @@ fn spawn_with_job(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
 
 #[cfg(not(windows))]
 fn spawn_with_rlimit(cmd: &mut Command, heap_cap: u64) -> Result<(Child, usize)> {
+    use std::os::unix::process::CommandExt;
+
+    // Own process group, unconditionally (also at heap_cap 0):
+    // reap_on_deadline kills -pgid to sweep the tree, mirroring the
+    // Windows Job Object — see its doc comment.
+    cmd.process_group(0);
+
     if heap_cap == 0 {
         return Ok((cmd.spawn()?, 0));
     }
-    use std::os::unix::process::CommandExt;
 
     // pre_exec runs after fork, before exec — failures land as the child's
     // spawn error, never in the parent. RLIMIT_AS (virtual address space) is

@@ -16,6 +16,25 @@ finalized in place with a date — no renaming/migration step needed.
 
 ## [2.0.1]
 
+### Changed
+
+- **CI runs ~15 min instead of ~36 min.** The xunit suite's `dotnet restore`
+  spawns now pass `-m:1 -nr:false` (leftover MSBuild nodes held the child's
+  pipes open to EOF, so every suite waited out the 15-min node idle timeout —
+  213 tests run in 14 s now); the C# integration step runs only the
+  `symbols_csharp_test` suite it exists for instead of every integration test;
+  the C# change gate diffs `origin/develop...HEAD` on topic branches (a
+  cancelled earlier push can no longer lose the C# run) and also reacts to
+  `core/src/symbols/`, the test file and `ci.yml`; `cargo fmt` runs first on
+  test-linux so a formatting error fails in seconds; every CI job carries
+  `timeout-minutes: 30` so a new hang fails instead of hiding. The auto bump
+  commit (PAT push, re-triggers CI and CodeQL) gets its own concurrency group
+  and is skipped by every job, so exactly one CI and one CodeQL run validate
+  each merge; CodeQL drops its `cargo build` step (Rust analysis is build-mode
+  `none` now) and cargo caching moves to `Swatinem/rust-cache` (pinned by SHA),
+  whose lock-key fallback stops the version bump from orphaning a ~2.3 GB
+  cache entry on every merge.
+
 ### Added
 
 - **Rust resident freshness for `find_impact` (todo #384).** A resident rust-analyzer no longer
@@ -67,6 +86,15 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Fixed
 
+- **A timed-out LMDB compaction no longer hangs its caller's runtime.** `compact_bounded`
+  dropped the compact task's `JoinHandle` on timeout, detaching the still-running copy; the
+  `#[tokio::test]` runtime drop joins in-flight blocking tasks, so a wedged copy hung
+  `test-windows` for 56 min until job cancel. `CompactBounded::TimedOut` now carries the
+  handle (polled by `&mut`, so the timeout leaves it in hand): both production `TimedOut`
+  arms log the abandoned run's eventual outcome — making the promised "retry once the
+  holder drops" observable in the serve log — and the bounded-compact test drains the
+  leaked run under a 60 s bound on a dedicated runtime whose `shutdown_timeout` leaks a
+  wedged copy's thread, so the failure names the error and the process still exits.
 - **C# helper runs no longer leave MSBuild worker nodes behind.** Every `scip-csharp` spawn
   (index, find-refs, resident serve) now runs in a Windows Job Object with
   `KILL_ON_JOB_CLOSE`, and the hub closes the handle once the child is reaped
@@ -78,6 +106,20 @@ finalized in place with a date — no renaming/migration step needed.
   helper-gate slot forever), a resident whose handshake fails no longer leaks a half-ready
   helper, and all helper descendants share one hidden console instead of one conhost per
   process.
+- **TypeScript installs and helper runs are bounded and never leak (todo #377
+  items 33-36, 41).** `run_install` and the `scip-typescript` index invocation
+  run through the shared `spawn_capped`/`wait_deadline`/`reap_on_deadline`
+  tail: a kill-on-close Job Object, the `scip_helper_timeout_secs()` budget
+  and a null stdin (a piped stdin made some CLIs wait on a terminal read
+  that never came). A failed package-manager run is remembered in `scip_meta`
+  (time, lockfile and `node_modules` mtimes, the original warning): the next
+  rebuild skips the package manager instead of paying minutes for the same
+  failure, a changed lockfile retries, the skip expires after 1 h, and a
+  manual install is adopted only after the helper produced a parsed index —
+  every bail arm (timeout, spawn failure, corrupt output) leaves the record
+  standing. A helper timeout also persists its warning on the durable
+  index-warnings channel, so answers from the still-live previous index say
+  why it is stale.
 - **A slow `dotnet restore` no longer blocks the hub.** When the C# helper leaves a restore
   running in the background (exit 75), the hub kept waiting on the output pipes that restore had
   inherited: no time limit, helper slot occupied, and the restore-pending state only visible once

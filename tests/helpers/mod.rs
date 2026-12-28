@@ -135,9 +135,16 @@ impl TestRepo {
         Ok(())
     }
 
-    /// Run a git command in the repository.
+    /// Run a git command in the repository, scrubbed of git's hook-context
+    /// variables — the pre-push QC gate runs with GIT_DIR exported and an
+    /// unscrubbed fixture git targets the OUTER repository (see
+    /// `scrub_hook_git_env`).
     fn run_git(cwd: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
-        let output = Command::new("git").args(args).current_dir(cwd).output()?;
+        let output =
+            codesearch_core::db_discovery::repos::test_support::scrub_hook_git_env(&mut Command::new("git"))
+                .args(args)
+                .current_dir(cwd)
+                .output()?;
 
         if !output.status.success() {
             return Err(anyhow::anyhow!(

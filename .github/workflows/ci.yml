@@ -31,8 +31,12 @@ on:
 # previous run finished — e.g. a stage commit immediately followed by a
 # review-fix amend + re-push. Without this, both runs complete and only the
 # newer commit's result matters; the older run's compute is pure waste.
+# The bump commit gets its OWN group: it is pushed with a PAT (so it
+# re-triggers this workflow) and would otherwise cancel the merge commit's
+# run, whose jobs are the only ones that actually test the merged code (the
+# bump run's jobs skip on the bump commit message, see the job-level `if`).
 concurrency:
-  group: ci-${{ github.ref }}
+  group: "ci-${{ github.ref }}${{ startsWith(github.event.head_commit.message, 'chore: bump version to ') && '-bump' || '' }}"
   cancel-in-progress: true
 
 env:
@@ -43,8 +47,14 @@ permissions:
   contents: read
 
 jobs:
+  # Every job skips the auto bump commit: it is pushed with a PAT (so it
+  # re-triggers CI) and its diff is only version strings — the merge
+  # commit's own run (same branch, separate concurrency group) already
+  # validated the code, so a second full run per merge is pure waste.
   test-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: "${{ !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     steps:
       # pin@v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -52,22 +62,22 @@ jobs:
           persist-credentials: false
       # pin@stable
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-      # pin@v4
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      # pin@v2.9.3 — rust-cache keys on the Cargo.lock hash AND falls back to
+      # the nearest parent key on a miss, so a version bump no longer wastes
+      # the whole ~2.3 GB entry; it also cleans stale build artifacts between
+      # runs, keeping the entry far below the actions/cache 10 GB budget that
+      # the old no-fallback key was already bumping against.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       # No `cargo build --release` here — nothing in this job consumes that
       # binary (release.yml builds isolated per-platform release artifacts at
       # tag time). `cargo test --lib` below already compiles what it needs in
       # debug profile; the release build was pure wasted CI minutes on every
       # push, duplicated across every feature-branch push AND its develop merge.
-      - run: cargo test --workspace --lib -- --nocapture
-      - run: cargo test --workspace --test '*' -- --nocapture --skip ignore
+      # fmt first: it is the cheapest step and fails in seconds, so a formatting
+      # error no longer waits behind the full compile+test cycle.
       - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --lib -- --nocapture
+      - run: cargo test --workspace --test '*' -- --nocapture
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The opt-in `load-dynamic` build (ONNX Runtime loaded at runtime, for
       # CPUs without AVX2) links ONNX Runtime differently from the default
@@ -77,6 +87,8 @@ jobs:
 
   test-windows:
     runs-on: windows-latest
+    timeout-minutes: 30
+    if: "${{ !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     steps:
       # pin@v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -84,19 +96,15 @@ jobs:
           persist-credentials: false
       # pin@stable
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-      # pin@v4
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      # pin@v2.9.3 — see the note on test-linux.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: cargo test --workspace --lib -- --nocapture
-      - run: cargo test --workspace --test '*' -- --nocapture --skip ignore
+      - run: cargo test --workspace --test '*' -- --nocapture
 
   csharp-integration-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: "${{ !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     steps:
       # pin@v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -106,12 +114,29 @@ jobs:
       # Skip the rest of this job when C# helper / symbol-indexing code did
       # not change — the dotnet publish + cargo test cycle below is expensive
       # and was previously running unconditionally on every single push.
+      # On develop/master the bump commit is pushed with a PAT and re-triggers
+      # CI, cancelling the merge commit's run; its before..sha diff contains
+      # scip-csharp.csproj (version bump), so the gate must NOT use the event
+      # diff there. Topic branches diff against origin/develop instead, so a
+      # cancelled earlier push can no longer lose the C# run either.
       - name: Check for C# helper changes
         id: changed
         run: |
-          if [ -z "${{ github.event.before }}" ] || ! git cat-file -e "${{ github.event.before }}" 2>/dev/null; then
+          BASE="${{ github.event.before }}"
+          if [ "$GITHUB_REF_NAME" = "develop" ] || [ "$GITHUB_REF_NAME" = "master" ]; then
+            RANGE=""
+          else
+            RANGE="origin/develop...HEAD"
+          fi
+          if [ -n "$RANGE" ]; then
+            CHANGED=$(git diff --name-only "$RANGE")
+          elif [ -z "$BASE" ] || ! git cat-file -e "$BASE" 2>/dev/null; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"   # new branch / force-push base gone — be safe, run it
-          elif git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" | grep -qE '^helpers/csharp/|^global\.json$'; then
+            exit 0
+          else
+            CHANGED=$(git diff --name-only "$BASE" "${{ github.sha }}")
+          fi
+          if echo "$CHANGED" | grep -qE '^helpers/csharp/|^global\.json$|^core/src/symbols/|^tests/symbols_csharp_test\.rs$|^\.github/workflows/ci\.yml$'; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
           else
             echo "relevant=false" >> "$GITHUB_OUTPUT"
@@ -151,17 +176,11 @@ jobs:
       # pin@stable
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         if: steps.changed.outputs.relevant == 'true'
-      # pin@v4
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      # pin@v2.9.3 — see the note on test-linux.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: steps.changed.outputs.relevant == 'true'
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - name: Run C# integration tests
         if: steps.changed.outputs.relevant == 'true'
         run: |
           export CODESEARCH_SCIP_CSHARP="$PWD/helpers/csharp/bin/Release/net10.0/scip-csharp"
-          cargo test --features csharp_helper_integration -- --nocapture
+          cargo test --features csharp_helper_integration --test symbols_csharp_test -- --nocapture

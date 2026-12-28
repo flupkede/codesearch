@@ -897,7 +897,16 @@ mod tests {
         const MAX_ATTEMPTS: u64 = 5;
         let mut output = None;
         for attempt in 0..MAX_ATTEMPTS {
-            match Command::new("git").args(args).current_dir(cwd).output() {
+            // Scrubbed of hook-context env: the pre-push QC gate runs with
+            // GIT_DIR exported, and an unscrubbed fixture git then targets
+            // the OUTER repository instead of the temp fixture.
+            match crate::db_discovery::repos::test_support::scrub_hook_git_env(&mut Command::new(
+                "git",
+            ))
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            {
                 Ok(o) => {
                     output = Some(o);
                     break;
