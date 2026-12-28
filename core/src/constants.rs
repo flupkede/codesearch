@@ -287,11 +287,13 @@ pub fn max_lmdb_map_size_mb() -> usize {
 ///
 /// The persistent embedding cache stores computed embeddings on disk keyed by
 /// content hash (SHA256), allowing fast branch switches by reusing embeddings
-/// across branches. Each entry is ~1.5KB (384 dims × 4 bytes), so:
-/// - 200,000 entries ≈ 300MB on disk
-/// - Sufficient for 10+ branches worth of embeddings
+/// across branches. Measured on-disk cost is ~3.2 KB per entry (SHA256 key +
+/// 384-dim `Vec<f32>` + LMDB page overhead), so:
+/// - 1,000,000 entries ≈ 3.2 GB on disk
+/// - Enough that a whole large repo (29k chunks) plus many branches fit
+///   without evicting entries that were just written
 /// - Override with `CODESEARCH_EMBEDDING_CACHE_MAX_ENTRIES` environment variable.
-pub const DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES: usize = 200_000;
+pub const DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES: usize = 1_000_000;
 
 /// Default embedding cache memory limit in MB.
 ///
@@ -304,11 +306,13 @@ pub const DEFAULT_CACHE_MAX_MEMORY_MB: usize = 100;
 /// Default LMDB map size (in MB) for the **persistent** embedding cache
 /// (`PersistentEmbeddingCache` at `~/.codesearch/embedding_cache/<model>/`).
 ///
-/// Each cache entry is a SHA256 key + `Vec<f32>` of 384 dims ≈ 1.5 KB, so 512 MB
-/// holds roughly 340k embeddings — enough for typical multi-branch use. The cache
-/// auto-resizes (doubling, up to [`MAX_LMDB_MAP_SIZE_MB`]) on `MDB_MAP_FULL`, so
-/// this is only the *starting* size: very large corpora (e.g. the >1.2M-chunk
-/// cargo-registry repro from issue #189) will grow past it on demand.
+/// Each cache entry is a SHA256 key + `Vec<f32>` of 384 dims ≈ 3.2 KB on disk
+/// (measured, including LMDB page overhead), so 512 MB holds roughly 160k
+/// embeddings. The cache auto-resizes (doubling, up to [`MAX_LMDB_MAP_SIZE_MB`])
+/// on `MDB_MAP_FULL`, so this is only the *starting* size: the 1M-entry default
+/// cap ([`DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES`], ~3.2 GB) is reached after a few
+/// doublings, and very large corpora (e.g. the >1.2M-chunk cargo-registry repro
+/// from issue #189) will grow past it on demand.
 ///
 /// Distinct from [`DEFAULT_LMDB_MAP_SIZE_MB`] (the *vector store* starting size,
 /// 1024 MB) because the cache holds only `(hash → Vec<f32>)`, no arroy tree or

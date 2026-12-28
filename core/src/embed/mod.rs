@@ -319,14 +319,14 @@ impl EmbeddingService {
             }
         }
 
-        if cache_hits > 0 {
-            tracing::debug!(
-                "📦 Embedded {} chunks ({} cache hits, {} computed)",
-                results.len(),
-                cache_hits,
-                cache_misses
-            );
-        }
+        // Per-pass hit/miss ratio: the worktree-speedup story lives or dies
+        // on it, so it is logged even when every chunk misses.
+        tracing::info!(
+            "📦 Embedded {} chunks ({} persistent-cache hits, {} computed)",
+            results.len(),
+            cache_hits,
+            cache_misses
+        );
 
         // Sort by original index to maintain order
         results.sort_by_key(|(i, _)| *i);
