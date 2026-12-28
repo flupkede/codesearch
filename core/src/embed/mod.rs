@@ -676,9 +676,15 @@ impl EmbeddingServicePool {
     /// `CODESEARCH_INCREMENTAL_BATCH_SIZE` window can hold thousands of
     /// chunks) made an interactive query embedding queue behind minutes of
     /// background inference. Each lock acquisition here covers exactly one
-    /// ONNX mini-batch ([`FastEmbedder::effective_batch_size`]), followed by
-    /// the optional `pause` duty cycle, so a long background pass yields the
-    /// model between mini-batches.
+    /// ONNX mini-batch ([`FastEmbedder::effective_batch_size`]), so a long
+    /// background pass yields the model between mini-batches.
+    ///
+    /// On GPU each mini-batch additionally runs under the process-wide duty
+    /// budget ([`embedder::GpuDutyBudget`]): the guard is held across the
+    /// wait + embed + account, so concurrent background passes share one GPU
+    /// time budget instead of filling each other's per-pass pauses. The
+    /// fixed `pause` still applies after each batch (and is the only pause
+    /// on the CPU path).
     pub fn embed_chunks_yielding(
         &self,
         model: impl Into<EmbeddingModel>,
@@ -691,16 +697,23 @@ impl EmbeddingServicePool {
         let model = model.into();
         let service = self.get(model)?;
         let group_size = model.batch_size();
-        // GPU duty cap: a background pass that hammers the (often shared)
-        // iGPU at 100% makes desktop composition perceptible. After each GPU
-        // mini-batch, pause proportionally to the measured batch time so the
-        // pass occupies at most `duty` of the GPU's wall time; the fixed
-        // `pause` still applies (and is the only pause on the CPU path).
         let duty = crate::limits::gpu_duty_target()?;
+        let gpu = crate::embed::embedder::gpu_active();
         let mut out: Vec<EmbeddedChunk> = Vec::with_capacity(chunks.len());
         for group in chunks.chunks(group_size) {
-            let start = std::time::Instant::now();
-            {
+            // Process-wide GPU duty budget: held across wait + embed +
+            // account so concurrent passes cannot fill each other's pauses
+            // (the old per-pass pause let two passes pin the iGPU at ~100%
+            // combined). Interactive queries bypass the budget and take only
+            // the service lock.
+            let mut budget = gpu.then(crate::embed::embedder::gpu_duty_budget);
+            if let Some(ref b) = budget {
+                let deficit = b.deficit_at(std::time::Instant::now());
+                if !deficit.is_zero() {
+                    std::thread::sleep(deficit);
+                }
+            }
+            let busy = {
                 // Recover from poisoning: a panicked embed service still yields
                 // a valid guard; the batch result carries correctness, and a
                 // poison here must not hard-fail every later batch for the
@@ -708,18 +721,16 @@ impl EmbeddingServicePool {
                 let mut guard = service
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let start = std::time::Instant::now();
                 let mut embedded = guard.embed_chunks(group.to_vec())?;
                 out.append(&mut embedded);
+                start.elapsed()
+            };
+            if let Some(ref mut b) = budget {
+                b.account_at(std::time::Instant::now(), busy, duty);
             }
-            let mut effective = pause;
-            if crate::embed::embedder::gpu_active() {
-                let duty_pause = start.elapsed().mul_f64((1.0 / duty - 1.0).max(0.0));
-                if duty_pause > effective {
-                    effective = duty_pause;
-                }
-            }
-            if !effective.is_zero() {
-                std::thread::sleep(effective);
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
             }
         }
         Ok(out)
