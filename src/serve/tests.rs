@@ -11681,6 +11681,10 @@ fn compact_bounded_reports_done_timedout_and_failed_arms() {
         // Done: a real (tiny) env compacts cleanly after its holder drops.
         // ~12 MB of entries: enough that the compact takes real milliseconds, so
         // the zero-bound arm below cannot be outrun by the blocking thread.
+        // The 120s wall bound only guards "finishes at all" — the TimedOut
+        // contract is the zero-bound arm below; on a 2-core CI runner with
+        // the parent suite's 557 tests saturating disk alongside the child
+        // re-exec, 30s was exceeded twice (observed on PR #458).
         let tmp = tempfile::tempdir().unwrap();
         let db_dir = tmp.path().join("db");
         std::fs::create_dir_all(&db_dir).unwrap();
@@ -11708,7 +11712,7 @@ fn compact_bounded_reports_done_timedout_and_failed_arms() {
         }
         drop(held);
         match state
-            .compact_bounded(db_dir.clone(), std::time::Duration::from_secs(30))
+            .compact_bounded(db_dir.clone(), std::time::Duration::from_secs(120))
             .await
         {
             CompactBounded::Done(outcome) => assert!(outcome.freed_bytes() > 0),
