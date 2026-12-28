@@ -1336,10 +1336,10 @@ mod tests {
                 let mut clock = t0;
                 let mut busy: Vec<(Instant, Instant)> = Vec::new();
                 for _round in 0..24 {
-                    for p in 0..passes {
-                        let start = clock.max(per_pass_next[p]);
+                    for next in per_pass_next.iter_mut() {
+                        let start = clock.max(*next);
                         let end = start + batch;
-                        per_pass_next[p] = duty_next_free(end, batch, duty);
+                        *next = duty_next_free(end, batch, duty);
                         busy.push((start, end));
                         clock = end;
                     }
