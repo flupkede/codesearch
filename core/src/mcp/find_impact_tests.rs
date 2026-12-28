@@ -75,7 +75,9 @@ async fn fast_lookup_completes_within_budget_passes_through() {
 async fn lookup_failure_passes_through_with_error_chain() {
     let outcome = find_impact_with_budget(60, sample_state(), async {
         tokio::time::sleep(Duration::from_millis(5)).await;
-        Err(anyhow::anyhow!("helper exited 1").context("scip-csharp find-refs failed"))
+        Err::<Vec<crate::symbols::SymbolReference>, _>(
+            anyhow::anyhow!("helper exited 1").context("scip-csharp find-refs failed"),
+        )
     })
     .await;
     match outcome {
@@ -1664,7 +1666,94 @@ async fn never_built_index_warns_on_the_empty_answer() {
     );
 }
 
-/// A POSITION query that misses the index must answer a loud typed failure,
+/// A POSITION query that misses the stored index answers from a loaded
+/// resident rust-analyzer when one exists (key-less live path): the
+/// references come back with `resident: live`, no `resolved_symbol`, and
+/// a warning that says the batch index never saw the position.
+#[tokio::test]
+#[serial_test::serial]
+async fn rust_position_miss_answers_from_a_loaded_resident() {
+    let helper_root = tempfile::tempdir().unwrap();
+    let _guard = make_helper_available(&helper_root);
+    let (service, project) = build_service();
+    // A Cargo.toml makes the rust indexer applicable.
+    std::fs::write(project.path().join("Cargo.toml"), "[package]\n").unwrap();
+    let root = project.path().to_path_buf();
+
+    struct LineResident;
+    impl crate::symbols::resident::ClientLike for LineResident {
+        fn find_refs(&self, _: &str) -> anyhow::Result<crate::symbols::resident::ResidentRefs> {
+            unreachable!("keyed path not under test")
+        }
+        fn find_refs_at(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+            _: u32,
+        ) -> anyhow::Result<crate::symbols::resident::ResidentRefs> {
+            unreachable!("keyed path not under test")
+        }
+        fn update(
+            &self,
+            _: &[std::path::PathBuf],
+            _: &[std::path::PathBuf],
+        ) -> anyhow::Result<crate::symbols::resident::UpdateOutcome> {
+            Ok(crate::symbols::resident::UpdateOutcome::NotResident)
+        }
+        fn kill(&self) {}
+        fn refs_for_line(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+        ) -> anyhow::Result<crate::symbols::resident::PositionLookup> {
+            Ok(crate::symbols::resident::PositionLookup::Live {
+                references: vec![crate::symbols::SymbolReference {
+                    file: std::path::PathBuf::from("src/lib.rs"),
+                    start_line: 12,
+                    end_line: 12,
+                    kind: "call".to_string(),
+                }],
+                warnings: Vec::new(),
+            })
+        }
+    }
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL
+        .install_for_test(&root, std::sync::Arc::new(LineResident));
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            file: Some("src/lib.rs".to_string()),
+            line: Some(12),
+            language: Some("rust".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["references"].as_array().is_some_and(|a| !a.is_empty()),
+        "the resident's live answer, got: {out}"
+    );
+    assert!(
+        v.get("resolved_symbol").is_none(),
+        "a key-less answer carries no canonical key, got: {out}"
+    );
+    assert_eq!(
+        v["resident"], "live",
+        "the resident's part is stated, got: {out}"
+    );
+    assert!(
+        v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("key-less live answer")))),
+        "the answer says the batch index never saw this position, got: {out}"
+    );
+}
+
+/// A POSITION query that misses the stored index answers a loud typed failure,
 /// never the empty-references shape: an agent copying (file, line) from a
 /// `find` result on a stale index read the silent empty answer as "zero
 /// callers" (observed live: a method with 8 call sites "had" 0 because the

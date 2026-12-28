@@ -477,6 +477,81 @@ impl ScipCliIndexer {
         deserialize_def_position(bytes).ok()
     }
 
+    /// Pre-query sync shared by the keyed and key-less resident paths:
+    /// a resident only knows the tree as of its last push — diff the
+    /// working tree against the batch rebuild's start and forward the
+    /// result before trusting a live half. The drop list is the
+    /// discovery diff itself: durable across serve restarts and
+    /// rebuild-safe, where an in-memory registry was not (a rebuild
+    /// cleared it, losing edits made while it ran). No start key
+    /// (pre-#384 index) means no baseline: nothing is synced and
+    /// nothing will be dropped. `NotCurrent` carries the honesty
+    /// warning and has already evicted where eviction was needed.
+    fn pre_query_sync(&self, db_path: &Path, repo_root: &Path) -> PreQuerySync {
+        let mut synced: std::collections::HashSet<String> = Default::default();
+        let mut deleted: std::collections::HashSet<String> = Default::default();
+        match super::rust_lsp::sync_plan(repo_root, db_path) {
+            super::rust_lsp::SyncPlan::NoStart => {}
+            super::rust_lsp::SyncPlan::WorkspaceInputsChanged => {
+                // The crate graph itself moved: a resident's answers
+                // are stale by definition — evict, the caller answers
+                // from the stored index as unavailable.
+                super::rust_lsp::RUST_WORKSPACE_POOL.evict(repo_root);
+                return PreQuerySync::NotCurrent(
+                    "Cargo.toml/Cargo.lock changed since the batch rebuild — \
+                     the resident rust-analyzer's crate graph is stale; answering \
+                     from the stored index"
+                        .to_string(),
+                );
+            }
+            super::rust_lsp::SyncPlan::Sync(changes) => {
+                for path in changes.changed.iter() {
+                    synced.insert(super::rust_lsp::synced_file_key(repo_root, path));
+                }
+                for path in changes.deleted.iter() {
+                    let key = super::rust_lsp::synced_file_key(repo_root, path);
+                    deleted.insert(key.clone());
+                    synced.insert(key);
+                }
+                // `update` bumps the generation before its resident
+                // check, which would keep an in-flight spawn from
+                // installing — so gate on `has_resident` first.
+                if super::rust_lsp::RUST_WORKSPACE_POOL.has_resident(repo_root)
+                    && (!changes.changed.is_empty() || !changes.deleted.is_empty())
+                {
+                    match super::rust_lsp::RUST_WORKSPACE_POOL.update(
+                        repo_root,
+                        &changes.changed,
+                        &changes.deleted,
+                        super::resident::resident_update_timeout(),
+                    ) {
+                        Ok(super::resident::UpdateOutcome::Applied(_))
+                        | Ok(super::resident::UpdateOutcome::NotResident) => {}
+                        outcome => {
+                            // NeedsReload or a failed push: the
+                            // resident's view is not current — do not
+                            // trust a live half for this query.
+                            if matches!(outcome, Ok(super::resident::UpdateOutcome::NeedsReload(_)))
+                            {
+                                super::rust_lsp::RUST_WORKSPACE_POOL.evict(repo_root);
+                            }
+                            let reason = match outcome {
+                                Ok(super::resident::UpdateOutcome::NeedsReload(r)) => r,
+                                Err(ref e) => format!("{e:#}"),
+                                _ => unreachable!("matched above"),
+                            };
+                            return PreQuerySync::NotCurrent(format!(
+                                "resident sync failed ({reason}) — answering from the \
+                                 stored index, which may lag uncommitted changes"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        PreQuerySync::Synced { synced, deleted }
+    }
+
     /// Freshness layer over the stored batch index (Rust only): when a
     /// resident rust-analyzer is ALREADY loaded for this repo, its answer
     /// reflects the current working tree — union it with the stored refs.
@@ -595,29 +670,11 @@ impl ScipCliIndexer {
             return Ok(stored);
         }
 
-        // The drop list is the discovery diff itself: durable across
-        // serve restarts and rebuild-safe, where an in-memory flushed
-        // registry was not (a rebuild cleared it, losing edits made
-        // while it ran). Empty when nothing changed since the rebuild
-        // start — then nothing is dropped.
-        let mut synced: std::collections::HashSet<String> = Default::default();
-        let mut synced_deleted: std::collections::HashSet<String> = Default::default();
-        // Pre-query sync (todo #384): a resident only knows the tree as
-        // of its last push — diff the working tree against the batch
-        // rebuild's start and forward the result before trusting the
-        // live half. No start key (pre-#384 index) means no baseline:
-        // nothing is synced and nothing will be dropped.
-        match super::rust_lsp::sync_plan(&repo_root, db_path) {
-            super::rust_lsp::SyncPlan::NoStart => {}
-            super::rust_lsp::SyncPlan::WorkspaceInputsChanged => {
-                // The crate graph itself moved: a resident's answers
-                // are stale by definition — evict, answer from the
-                // stored index as unavailable.
-                super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
-                let warning = "Cargo.toml/Cargo.lock changed since the batch rebuild — \
-                                   the resident rust-analyzer's crate graph is stale; answering \
-                                   from the stored index"
-                    .to_string();
+        // The drop list is the discovery diff itself (see pre_query_sync);
+        // a NotCurrent outcome refuses the live half below.
+        let (synced, synced_deleted) = match self.pre_query_sync(db_path, &repo_root) {
+            PreQuerySync::Synced { synced, deleted } => (synced, deleted),
+            PreQuerySync::NotCurrent(warning) => {
                 tracing::warn!("{warning} (symbol '{canonical}')");
                 self.store_ref_warnings(db_path, canonical, &[warning]);
                 self.store_resident_state(
@@ -627,59 +684,7 @@ impl ScipCliIndexer {
                 );
                 return Ok(stored);
             }
-            super::rust_lsp::SyncPlan::Sync(changes) => {
-                for path in changes.changed.iter() {
-                    synced.insert(super::rust_lsp::synced_file_key(&repo_root, path));
-                }
-                for path in changes.deleted.iter() {
-                    let key = super::rust_lsp::synced_file_key(&repo_root, path);
-                    synced_deleted.insert(key.clone());
-                    synced.insert(key);
-                }
-                // `update` bumps the generation before its resident
-                // check, which would keep an in-flight spawn from
-                // installing — so gate on `has_resident` first.
-                if super::rust_lsp::RUST_WORKSPACE_POOL.has_resident(&repo_root)
-                    && (!changes.changed.is_empty() || !changes.deleted.is_empty())
-                {
-                    match super::rust_lsp::RUST_WORKSPACE_POOL.update(
-                        &repo_root,
-                        &changes.changed,
-                        &changes.deleted,
-                        super::resident::resident_update_timeout(),
-                    ) {
-                        Ok(super::resident::UpdateOutcome::Applied(_))
-                        | Ok(super::resident::UpdateOutcome::NotResident) => {}
-                        outcome => {
-                            // NeedsReload or a failed push: the
-                            // resident's view is not current — do not
-                            // trust the live half for this query.
-                            if matches!(outcome, Ok(super::resident::UpdateOutcome::NeedsReload(_)))
-                            {
-                                super::rust_lsp::RUST_WORKSPACE_POOL.evict(&repo_root);
-                            }
-                            let reason = match outcome {
-                                Ok(super::resident::UpdateOutcome::NeedsReload(r)) => r,
-                                Err(ref e) => format!("{e:#}"),
-                                _ => unreachable!("matched above"),
-                            };
-                            let warning = format!(
-                                "resident sync failed ({reason}) — answering from the \
-                                     stored index, which may lag uncommitted changes"
-                            );
-                            tracing::warn!("{warning} (symbol '{canonical}')");
-                            self.store_ref_warnings(db_path, canonical, &[warning]);
-                            self.store_resident_state(
-                                db_path,
-                                canonical,
-                                crate::constants::RESIDENT_STATE_UNAVAILABLE,
-                            );
-                            return Ok(stored);
-                        }
-                    }
-                }
-            }
-        }
+        };
 
         match super::rust_lsp::RUST_WORKSPACE_POOL.query_if_resident(&repo_root, |client| {
             client.find_refs_at(&anchor_abs, anchor_line, anchor_col)
@@ -1249,6 +1254,44 @@ impl SymbolIndexer for ScipCliIndexer {
         Some(state.unwrap_or_else(|| crate::constants::RESIDENT_STATE_UNAVAILABLE.to_string()))
     }
 
+    fn resident_position_lookup(
+        &self,
+        db_path: &Path,
+        file: &Path,
+        line: u32,
+    ) -> Result<Option<super::resident::PositionLookup>> {
+        if self.lang != Lang::Rust || !super::rust_lsp::rust_resident_enabled() {
+            return Ok(None);
+        }
+        let repo_root = db_path.parent().unwrap_or(db_path).to_path_buf();
+        // Same freshness gate as the keyed path: a resident whose view is
+        // not current must not answer, and there is no canonical key to
+        // hang the honesty warning on — None falls back to the stored
+        // answer's own failure envelope.
+        if matches!(
+            self.pre_query_sync(db_path, &repo_root),
+            PreQuerySync::NotCurrent(_)
+        ) {
+            return Ok(None);
+        }
+        let file_abs = repo_root.join(file);
+        match super::rust_lsp::RUST_WORKSPACE_POOL
+            .query_if_resident(&repo_root, |client| client.refs_for_line(&file_abs, line))
+        {
+            Ok(Some(lookup)) => Ok(Some(lookup)),
+            Ok(None) => Ok(None),
+            // The resident query itself failed (no symbol at the line,
+            // transport): a loud failure naming the error, never a
+            // silent None that would fall through to the stored
+            // position-table miss wording.
+            Err(e) => Err(anyhow::anyhow!(
+                "resident position lookup for {}:{} failed: {e:#}",
+                file.display(),
+                line
+            )),
+        }
+    }
+
     fn index_age(&self, db_path: &Path) -> u64 {
         let env = match self.open_scip_env(db_path) {
             Ok(e) => e,
@@ -1384,6 +1427,16 @@ fn count_source_files(repo_path: &Path, extensions: &[&str]) -> usize {
 /// Free fn because `Lang` itself is private.
 pub fn rust_applies_to(repo_path: &Path) -> bool {
     Lang::Rust.applies_to(repo_path)
+}
+
+/// Outcome of the shared pre-query sync: the discovered drop list, or
+/// the honesty warning when the resident's view is not current.
+enum PreQuerySync {
+    Synced {
+        synced: std::collections::HashSet<String>,
+        deleted: std::collections::HashSet<String>,
+    },
+    NotCurrent(String),
 }
 
 /// Relocate a stale definition anchor among the resident's document

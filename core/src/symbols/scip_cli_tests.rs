@@ -676,6 +676,8 @@ fn relocate_anchor_narrows_by_name_then_containers() {
         containers: containers.iter().map(|s| s.to_string()).collect(),
         line,
         col: 4,
+        range_start_line: line,
+        range_end_line: line,
     };
     let symbols = vec![
         doc("add", &["Calculator"], 10),
@@ -1017,6 +1019,9 @@ struct FakeResident {
     queried_at: std::sync::Mutex<Vec<(u32, u32)>>,
     answer: Vec<SymbolReference>,
     doc_symbols: Vec<crate::symbols::resident::DocSymbol>,
+    /// The key-less position path's canned answer; unset → the call
+    /// errors (no test reaches it by accident).
+    line_answer: Option<crate::symbols::resident::PositionLookup>,
 }
 
 impl FakeResident {
@@ -1026,6 +1031,7 @@ impl FakeResident {
             queried_at: std::sync::Mutex::new(Vec::new()),
             answer,
             doc_symbols: Vec::new(),
+            line_answer: None,
         })
     }
 }
@@ -1045,6 +1051,16 @@ impl crate::symbols::resident::ClientLike for FakeResident {
 
     fn document_symbols(&self, _file: &Path) -> Result<Vec<crate::symbols::resident::DocSymbol>> {
         Ok(self.doc_symbols.clone())
+    }
+
+    fn refs_for_line(
+        &self,
+        _file: &Path,
+        _line: u32,
+    ) -> Result<crate::symbols::resident::PositionLookup> {
+        self.line_answer
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("fake has no key-less line answer configured"))
     }
 
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
@@ -1273,6 +1289,8 @@ fn a_stale_anchor_relocates_through_the_residents_document_symbols() {
             containers: Vec::new(),
             line: 20,
             col: 4,
+            range_start_line: 18,
+            range_end_line: 22,
         }];
     crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
 
@@ -1299,6 +1317,71 @@ fn a_stale_anchor_relocates_through_the_residents_document_symbols() {
         "a successful relocation does not leave the drift warning: {:?}",
         ScipCliIndexer::rust().lookup_warnings(&db, &add1)
     );
+}
+
+/// The key-less position path: a loaded resident answers for a line the
+/// batch index never saw; a busy resident (still indexing) maps to
+/// `Busy`; no resident at all maps to `None` — the caller falls back to
+/// the stored answer's own failure wording.
+#[test]
+#[serial_test::serial]
+fn resident_position_lookup_maps_live_busy_and_absent() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, _add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let live_ref = SymbolReference {
+        file: PathBuf::from("src/lib.rs"),
+        start_line: 42,
+        end_line: 42,
+        kind: "definition".to_string(),
+    };
+    let mut fake = FakeResident::new(Vec::new());
+    std::sync::Arc::get_mut(&mut fake).unwrap().line_answer =
+        Some(crate::symbols::resident::PositionLookup::Live {
+            references: vec![live_ref.clone()],
+            warnings: Vec::new(),
+        });
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake.clone());
+    let lookup = ScipCliIndexer::rust()
+        .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
+        .expect("lookup runs");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    match lookup {
+        Some(crate::symbols::resident::PositionLookup::Live { references, .. }) => {
+            assert!(
+                references
+                    .iter()
+                    .any(|r| r.start_line == live_ref.start_line),
+                "the resident's line answer came through: {references:?}"
+            );
+        }
+        other => panic!("expected a live answer, got {other:?}"),
+    }
+
+    // Still indexing → Busy.
+    let mut fake = FakeResident::new(Vec::new());
+    std::sync::Arc::get_mut(&mut fake).unwrap().line_answer =
+        Some(crate::symbols::resident::PositionLookup::Busy);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    let lookup = ScipCliIndexer::rust()
+        .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
+        .expect("lookup runs");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    assert!(
+        matches!(lookup, Some(crate::symbols::resident::PositionLookup::Busy)),
+        "still indexing maps to Busy: {lookup:?}"
+    );
+
+    // Nothing resident → None.
+    let lookup = ScipCliIndexer::rust()
+        .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
+        .expect("lookup runs");
+    assert!(lookup.is_none(), "no resident maps to None: {lookup:?}");
 }
 
 /// The resident's part is persisted per symbol and read back per value:

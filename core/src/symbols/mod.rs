@@ -641,6 +641,22 @@ pub trait SymbolIndexer: Send + Sync {
         None
     }
 
+    /// Key-less live path for position queries (Rust resident only):
+    /// the references for whatever symbol sits at `line` (1-based) of
+    /// the repo-relative `file`, without a canonical SCIP key — the
+    /// batch index never saw the symbol or the position drifted.
+    /// `Ok(None)` = no resident part (not Rust, layer off, nothing
+    /// loaded, or a stale crate graph); `Some(Busy)` = loaded but still
+    /// indexing. Runs the same pre-query sync as the keyed path.
+    fn resident_position_lookup(
+        &self,
+        _db_path: &Path,
+        _file: &Path,
+        _line: u32,
+    ) -> Result<Option<resident::PositionLookup>> {
+        Ok(None)
+    }
+
     /// How old is the current symbol index (seconds since last rebuild)?
     fn index_age(&self, db_path: &Path) -> u64;
 

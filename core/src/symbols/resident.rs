@@ -46,7 +46,9 @@ pub(crate) enum UpdateOutcome {
 
 /// One entry of a `textDocument/documentSymbol` answer, flattened with
 /// its ancestor names (innermost last) — the shape anchor relocation
-/// narrows by. Position is `selectionRange.start`, 0-based.
+/// narrows by. `line`/`col` is `selectionRange.start` (0-based); the
+/// `range_*` lines bound the symbol's full extent (0-based, inclusive),
+/// the containment test the key-less position path uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DocSymbol {
     pub name: String,
@@ -55,6 +57,23 @@ pub(crate) struct DocSymbol {
     pub containers: Vec<String>,
     pub line: u32,
     pub col: u32,
+    pub range_start_line: u32,
+    pub range_end_line: u32,
+}
+
+/// Key-less position answer from a resident: the references for whatever
+/// symbol sits at the queried line, without a canonical SCIP key.
+#[derive(Debug, Clone)]
+pub enum PositionLookup {
+    /// Live answer; `warnings` carries the resident's own completeness
+    /// notes.
+    Live {
+        references: Vec<SymbolReference>,
+        warnings: Vec<String>,
+    },
+    /// The resident is loaded but still indexing after the wait budget —
+    /// the caller answers busy, never empty.
+    Busy,
 }
 
 /// Behaviour seam so the pool can be unit-tested without real processes.
@@ -78,6 +97,14 @@ pub(crate) trait ClientLike: Send + Sync {
     /// Apply on-disk text of `changed` and drop `deleted` documents; never
     /// answers `NotResident`.
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome>;
+    /// References for whatever symbol sits at `line` (1-based, editor
+    /// convention) of `file` — the key-less position path. `Busy` when the
+    /// server is still indexing after the wait budget. Default:
+    /// unsupported.
+    fn refs_for_line(&self, _file: &Path, _line: u32) -> Result<PositionLookup> {
+        let _ = (_file, _line);
+        bail!("this resident client cannot answer key-less position queries")
+    }
     /// Kill the helper process. Must be idempotent and return only once the
     /// process has exited, also when another thread's kill is in progress.
     fn kill(&self);

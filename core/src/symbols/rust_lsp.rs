@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::resident::{ClientLike, DocSymbol, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool};
+use super::resident::{
+    ClientLike, DocSymbol, PositionLookup, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool,
+};
 use crate::constants::env_resolved;
 use crate::lmdb_registry::open_named_db;
 use crate::symbols::SymbolReference;
@@ -373,6 +375,35 @@ impl ClientLike for RustAnalyzerClient {
         Ok(out)
     }
 
+    /// Key-less position path: references for whatever symbol sits at
+    /// `line` (1-based, the editor convention find_impact queries use).
+    /// A quiescence wait that runs out means still indexing — `Busy`,
+    /// never an empty answer that could read as "no callers". No symbol
+    /// containing the line is a loud error: blank line, comment, or a
+    /// file outside the workspace, and the caller must say so.
+    fn refs_for_line(&self, file: &Path, line: u32) -> Result<PositionLookup> {
+        let zero_based = line.saturating_sub(1);
+        if self.wait_quiescent(rust_indexing_timeout()).is_err() {
+            return Ok(PositionLookup::Busy);
+        }
+        let symbols = self.document_symbols(file)?;
+        let Some(symbol) = symbol_at_line(&symbols, zero_based) else {
+            bail!(
+                "the resident lists no symbol at {}:{}",
+                file.display(),
+                line
+            );
+        };
+        let ResidentRefs {
+            references,
+            warnings,
+        } = self.find_refs_at(file, symbol.line, symbol.col)?;
+        Ok(PositionLookup::Live {
+            references,
+            warnings,
+        })
+    }
+
     /// Push on-disk changes into the server's VFS so its answers stay
     /// current between batch rebuilds. Changed files go through
     /// `didOpen`/`didChange` with the disk text (guaranteed visible to
@@ -447,15 +478,22 @@ impl Drop for RustAnalyzerClient {
 /// repo-relative shape (the merge dedups on the path string).
 /// Flatten one hierarchical DocumentSymbol with its ancestor names
 /// (outermost first). `selectionRange.start` is the position a
-/// references query accepts; entries without it are skipped — a symbol
-/// the server cannot place cannot relocate an anchor.
+/// references query accepts; the `range` extent feeds the key-less
+/// position path's containment test. Entries without either are
+/// skipped — a symbol the server cannot place cannot relocate an
+/// anchor or answer a line query.
 fn flatten_doc_symbol(sym: &Value, containers: &mut Vec<String>, out: &mut Vec<DocSymbol>) {
     let name = sym.get("name").and_then(Value::as_str).unwrap_or_default();
     if !name.is_empty() {
-        if let Some(start) = sym.pointer("/selectionRange/start") {
+        let selection = sym.pointer("/selectionRange/start");
+        let extent = (
+            sym.pointer("/range/start/line").and_then(Value::as_u64),
+            sym.pointer("/range/end/line").and_then(Value::as_u64),
+        );
+        if let (Some(selection), (Some(start), Some(end))) = (selection, extent) {
             let (line, col) = (
-                start.get("line").and_then(Value::as_u64),
-                start.get("character").and_then(Value::as_u64),
+                selection.get("line").and_then(Value::as_u64),
+                selection.get("character").and_then(Value::as_u64),
             );
             if let (Some(line), Some(col)) = (line, col) {
                 out.push(DocSymbol {
@@ -463,6 +501,8 @@ fn flatten_doc_symbol(sym: &Value, containers: &mut Vec<String>, out: &mut Vec<D
                     containers: containers.clone(),
                     line: line as u32,
                     col: col as u32,
+                    range_start_line: start as u32,
+                    range_end_line: end as u32,
                 });
             }
         }
@@ -478,6 +518,16 @@ fn flatten_doc_symbol(sym: &Value, containers: &mut Vec<String>, out: &mut Vec<D
     if !name.is_empty() {
         containers.pop();
     }
+}
+
+/// The innermost symbol whose extent contains `line` (0-based): flatten
+/// order is outermost-first, so the LAST containing entry is the
+/// deepest — a method on the line beats its impl block.
+fn symbol_at_line(symbols: &[DocSymbol], line: u32) -> Option<&DocSymbol> {
+    symbols
+        .iter()
+        .rev()
+        .find(|s| s.range_start_line <= line && line <= s.range_end_line)
 }
 
 fn location_to_ref(

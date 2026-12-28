@@ -178,6 +178,138 @@ fn connected_with_responding_server() -> RustAnalyzerClient {
     RustAnalyzerClient::over(read_half, write_half, None, 0, PathBuf::from(r"C:\repo"))
 }
 
+/// The innermost symbol containing a line wins: a method on the line
+/// beats its enclosing impl block (flatten order is outermost-first,
+/// so the LAST containing entry is the deepest).
+#[test]
+fn symbol_at_line_picks_the_innermost_container() {
+    use crate::symbols::resident::DocSymbol;
+    let doc = |name: &str, start: u32, end: u32| DocSymbol {
+        name: name.to_string(),
+        containers: Vec::new(),
+        line: start,
+        col: 2,
+        range_start_line: start,
+        range_end_line: end,
+    };
+    let symbols = vec![
+        doc("Calculator", 0, 40),
+        doc("add", 10, 20),
+        doc("mul", 30, 35),
+    ];
+    assert_eq!(
+        symbol_at_line(&symbols, 12).map(|s| s.name.as_str()),
+        Some("add"),
+        "a line inside the method picks the method"
+    );
+    assert_eq!(
+        symbol_at_line(&symbols, 25).map(|s| s.name.as_str()),
+        Some("Calculator"),
+        "a line between methods picks the impl-level symbol"
+    );
+    assert_eq!(
+        symbol_at_line(&symbols, 60),
+        None,
+        "a line outside every extent matches nothing"
+    );
+}
+
+/// The key-less position path end to end over a real socket: quiescent
+/// → documentSymbol (hierarchical, with ranges) → references, answered
+/// live with the resolved location; a still-indexing server (no
+/// quiescent flag within the wait budget) answers Busy, never empty.
+#[test]
+#[serial_test::serial]
+fn refs_for_line_answers_live_then_busy_over_the_wire() {
+    let (client, mut server) = connected_with_test_driven_server();
+    // Quiescent first: the live path's wait ends once the client's
+    // reader processes this. Written before the responder thread takes
+    // ownership of the server side.
+    server
+        .write_all(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "experimental/serverStatus",
+            "params": { "quiescent": true }
+        })))
+        .unwrap();
+    // Responder thread: refs_for_line blocks on its requests, so the
+    // reads/responses happen off the calling thread.
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(server.try_clone().unwrap());
+        while let Some(body) = read_frame(&mut reader) {
+            let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            let Some(id) = msg.get("id").cloned() else {
+                continue;
+            };
+            match msg.get("method").and_then(Value::as_str) {
+                Some("textDocument/documentSymbol") => {
+                    let _ = server.write_all(&frame(&json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": [{
+                            "name": "add",
+                            "range": { "start": { "line": 0, "character": 0 },
+                                       "end": { "line": 0, "character": 10 } },
+                            "selectionRange": { "start": { "line": 0, "character": 4 } },
+                            "children": []
+                        }]
+                    })));
+                }
+                Some("textDocument/references") => {
+                    let _ = server.write_all(&frame(&json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": [{
+                            "uri": "file:///C:/repo/src/lib.rs",
+                            "range": { "start": { "line": 7, "character": 0 },
+                                       "end": { "line": 7, "character": 3 } }
+                        }]
+                    })));
+                }
+                _ => {}
+            }
+        }
+    });
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn add() {}\n").unwrap();
+    let answer = client.refs_for_line(&file, 1).expect("live path runs");
+    match answer {
+        crate::symbols::resident::PositionLookup::Live { references, .. } => {
+            assert_eq!(references.len(), 1, "the resolved location: {references:?}");
+            assert_eq!(references[0].start_line, 8, "1-based pipeline lines");
+        }
+        crate::symbols::resident::PositionLookup::Busy => {
+            panic!("quiescent server must answer live")
+        }
+    }
+    client.kill();
+}
+
+/// A server that never reports quiescent within the (env-shortened)
+/// wait budget maps to `Busy` — never an empty answer that could read
+/// as "no callers".
+#[test]
+#[serial_test::serial]
+fn refs_for_line_reports_busy_while_indexing() {
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_INDEXING_TIMEOUT_SECS_ENV,
+        "1",
+    )]);
+    let (client, mut server) = connected_with_test_driven_server();
+    // No serverStatus frame: the wait runs out.
+    drop(server);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn add() {}\n").unwrap();
+    let answer = client.refs_for_line(&file, 1).expect("busy path runs");
+    assert!(
+        matches!(answer, crate::symbols::resident::PositionLookup::Busy),
+        "a still-indexing server answers Busy: {answer:?}"
+    );
+    client.kill();
+}
+
 #[test]
 fn framing_roundtrip() {
     let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "x"});
@@ -524,10 +656,14 @@ fn clearing_staleness_keeps_the_batch_warnings() {
 fn flatten_doc_symbol_carries_containers_and_positions() {
     let doc = json!({
         "name": "Calculator",
+        "range": { "start": { "line": 3, "character": 0 },
+                   "end": { "line": 20, "character": 0 } },
         "selectionRange": { "start": { "line": 3, "character": 10 } },
         "children": [
             {
                 "name": "add",
+                "range": { "start": { "line": 8, "character": 4 },
+                           "end": { "line": 9, "character": 4 } },
                 "selectionRange": { "start": { "line": 8, "character": 12 } },
                 "children": []
             },
@@ -540,6 +676,7 @@ fn flatten_doc_symbol_carries_containers_and_positions() {
     assert_eq!(out[0].name, "Calculator");
     assert!(out[0].containers.is_empty(), "top level has no containers");
     assert_eq!((out[0].line, out[0].col), (3, 10));
+    assert_eq!((out[0].range_start_line, out[0].range_end_line), (3, 20));
     assert_eq!(out[1].name, "add");
     assert_eq!(
         out[1].containers,
