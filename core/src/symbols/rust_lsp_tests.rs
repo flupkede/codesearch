@@ -192,6 +192,107 @@ fn rust_resident_pool_defaults_to_one_workspace() {
     );
 }
 
+/// Measures the resident rust-analyzer's peak committed memory on a
+/// real repo (todo #384 item 10). Ignored by default: it needs a real
+/// repo path in `CODESEARCH_RESIDENT_MEASURE_REPO`, a rust-analyzer on
+/// PATH (or `CODESEARCH_SCIP_RUST_HELPER`), and minutes for the initial
+/// load. Run explicitly with `--ignored --nocapture`.
+#[test]
+#[serial_test::serial]
+#[ignore]
+fn resident_peak_memory_on_a_real_repo() {
+    // The initial load of a large repo takes minutes; the default 30s
+    // quiescent wait is for queries, not for this measurement.
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_INDEXING_TIMEOUT_SECS_ENV,
+        "900",
+    )]);
+    let repo = std::env::var("CODESEARCH_RESIDENT_MEASURE_REPO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| panic!("set CODESEARCH_RESIDENT_MEASURE_REPO to the repo to measure"));
+    let helper = std::env::var(crate::constants::SCIP_RUST_HELPER_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("rust-analyzer"));
+    // The measurement wants the TRUE peak, so it uses its own cap
+    // (CODESEARCH_RESIDENT_MEASURE_HEAP_CAP, default 8 GiB) — the
+    // production 3 GiB cap is a policy decision that the numbers inform.
+    let heap_cap: u64 = std::env::var("CODESEARCH_RESIDENT_MEASURE_HEAP_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8 * 1024 * 1024 * 1024);
+    eprintln!(
+        "MEASURE: spawning {} on {} (heap cap {heap_cap} bytes)",
+        helper.display(),
+        repo.display(),
+    );
+    let client =
+        RustAnalyzerClient::spawn_managed(&helper, &repo, heap_cap).expect("resident spawn");
+
+    // Phase 1: initial load + one references query (refs_for_line waits
+    // for quiescence first, so this measures the loaded steady state).
+    let probe = repo.join("core/src/symbols/rust_lsp.rs");
+    let symbols = match client.document_symbols(&probe) {
+        Ok(symbols) => symbols,
+        Err(e) => {
+            eprintln!(
+                "MEASURE: document symbols failed: {e:#} — is the helper still alive? cap too low?"
+            );
+            panic!("no document symbols: {e:#}");
+        }
+    };
+    let target = symbols
+        .iter()
+        .find(|s| s.name == "kill")
+        .expect("the kill method exists in rust_lsp.rs");
+    let lookup = client
+        .refs_for_line(&probe, target.range_start_line + 1)
+        .expect("a live answer once loaded");
+    let refs = match lookup {
+        crate::symbols::resident::PositionLookup::Live { references, .. } => references.len(),
+        crate::symbols::resident::PositionLookup::Busy => {
+            panic!("still indexing past the wait budget")
+        }
+    };
+    let peak_loaded = client.peak_working_set();
+    eprintln!("MEASURE: after load + find_impact: {refs} refs, peak = {peak_loaded:?} bytes");
+
+    // Phase 2: an edit (a scratch file outside any mod tree, removed
+    // afterwards) + the incremental update a watcher would forward.
+    // The guard removes the file even when a later expect panics: a
+    // stray .rs in the source tree would be commitable noise.
+    struct ScratchGuard(std::path::PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let scratch = repo.join("core/src/symbols/measure_scratch.rs");
+    std::fs::write(&scratch, "pub fn measure_scratch_fn() {}\n").unwrap();
+    let _scratch_guard = ScratchGuard(scratch.clone());
+    let outcome = client
+        .update(std::slice::from_ref(&scratch), &[])
+        .expect("update accepted");
+    let lookup = client
+        .refs_for_line(&scratch, 1)
+        .expect("the scratch symbol answers");
+    let scratch_refs = match lookup {
+        crate::symbols::resident::PositionLookup::Live { references, .. } => references.len(),
+        crate::symbols::resident::PositionLookup::Busy => 0,
+    };
+    let peak_edited = client.peak_working_set();
+    eprintln!(
+        "MEASURE: after edit + update ({outcome:?}): {scratch_refs} refs, peak = {peak_edited:?} bytes"
+    );
+
+    // Restore the tree and the resident's view, then report.
+    let _ = client.update(&[], std::slice::from_ref(&scratch));
+    drop(_scratch_guard);
+    client.kill();
+    eprintln!(
+        "MEASURE: done. peak after load = {peak_loaded:?}, peak after edit = {peak_edited:?}"
+    );
+}
+
 /// The innermost symbol containing a line wins: a method on the line
 /// beats its enclosing impl block (flatten order is outermost-first,
 /// so the LAST containing entry is the deepest).

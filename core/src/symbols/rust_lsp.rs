@@ -55,6 +55,16 @@ pub(crate) struct RustAnalyzerClient {
 }
 
 impl RustAnalyzerClient {
+    /// Peak committed memory of this resident and its whole process tree
+    /// so far — the Job Object's kernel high-water mark, the measurement
+    /// source for todo #384 item 10. `None` where no Job Object exists.
+    /// Test-only: the measurement harness is an `#[ignore]`d test.
+    #[cfg(test)]
+    pub(crate) fn peak_working_set(&self) -> Option<u64> {
+        let job = self.job.lock().expect("lsp job poisoned").unwrap_or(0);
+        super::proc_cap::query_job_peak_memory(job)
+    }
+
     /// Spawn `rust-analyzer` on stdio (under a Windows Job Object memory
     /// cap where supported) and complete the initialize handshake. Returns
     /// immediately after the handshake — workspace loading continues in the
