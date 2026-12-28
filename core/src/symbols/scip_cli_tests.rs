@@ -1067,13 +1067,11 @@ impl crate::symbols::resident::ClientLike for FakeResident {
             .ok_or_else(|| anyhow::anyhow!("fake has no key-less line answer configured"))
     }
 
-    fn workspace_symbols(
-        &self,
-        _query: &str,
-    ) -> Result<Vec<crate::symbols::resident::WsSymbolHit>> {
-        self.ws_hits
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("fake has no workspace symbol answer configured"))
+    fn workspace_symbols(&self, _query: &str) -> Result<crate::symbols::resident::NameLookup> {
+        match &self.ws_hits {
+            Some(hits) => Ok(crate::symbols::resident::NameLookup::Live(hits.clone())),
+            None => anyhow::bail!("fake has no workspace symbol answer configured"),
+        }
     }
 
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
@@ -1182,7 +1180,7 @@ fn query_syncs_edits_to_the_resident_before_trusting_it() {
     );
     // The live half is in the merged answer.
     assert!(
-        refs.iter().any(|r| r.file == PathBuf::from("src/live.rs")),
+        refs.iter().any(|r| r.file == Path::new("src/live.rs")),
         "the resident's answer merged in: {refs:?}"
     );
     // The anchor file is within the start slack, so it counts as synced:
@@ -1192,7 +1190,7 @@ fn query_syncs_edits_to_the_resident_before_trusting_it() {
     // the drop list is derived from disk + the start key, so the same
     // answer would follow a serve restart between the edit and here.
     assert!(
-        !refs.iter().any(|r| r.file == PathBuf::from("src/lib.rs")),
+        !refs.iter().any(|r| r.file == Path::new("src/lib.rs")),
         "the synced file's stored refs drop: {refs:?}"
     );
     let warnings = ScipCliIndexer::rust().lookup_warnings(&db, &add1);
@@ -1241,7 +1239,7 @@ fn a_cargo_change_evicts_the_resident_and_answers_stored() {
     crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
 
     assert!(
-        !refs.iter().any(|r| r.file == PathBuf::from("src/live.rs")),
+        !refs.iter().any(|r| r.file == Path::new("src/live.rs")),
         "the evicted resident never answered: {refs:?}"
     );
     assert!(
@@ -1436,6 +1434,32 @@ fn narrow_ws_hits_keeps_exact_matches_and_splits_containers() {
         vec![hit("Calculator.add", "src/calc.rs", 30)],
         "a container in the query narrows to that container"
     );
+    // rust-analyzer qualifies workspace/symbol names with `::` — the
+    // same narrowing must hold across the wire shape.
+    let narrowed = super::narrow_ws_hits(
+        vec![
+            hit("Calculator::add", "src/calc.rs", 30),
+            hit("Sub::add", "src/sub.rs", 8),
+            hit("add", "src/lib.rs", 10),
+        ],
+        "Calculator.add",
+    );
+    assert_eq!(
+        narrowed,
+        vec![hit("Calculator::add", "src/calc.rs", 30)],
+        "`::`-qualified hits narrow by normalized container"
+    );
+    // `impl Trait for X` narrows to the implemented-for type, not the trait.
+    assert_eq!(
+        super::normalize_container("impl Display for Calculator"),
+        "Calculator"
+    );
+    assert_eq!(
+        super::normalize_container("impl#[Calculator]"),
+        "Calculator"
+    );
+    assert_eq!(super::normalize_container("impl Calculator"), "Calculator");
+    assert_eq!(super::normalize_container("Calculator"), "Calculator");
 }
 
 /// The key-less name path: a loaded resident's workspace/symbol answer
@@ -1471,10 +1495,16 @@ fn resident_name_lookup_narrows_and_fails_loud() {
         },
     ]);
     crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
-    let hits = ScipCliIndexer::rust()
+    let hits = match ScipCliIndexer::rust()
         .resident_name_lookup(&db, "add")
         .expect("lookup runs")
-        .expect("a resident answered");
+        .expect("a resident answered")
+    {
+        crate::symbols::resident::NameLookup::Live(hits) => hits,
+        crate::symbols::resident::NameLookup::Busy => {
+            panic!("a quiescent fake must answer live")
+        }
+    };
     crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
     assert_eq!(
         hits,
@@ -1493,7 +1523,7 @@ fn resident_name_lookup_narrows_and_fails_loud() {
     assert!(none.is_none(), "no resident maps to None: {none:?}");
 
     // Transport failure → loud Err, never None.
-    let mut fake = FakeResident::new(Vec::new());
+    let fake = FakeResident::new(Vec::new());
     crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
     let err = ScipCliIndexer::rust()
         .resident_name_lookup(&db, "add")

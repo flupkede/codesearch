@@ -19,8 +19,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::resident::{
-    ClientLike, DocSymbol, PositionLookup, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool,
-    WsSymbolHit,
+    ClientLike, DocSymbol, NameLookup, PositionLookup, ResidentRefs, SpawnFn, UpdateOutcome,
+    WorkspacePool, WsSymbolHit,
 };
 use crate::constants::env_resolved;
 use crate::lmdb_registry::open_named_db;
@@ -397,8 +397,13 @@ impl ClientLike for RustAnalyzerClient {
     /// `workspace/symbol` hits, already narrowed to exact matches: the
     /// server's answer is fuzzy, so the caller's pure filter decides what
     /// counts. Lines convert to the 1-based convention every answer
-    /// shape in this pipeline uses.
-    fn workspace_symbols(&self, query: &str) -> Result<Vec<WsSymbolHit>> {
+    /// shape in this pipeline uses. A quiescence wait that runs out
+    /// means still indexing — `Busy`, never an empty list that could
+    /// read as "no such symbol" (the position path's rule).
+    fn workspace_symbols(&self, query: &str) -> Result<NameLookup> {
+        if self.wait_quiescent(rust_indexing_timeout()).is_err() {
+            return Ok(NameLookup::Busy);
+        }
         let result = self.request(
             "workspace/symbol",
             json!({ "query": query }),
@@ -430,7 +435,7 @@ impl ClientLike for RustAnalyzerClient {
                 line: line as u32 + 1,
             });
         }
-        Ok(hits)
+        Ok(NameLookup::Live(hits))
     }
 
     /// Key-less position path: references for whatever symbol sits at

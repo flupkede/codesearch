@@ -702,6 +702,43 @@ impl CodesearchService {
         // partially loaded solution produces an index whose reference lists
         // are incomplete EVEN WHEN the lookup succeeds, and that honesty
         // rides on every answer from this index.
+        // The budget paths share their envelopes: every busy differs only
+        // in state and advice flavor, every failure only in its error text.
+        let budget_busy_json = |state: String, waited_ms: u64| -> String {
+            let busy = crate::symbols::SymbolLookupBusy {
+                busy: true,
+                state,
+                waited_ms,
+                advice: format!(
+                    "retry the same call in ~{}s; the lookup keeps running in the background",
+                    budget_secs.max(1)
+                ),
+                retry_after_seconds: budget_secs.max(1),
+            };
+            serde_json::to_string(&busy).unwrap_or_else(|_| "{\"busy\":true}".to_string())
+        };
+        let resident_busy_json = || -> String {
+            let busy = crate::symbols::SymbolLookupBusy {
+                busy: true,
+                state: "the resident rust-analyzer is still indexing".to_string(),
+                waited_ms: 0,
+                advice: format!(
+                    "retry the same call in ~{}s; the resident answers once its initial load \
+                     finishes",
+                    budget_secs.max(1)
+                ),
+                retry_after_seconds: budget_secs.max(1),
+            };
+            serde_json::to_string(&busy).unwrap_or_else(|_| "{\"busy\":true}".to_string())
+        };
+        let failure_json = |err: anyhow::Error| -> String {
+            let failure = crate::symbols::SymbolLookupFailure::classify(
+                format!("{err:#}"),
+                indexer.index_age(&db_path),
+            );
+            serde_json::to_string(&failure).unwrap_or_else(|_| failure.error.clone())
+        };
+
         let registry_for_resolve = self.symbol_registry.clone();
         let language_for_resolve = language_for_lookup.clone();
         let db_path_for_resolve = db_path.clone();
@@ -869,7 +906,9 @@ impl CodesearchService {
                         match find_impact_with_budget(budget_secs, name_busy_state, name_lookup)
                             .await
                         {
-                            ImpactLookupOutcome::Done(Ok(Some(hits))) if hits.len() == 1 => {
+                            ImpactLookupOutcome::Done(Ok(Some(
+                                crate::symbols::resident::NameLookup::Live(hits),
+                            ))) if hits.len() == 1 => {
                                 let hit = &hits[0];
                                 let registry_for_refs = self.symbol_registry.clone();
                                 let db_for_refs = db_path.clone();
@@ -935,59 +974,28 @@ impl CodesearchService {
                                     ImpactLookupOutcome::Done(Ok(Some(
                                         crate::symbols::resident::PositionLookup::Busy,
                                     ))) => {
-                                        let busy = crate::symbols::SymbolLookupBusy {
-                                            busy: true,
-                                            state: "the resident rust-analyzer is still indexing"
-                                                .to_string(),
-                                            waited_ms: 0,
-                                            advice: format!(
-                                                "retry the same call in ~{}s; the resident \
-                                                 answers once its initial load finishes",
-                                                budget_secs.max(1)
-                                            ),
-                                            retry_after_seconds: budget_secs.max(1),
-                                        };
-                                        let json = serde_json::to_string(&busy)
-                                            .unwrap_or_else(|_| "{\"busy\":true}".to_string());
                                         return Ok(CallToolResult::success(vec![
-                                            ContentBlock::text(json),
+                                            ContentBlock::text(resident_busy_json()),
                                         ]));
                                     }
                                     // No live answer for the hit: the empty
                                     // answer below is the honest fallback.
                                     ImpactLookupOutcome::Done(Ok(None)) => {}
                                     ImpactLookupOutcome::Done(Err(e)) => {
-                                        let failure = crate::symbols::SymbolLookupFailure::classify(
-                                            format!("{e:#}"),
-                                            indexer.index_age(&db_path),
-                                        );
-                                        let json = serde_json::to_string(&failure)
-                                            .unwrap_or_else(|_| failure.error.clone());
                                         return Ok(CallToolResult::success(vec![
-                                            ContentBlock::text(json),
+                                            ContentBlock::text(failure_json(e)),
                                         ]));
                                     }
                                     ImpactLookupOutcome::Busy { state, waited_ms } => {
-                                        let busy = crate::symbols::SymbolLookupBusy {
-                                            busy: true,
-                                            state,
-                                            waited_ms,
-                                            advice: format!(
-                                                "retry the same call in ~{}s; the lookup keeps \
-                                                 running in the background",
-                                                budget_secs.max(1)
-                                            ),
-                                            retry_after_seconds: budget_secs.max(1),
-                                        };
-                                        let json = serde_json::to_string(&busy)
-                                            .unwrap_or_else(|_| "{\"busy\":true}".to_string());
                                         return Ok(CallToolResult::success(vec![
-                                            ContentBlock::text(json),
+                                            ContentBlock::text(budget_busy_json(state, waited_ms)),
                                         ]));
                                     }
                                 }
                             }
-                            ImpactLookupOutcome::Done(Ok(Some(hits))) if !hits.is_empty() => {
+                            ImpactLookupOutcome::Done(Ok(Some(
+                                crate::symbols::resident::NameLookup::Live(hits),
+                            ))) if !hits.is_empty() => {
                                 // Several exact hits: list them, never
                                 // pick one — the caller disambiguates by
                                 // file and line.
@@ -1010,33 +1018,27 @@ impl CodesearchService {
                                     .unwrap_or_else(|_| "{\"ambiguous\":true}".to_string());
                                 return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
                             }
-                            // No resident part or no exact hit: the
-                            // historical empty answer below stands.
+                            // No resident part, no exact hit, or the
+                            // resident is still indexing and answered
+                            // Busy: the busy envelope says so; otherwise
+                            // the historical empty answer below stands.
+                            ImpactLookupOutcome::Done(Ok(Some(
+                                crate::symbols::resident::NameLookup::Busy,
+                            ))) => {
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                    resident_busy_json(),
+                                )]));
+                            }
                             ImpactLookupOutcome::Done(Ok(_)) => {}
                             ImpactLookupOutcome::Done(Err(e)) => {
-                                let failure = crate::symbols::SymbolLookupFailure::classify(
-                                    format!("{e:#}"),
-                                    indexer.index_age(&db_path),
-                                );
-                                let json = serde_json::to_string(&failure)
-                                    .unwrap_or_else(|_| failure.error.clone());
-                                return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                    failure_json(e),
+                                )]));
                             }
                             ImpactLookupOutcome::Busy { state, waited_ms } => {
-                                let busy = crate::symbols::SymbolLookupBusy {
-                                    busy: true,
-                                    state,
-                                    waited_ms,
-                                    advice: format!(
-                                        "retry the same call in ~{}s; the lookup keeps running \
-                                         in the background",
-                                        budget_secs.max(1)
-                                    ),
-                                    retry_after_seconds: budget_secs.max(1),
-                                };
-                                let json = serde_json::to_string(&busy)
-                                    .unwrap_or_else(|_| "{\"busy\":true}".to_string());
-                                return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                    budget_busy_json(state, waited_ms),
+                                )]));
                             }
                         }
                     }
@@ -1105,49 +1107,23 @@ impl CodesearchService {
                         ImpactLookupOutcome::Done(Ok(Some(
                             crate::symbols::resident::PositionLookup::Busy,
                         ))) => {
-                            let busy = crate::symbols::SymbolLookupBusy {
-                                busy: true,
-                                state: "the resident rust-analyzer is still indexing".to_string(),
-                                waited_ms: 0,
-                                advice: format!(
-                                    "retry the same call in ~{}s; the resident answers once \
-                                     its initial load finishes",
-                                    budget_secs.max(1)
-                                ),
-                                retry_after_seconds: budget_secs.max(1),
-                            };
-                            let json = serde_json::to_string(&busy)
-                                .unwrap_or_else(|_| "{\"busy\":true}".to_string());
-                            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                resident_busy_json(),
+                            )]));
                         }
                         // No resident part (layer off, nothing loaded, or a
                         // not-current view): the stored miss wording below
                         // is the honest answer.
                         ImpactLookupOutcome::Done(Ok(None)) => {}
                         ImpactLookupOutcome::Done(Err(e)) => {
-                            let failure = crate::symbols::SymbolLookupFailure::classify(
-                                format!("{e:#}"),
-                                indexer.index_age(&db_path),
-                            );
-                            let json = serde_json::to_string(&failure)
-                                .unwrap_or_else(|_| failure.error.clone());
-                            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                failure_json(e),
+                            )]));
                         }
                         ImpactLookupOutcome::Busy { state, waited_ms } => {
-                            let busy = crate::symbols::SymbolLookupBusy {
-                                busy: true,
-                                state,
-                                waited_ms,
-                                advice: format!(
-                                    "retry the same call in ~{}s; the lookup keeps running in \
-                                     the background",
-                                    budget_secs.max(1)
-                                ),
-                                retry_after_seconds: budget_secs.max(1),
-                            };
-                            let json = serde_json::to_string(&busy)
-                                .unwrap_or_else(|_| "{\"busy\":true}".to_string());
-                            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                                budget_busy_json(state, waited_ms),
+                            )]));
                         }
                     }
                 }

@@ -76,6 +76,15 @@ pub enum PositionLookup {
     Busy,
 }
 
+/// Key-less name path result: the narrowed hits, or `Busy` while the
+/// resident is still on its initial load — never a silent empty list
+/// that would read as "no such symbol" (the position path's rule).
+#[derive(Debug, Clone)]
+pub enum NameLookup {
+    Live(Vec<WsSymbolHit>),
+    Busy,
+}
+
 /// One `workspace/symbol` hit for a name the batch index does not know:
 /// display name, repo-relative file, 1-based line. Container narrowing
 /// (splitting `Type.method`) happens in the pure filter, not here.
@@ -116,8 +125,9 @@ pub(crate) trait ClientLike: Send + Sync {
         bail!("this resident client cannot answer key-less position queries")
     }
     /// `workspace/symbol` hits for a name query — the key-less name path
-    /// when the batch index never saw the symbol. Default: unsupported.
-    fn workspace_symbols(&self, _query: &str) -> Result<Vec<WsSymbolHit>> {
+    /// when the batch index never saw the symbol. `Busy` while the
+    /// resident is still indexing. Default: unsupported.
+    fn workspace_symbols(&self, _query: &str) -> Result<NameLookup> {
         let _ = _query;
         bail!("this resident client cannot answer workspace symbol queries")
     }

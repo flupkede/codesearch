@@ -1306,7 +1306,7 @@ impl SymbolIndexer for ScipCliIndexer {
         &self,
         db_path: &Path,
         name: &str,
-    ) -> Result<Option<Vec<super::resident::WsSymbolHit>>> {
+    ) -> Result<Option<super::resident::NameLookup>> {
         if self.lang != Lang::Rust || !super::rust_lsp::rust_resident_enabled() {
             return Ok(None);
         }
@@ -1321,7 +1321,10 @@ impl SymbolIndexer for ScipCliIndexer {
         match super::rust_lsp::RUST_WORKSPACE_POOL
             .query_if_resident(&repo_root, |client| client.workspace_symbols(name))
         {
-            Ok(Some(hits)) => Ok(Some(narrow_ws_hits(hits, name))),
+            Ok(Some(super::resident::NameLookup::Live(hits))) => Ok(Some(
+                super::resident::NameLookup::Live(narrow_ws_hits(hits, name)),
+            )),
+            Ok(Some(busy @ super::resident::NameLookup::Busy)) => Ok(Some(busy)),
             // The resident query itself failed (transport): a loud error,
             // never a silent None that would read as "no such symbol".
             Err(e) => Err(anyhow::anyhow!(
@@ -1526,9 +1529,19 @@ fn relocate_anchor(
             if containers.is_empty() {
                 return None;
             }
+            // Compare normalized: SCIP keys write `impl#[X]`, the
+            // resident's hierarchical documentSymbol names the block
+            // `impl X` — both narrow to the type name.
+            let normalized: Vec<&str> = containers.iter().map(|c| normalize_container(c)).collect();
             let narrowed: Vec<&&super::resident::DocSymbol> = many
                 .iter()
-                .filter(|s| s.containers.ends_with(&containers))
+                .filter(|s| {
+                    s.containers
+                        .iter()
+                        .map(|c| normalize_container(c))
+                        .collect::<Vec<_>>()
+                        .ends_with(&normalized)
+                })
                 .collect();
             match narrowed.as_slice() {
                 [one] => Some((one.line, one.col)),
@@ -1538,28 +1551,60 @@ fn relocate_anchor(
     }
 }
 
+/// Split a qualified symbol name into (container, name): `.` and `::`
+/// both qualify (SCIP keys use `.`, rust-analyzer's workspace/symbol
+/// answers use `::`), the LAST segment is the name.
+fn split_qualified(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once("::") {
+        Some((c, n)) if !c.is_empty() && !n.is_empty() => (Some(c), n),
+        _ => match name.rsplit_once('.') {
+            Some((c, n)) if !c.is_empty() && !n.is_empty() => (Some(c), n),
+            _ => (None, name),
+        },
+    }
+}
+
+/// Normalize a container name for comparison across wire shapes: a SCIP
+/// key writes `impl#[X]` / `X`, rust-analyzer's hierarchical
+/// documentSymbol names an impl block `impl X` / `impl Trait for X` —
+/// all of those narrow to the type name `X`.
+fn normalize_container(c: &str) -> &str {
+    let impl_block = c.strip_prefix("impl").map(|rest| rest.trim());
+    let c = match impl_block {
+        // `impl Trait for X` — the implemented-for type is the container
+        // a SCIP key names; the trait itself is not.
+        Some(rest) if rest.contains(" for ") => rest.rsplit(" for ").next().unwrap_or(rest),
+        Some(rest) => rest,
+        None => c,
+    };
+    let c = c.strip_prefix('#').unwrap_or(c);
+    let c = c.strip_prefix('[').unwrap_or(c);
+    let c = c.strip_suffix(']').unwrap_or(c);
+    c.trim()
+}
+
 /// Narrow fuzzy `workspace/symbol` hits to exact matches: the query's
-/// last `.`-segment is the name, a leading segment is the container
-/// (`Type.method`); a hit matches when its own last segment equals the
-/// name and, when the query names a container, the hit sits inside it.
-/// Duplicate (name, file, line) entries collapse. Pure so the rule is
-/// unit-testable.
+/// last segment is the name, a leading segment is the container
+/// (`Type.method` / `Type::method`); a hit matches when its own last
+/// segment equals the name and, when the query names a container, the
+/// hit sits inside it. Duplicate (name, file, line) entries collapse.
+/// Pure so the rule is unit-testable.
 fn narrow_ws_hits(
     hits: Vec<super::resident::WsSymbolHit>,
     query: &str,
 ) -> Vec<super::resident::WsSymbolHit> {
-    let (container, name) = match query.rsplit_once('.') {
-        Some((c, n)) if !c.is_empty() && !n.is_empty() => (Some(c), n),
-        _ => (None, query),
-    };
+    let (container, name) = split_qualified(query);
     let mut seen = std::collections::HashSet::new();
     hits.into_iter()
         .filter(|hit| {
-            let (hit_container, hit_name) = match hit.name.rsplit_once('.') {
-                Some((c, n)) => (Some(c), n),
-                None => (None, hit.name.as_str()),
-            };
-            hit_name == name && container.map(|c| hit_container == Some(c)).unwrap_or(true)
+            let (hit_container, hit_name) = split_qualified(&hit.name);
+            hit_name == name
+                && container
+                    .map(|c| {
+                        hit_container
+                            .is_some_and(|hc| normalize_container(hc) == normalize_container(c))
+                    })
+                    .unwrap_or(true)
         })
         .filter(|hit| seen.insert((hit.name.clone(), hit.file.clone(), hit.line)))
         .collect()

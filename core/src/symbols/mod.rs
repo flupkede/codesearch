@@ -660,13 +660,14 @@ pub trait SymbolIndexer: Send + Sync {
     /// Key-less name path (Rust resident only): `workspace/symbol` hits
     /// for a name the batch index never saw, narrowed to exact matches.
     /// `Ok(None)` = no resident part (not Rust, layer off, nothing
-    /// loaded, or a not-current view); `Some(hits)` = the narrowed list
-    /// (possibly empty — the resident knows no such name either).
+    /// loaded, or a not-current view); `Some(Live(hits))` = the narrowed
+    /// list (possibly empty — the resident knows no such name either);
+    /// `Some(Busy)` = the resident is still indexing.
     fn resident_name_lookup(
         &self,
         _db_path: &Path,
         _name: &str,
-    ) -> Result<Option<Vec<resident::WsSymbolHit>>> {
+    ) -> Result<Option<resident::NameLookup>> {
         Ok(None)
     }
 

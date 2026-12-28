@@ -411,7 +411,7 @@ fn refs_for_line_reports_busy_while_indexing() {
         crate::constants::SCIP_RUST_INDEXING_TIMEOUT_SECS_ENV,
         "1",
     )]);
-    let (client, mut server) = connected_with_test_driven_server();
+    let (client, server) = connected_with_test_driven_server();
     // No serverStatus frame: the wait runs out.
     drop(server);
     let dir = tempfile::TempDir::new().unwrap();
@@ -420,6 +420,26 @@ fn refs_for_line_reports_busy_while_indexing() {
     let answer = client.refs_for_line(&file, 1).expect("busy path runs");
     assert!(
         matches!(answer, crate::symbols::resident::PositionLookup::Busy),
+        "a still-indexing server answers Busy: {answer:?}"
+    );
+    client.kill();
+}
+
+/// A server that never reports quiescent within the (env-shortened)
+/// wait budget maps workspace/symbol to `Busy` — never an empty hit list
+/// that would read as "no such symbol" (the position path's rule).
+#[test]
+#[serial_test::serial]
+fn workspace_symbols_reports_busy_while_indexing() {
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::SCIP_RUST_INDEXING_TIMEOUT_SECS_ENV,
+        "1",
+    )]);
+    let (client, server) = connected_with_test_driven_server();
+    drop(server);
+    let answer = client.workspace_symbols("add").expect("busy path runs");
+    assert!(
+        matches!(answer, crate::symbols::resident::NameLookup::Busy),
         "a still-indexing server answers Busy: {answer:?}"
     );
     client.kill();
@@ -497,7 +517,7 @@ fn references_map_to_pipeline_refs_with_the_anchor_as_definition() {
 #[test]
 #[serial_test::serial]
 fn update_pushes_disk_text_via_did_open_then_did_change() {
-    let (client, mut server) = connected_with_test_driven_server();
+    let (client, server) = connected_with_test_driven_server();
     let dir = tempfile::TempDir::new().unwrap();
     let file = dir.path().join("lib.rs");
 

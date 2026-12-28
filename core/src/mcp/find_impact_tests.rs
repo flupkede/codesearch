@@ -1807,8 +1807,10 @@ async fn rust_name_miss_answers_from_a_loaded_resident() {
         fn workspace_symbols(
             &self,
             _: &str,
-        ) -> anyhow::Result<Vec<crate::symbols::resident::WsSymbolHit>> {
-            Ok(self.hits.clone())
+        ) -> anyhow::Result<crate::symbols::resident::NameLookup> {
+            Ok(crate::symbols::resident::NameLookup::Live(
+                self.hits.clone(),
+            ))
         }
     }
     let one = std::sync::Arc::new(NameResident {
