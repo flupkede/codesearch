@@ -2,6 +2,8 @@ use anyhow::{anyhow, Result};
 use fastembed::{EmbeddingModel as FastEmbedModel, TextEmbedding, TextInitOptions};
 use ort::ep::CPU;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "windows", feature = "directml"))]
 use ort::ep::DirectML;
@@ -309,10 +311,86 @@ impl ModelType {
 static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the active embedder runs on a GPU execution provider. Read by
-/// the yielding pool's duty-cycle pause: GPU batches pause proportionally
-/// to their measured duration, CPU batches keep the fixed pause.
+/// the yielding pool's duty budget: GPU mini-batches run under the
+/// process-wide [`GPU_DUTY_NEXT_FREE`] budget, CPU batches keep the fixed
+/// pause.
 pub(crate) fn gpu_active() -> bool {
     GPU_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Earliest start of the next GPU mini-batch after one of `busy` ending at
+/// `end`: the busy time is paid back with `busy × (1/duty − 1)` of GPU idle
+/// first, so the long-run busy share converges to `duty`. `duty = 1.0`
+/// disables the pause.
+fn duty_next_free(end: Instant, busy: Duration, duty: f64) -> Instant {
+    end + busy.mul_f64((1.0 / duty - 1.0).max(0.0))
+}
+
+/// Budget state on an `Instant` clock. Separate from the guard so tests can
+/// drive a synthetic clock without sleeping; the process-wide instance
+/// lives behind [`GPU_DUTY_NEXT_FREE`].
+struct DutyBudget {
+    next_free: Instant,
+}
+
+impl DutyBudget {
+    /// Sleep deficit before the next batch may start at `now` (zero when the
+    /// budget already allows it).
+    fn deficit_at(&self, now: Instant) -> Duration {
+        self.next_free.saturating_duration_since(now)
+    }
+
+    /// Account a mini-batch of `busy` that ended at `end`. Callers hold the
+    /// guard across wait + embed + account, so no other pass can account in
+    /// between and a plain assignment preserves the invariant.
+    fn account_at(&mut self, end: Instant, busy: Duration, duty: f64) {
+        self.next_free = duty_next_free(end, busy, duty);
+    }
+}
+
+/// Process-wide GPU duty budget for background embedding: the earliest
+/// instant any background pass may start its next GPU mini-batch.
+///
+/// The per-pass pause this replaces did not compose: each pass slept through
+/// its own pause OUTSIDE the service lock, so concurrent passes (serve
+/// allows `CODESEARCH_INDEX_JOBS` background jobs at once) filled each
+/// other's pauses and the iGPU sat at ~100% despite the target — two
+/// ~14-minute refreshes at once stalled desktop composition machine-wide.
+/// The pool holds this budget across wait + embed + account, so background
+/// GPU work serialises process-wide and the busy:idle ratio converges to
+/// `duty` regardless of how many passes run. Interactive query embeds bypass
+/// the budget (they take only the service lock); their GPU time is small
+/// and deliberately unaccounted.
+static GPU_DUTY_NEXT_FREE: LazyLock<Mutex<DutyBudget>> = LazyLock::new(|| {
+    Mutex::new(DutyBudget {
+        next_free: Instant::now(),
+    })
+});
+
+/// Guard on the process-wide GPU duty budget, held across one background
+/// mini-batch (wait + embed + account) so concurrent passes cannot start
+/// back-to-back batches; see [`GPU_DUTY_NEXT_FREE`].
+pub(crate) struct GpuDutyBudget {
+    inner: MutexGuard<'static, DutyBudget>,
+}
+
+impl GpuDutyBudget {
+    pub(crate) fn deficit_at(&self, now: Instant) -> Duration {
+        self.inner.deficit_at(now)
+    }
+
+    pub(crate) fn account_at(&mut self, end: Instant, busy: Duration, duty: f64) {
+        self.inner.account_at(end, busy, duty);
+    }
+}
+
+/// Take the process-wide GPU duty budget for one background mini-batch.
+pub(crate) fn gpu_duty_budget() -> GpuDutyBudget {
+    GpuDutyBudget {
+        inner: GPU_DUTY_NEXT_FREE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
 }
 
 /// Mini-batch cap when embedding on GPU: activations scale with
@@ -1192,4 +1270,91 @@ mod tests {
     }
 
     use crate::embed::cosine_similarity;
+
+    /// Duty-budget math: a mini-batch of `busy` ending at `end` pushes the
+    /// next allowed start to `end + busy × (1/duty − 1)`; duty 1.0 disables
+    /// the pause entirely.
+    #[test]
+    fn duty_next_free_pays_busy_time_back_with_idle() {
+        let t0 = Instant::now();
+        let busy = Duration::from_millis(500);
+        for (duty, expected_pause_ms) in [(0.6f64, 333u64), (0.5, 500), (0.25, 1500), (1.0, 0)] {
+            let end = t0 + Duration::from_secs(10);
+            let pause = duty_next_free(end, busy, duty).duration_since(end);
+            assert!(
+                (pause.as_millis() as i64 - expected_pause_ms as i64).abs() <= 1,
+                "duty {duty}: expected ~{expected_pause_ms}ms pause, got {pause:?}"
+            );
+        }
+    }
+
+    /// The process-wide budget must bound the COMBINED duty of concurrent
+    /// passes. Simulate N passes round-robin through deficit_at/account_at
+    /// on a synthetic clock (no real sleeping) — exactly the pool loop — and
+    /// assert the trailing-window busy share stays at the target, where the
+    /// replaced per-pass pause (each pass pauses only itself) combines to
+    /// min(1, N × duty): two passes at duty 0.6 pinned the iGPU at ~100%.
+    #[test]
+    fn gpu_duty_budget_bounds_combined_duty_where_per_pass_pauses_did_not() {
+        let batch = Duration::from_millis(500);
+        for &(duty, passes) in &[(0.6f64, 1usize), (0.6, 2), (0.6, 3), (0.5, 2), (1.0, 2)] {
+            let t0 = Instant::now();
+
+            // Process-wide budget (the fix): every batch waits out the
+            // shared deficit, so passes serialise including their pauses.
+            let mut budget = DutyBudget { next_free: t0 };
+            let mut clock = t0;
+            let mut busy: Vec<(Instant, Instant)> = Vec::new();
+            for _round in 0..24 {
+                for _pass in 0..passes {
+                    let start = clock + budget.deficit_at(clock);
+                    let end = start + batch;
+                    budget.account_at(end, batch, duty);
+                    busy.push((start, end));
+                    clock = end;
+                }
+            }
+            let half = busy.len() / 2;
+            let busy_time = busy[half..]
+                .iter()
+                .fold(Duration::ZERO, |acc, (s, e)| acc + (*e - *s));
+            // Measure over complete cycles — each batch plus the idle it paid
+            // back. Ending the window at the last batch's end instead would
+            // count a trailing half-cycle and read one batch high per window.
+            let span = budget.next_free.saturating_duration_since(busy[half].0);
+            let actual = busy_time.as_secs_f64() / span.as_secs_f64();
+            assert!(
+                actual <= duty + 0.02,
+                "duty {duty} with {passes} pass(es): combined GPU duty {actual:.3} exceeds the target"
+            );
+
+            // The replaced per-pass scheme, for contrast: each pass pauses
+            // only itself, so with N > 1 passes the combined duty exceeds
+            // the target — the defect this budget removes.
+            if passes > 1 && duty < 1.0 {
+                let mut per_pass_next = vec![t0; passes];
+                let mut clock = t0;
+                let mut busy: Vec<(Instant, Instant)> = Vec::new();
+                for _round in 0..24 {
+                    for p in 0..passes {
+                        let start = clock.max(per_pass_next[p]);
+                        let end = start + batch;
+                        per_pass_next[p] = duty_next_free(end, batch, duty);
+                        busy.push((start, end));
+                        clock = end;
+                    }
+                }
+                let half = busy.len() / 2;
+                let busy_time = busy[half..]
+                    .iter()
+                    .fold(Duration::ZERO, |acc, (s, e)| acc + (*e - *s));
+                let span = busy[busy.len() - 1].1.duration_since(busy[half].0);
+                let actual = busy_time.as_secs_f64() / span.as_secs_f64();
+                assert!(
+                    actual > duty + 0.05,
+                    "per-pass pause at duty {duty} with {passes} passes should exceed the target, got {actual:.3}"
+                );
+            }
+        }
+    }
 }
