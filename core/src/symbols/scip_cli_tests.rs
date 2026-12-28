@@ -1505,6 +1505,46 @@ fn resident_name_lookup_narrows_and_fails_loud() {
     );
 }
 
+/// The changed-file check a position query consults before trusting the
+/// stored position table: a file on the discovery diff says true, an
+/// untouched one false, and no rebuild-start baseline says None.
+#[test]
+#[serial_test::serial]
+fn file_changed_since_rebuild_reflects_the_discovery_diff() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, _add1) = sync_answer_fixture(now, &["src/edited.rs"]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let indexer = ScipCliIndexer::rust();
+    assert_eq!(
+        indexer.file_changed_since_rebuild(&db, Path::new("src/edited.rs")),
+        Some(true),
+        "the late edit is on the diff"
+    );
+    assert_eq!(
+        indexer.file_changed_since_rebuild(&db, Path::new("src/untouched.rs")),
+        Some(false),
+        "a file the diff never saw is unchanged"
+    );
+
+    // No baseline: the stored table is all there is.
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    let db = root.join("db");
+    populate_ambiguity_fixture(&db);
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+    assert_eq!(
+        indexer.file_changed_since_rebuild(&db, Path::new("src/lib.rs")),
+        None,
+        "no rebuild-start key means no baseline"
+    );
+}
+
 /// The resident's part is persisted per symbol and read back per value:
 /// `live` after a resident answered, `not_loaded` when only a background
 /// load was kicked off, `unavailable` when nothing resident can answer.

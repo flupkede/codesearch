@@ -1883,6 +1883,156 @@ async fn rust_name_miss_answers_from_a_loaded_resident() {
     );
 }
 
+/// A position query into a file the discovery diff says changed SKIPS
+/// the stored position table: its lines predate the edit, so the query
+/// answers from the resident for the symbol now on the line — or says
+/// it can't — never the stale stored entry.
+#[tokio::test]
+#[serial_test::serial]
+async fn rust_position_query_into_a_changed_file_skips_the_stored_table() {
+    let helper_root = tempfile::tempdir().unwrap();
+    let _guard = make_helper_available(&helper_root);
+    let (service, project) = build_service();
+    let root = project.path().to_path_buf();
+    let db = root.join(".codesearch.db");
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn fresh() {}\n").unwrap();
+    // Backdate Cargo.toml below the start slack so only lib.rs counts
+    // as changed — a fresh Cargo.toml would read as a moved crate graph
+    // and evict the resident.
+    {
+        use std::fs::FileTimes;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("Cargo.toml"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    // A stored position entry for the very line being queried — the
+    // answer must NOT come from it.
+    {
+        let env = crate::symbols::get_shared_scip_env(&db).expect("shared env");
+        // Create both named DBs first: each creation commits its own
+        // txn, so the puts below share ONE write txn.
+        let positions =
+            crate::lmdb_registry::create_named_db::<heed::types::Str, heed::types::Bytes>(
+                &env,
+                crate::constants::SCIP_POSITION_DB_NAME,
+            )
+            .unwrap();
+        let meta = crate::lmdb_registry::create_named_db::<heed::types::Str, heed::types::Str>(
+            &env,
+            crate::constants::SCIP_META_DB_NAME,
+        )
+        .unwrap();
+        let mut wtxn = env.write_txn().expect("wtxn");
+        let mut entry = vec![1u8];
+        entry.extend_from_slice(
+            &bincode::serde::encode_to_vec(
+                vec!["rust-analyzer cargo probe 0.1.0 stale().".to_string()],
+                bincode::config::legacy(),
+            )
+            .unwrap(),
+        );
+        positions.put(&mut wtxn, "src/lib.rs:12", &entry).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        meta.put(
+            &mut wtxn,
+            crate::constants::SCIP_RUST_REBUILD_START_KEY,
+            now.to_string().as_str(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    struct LineResident;
+    impl crate::symbols::resident::ClientLike for LineResident {
+        fn find_refs(&self, _: &str) -> anyhow::Result<crate::symbols::resident::ResidentRefs> {
+            unreachable!("keyed path not under test")
+        }
+        fn find_refs_at(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+            _: u32,
+        ) -> anyhow::Result<crate::symbols::resident::ResidentRefs> {
+            unreachable!("keyed path not under test")
+        }
+        fn update(
+            &self,
+            _: &[std::path::PathBuf],
+            _: &[std::path::PathBuf],
+        ) -> anyhow::Result<crate::symbols::resident::UpdateOutcome> {
+            Ok(crate::symbols::resident::UpdateOutcome::NotResident)
+        }
+        fn kill(&self) {}
+        fn refs_for_line(
+            &self,
+            _: &std::path::Path,
+            line: u32,
+        ) -> anyhow::Result<crate::symbols::resident::PositionLookup> {
+            Ok(crate::symbols::resident::PositionLookup::Live {
+                references: vec![crate::symbols::SymbolReference {
+                    file: std::path::PathBuf::from(format!("src/callers_{line}.rs")),
+                    start_line: 1,
+                    end_line: 1,
+                    kind: "call".to_string(),
+                }],
+                warnings: Vec::new(),
+            })
+        }
+    }
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL
+        .install_for_test(&root, std::sync::Arc::new(LineResident));
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            file: Some("src/lib.rs".to_string()),
+            line: Some(12),
+            language: Some("rust".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["references"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|r| r["file"].as_str().is_some_and(|f| f.contains("callers_12")))),
+        "the resident answered for the symbol now on the line, not the stale stored entry: {out}"
+    );
+    assert_eq!(v["resident"], "live", "the key-less path ran, got: {out}");
+
+    // No resident: the stored entry is skipped all the same — the loud
+    // failure, never the stale answer.
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            file: Some("src/lib.rs".to_string()),
+            line: Some(12),
+            language: Some("rust".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v.get("references").is_none(),
+        "the stale stored entry must not answer, got: {out}"
+    );
+    assert_eq!(v["class"], "failed", "a loud failure, got: {out}");
+}
+
 /// A POSITION query that misses the stored index answers a loud typed failure,
 /// never the empty-references shape: an agent copying (file, line) from a
 /// `find` result on a stale index read the silent empty answer as "zero

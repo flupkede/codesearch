@@ -715,10 +715,30 @@ impl CodesearchService {
                         language_for_resolve
                     )
                 })?;
-            let resolution = retain_owned_keys(
-                indexer,
-                indexer.resolve_query(&db_path_for_resolve, &query_for_resolve)?,
-            );
+            // A Rust position query into a file the discovery diff says
+            // changed skips the stored position table entirely: its
+            // lines predate the edit, so a hit would answer the symbol
+            // that USED to sit on the line. Forcing NotFound routes the
+            // query into the key-less resident path (or the loud
+            // failure), never the stale table.
+            let mut skip_stored_position = false;
+            if let crate::symbols::ImpactQuery::Position { file, .. } = &query_for_resolve {
+                if indexer.language() == crate::constants::LANG_RUST
+                    && indexer
+                        .file_changed_since_rebuild(&db_path_for_resolve, file)
+                        .unwrap_or(false)
+                {
+                    skip_stored_position = true;
+                }
+            }
+            let resolution = if skip_stored_position {
+                crate::symbols::KeyMatch::NotFound
+            } else {
+                retain_owned_keys(
+                    indexer,
+                    indexer.resolve_query(&db_path_for_resolve, &query_for_resolve)?,
+                )
+            };
             let mut index_warnings = indexer.index_warnings(&db_path_for_resolve);
             // A rebuild waiting out a restore (issue #225) refreshes nothing:
             // every answer from this index comes from the previous one and

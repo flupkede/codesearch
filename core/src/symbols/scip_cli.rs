@@ -1321,6 +1321,33 @@ impl SymbolIndexer for ScipCliIndexer {
         }
     }
 
+    fn file_changed_since_rebuild(&self, db_path: &Path, file: &Path) -> Option<bool> {
+        if self.lang != Lang::Rust {
+            return None;
+        }
+        let repo_root = db_path.parent().unwrap_or(db_path).to_path_buf();
+        match super::rust_lsp::sync_plan(&repo_root, db_path) {
+            // No baseline: the stored position table is all there is.
+            super::rust_lsp::SyncPlan::NoStart => None,
+            // The crate graph moved: every file's stored positions are
+            // suspect.
+            super::rust_lsp::SyncPlan::WorkspaceInputsChanged => Some(true),
+            super::rust_lsp::SyncPlan::Sync(changes) => {
+                let key = super::rust_lsp::synced_file_key(&repo_root, file);
+                Some(
+                    changes
+                        .changed
+                        .iter()
+                        .any(|p| super::rust_lsp::synced_file_key(&repo_root, p) == key)
+                        || changes
+                            .deleted
+                            .iter()
+                            .any(|p| super::rust_lsp::synced_file_key(&repo_root, p) == key),
+                )
+            }
+        }
+    }
+
     fn index_age(&self, db_path: &Path) -> u64 {
         let env = match self.open_scip_env(db_path) {
             Ok(e) => e,

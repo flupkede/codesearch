@@ -670,6 +670,16 @@ pub trait SymbolIndexer: Send + Sync {
         Ok(None)
     }
 
+    /// Did `file` change since the batch rebuild's start (Rust only)?
+    /// `Some(true)` = on the discovery diff's changed/deleted list (or
+    /// the workspace inputs moved) — the stored position table's lines
+    /// cannot be trusted for this file. `Some(false)` = unchanged.
+    /// `None` = no baseline (pre-#384 index) or not applicable: the
+    /// stored table is all there is.
+    fn file_changed_since_rebuild(&self, _db_path: &Path, _file: &Path) -> Option<bool> {
+        None
+    }
+
     /// How old is the current symbol index (seconds since last rebuild)?
     fn index_age(&self, db_path: &Path) -> u64;
 
