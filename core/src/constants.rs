@@ -1068,6 +1068,13 @@ pub const SCIP_RESIDENT_STATE_DB_NAME: &str = "scip_resident_state";
 /// Resident rust-analyzer answered live — the answer merged the current
 /// working tree, so `index_stale` alone does not require a refresh.
 pub const RESIDENT_STATE_LIVE: &str = "live";
+/// workspace/symbol search kind for the resident rust-analyzer: the
+/// default `only_types` hides plain functions added after the rebuild.
+pub const SCIP_RUST_WS_SYMBOL_KIND: &str = "all_symbols";
+/// workspace/symbol result limit for the resident rust-analyzer — the
+/// protocol default (128) is low for a workspace-wide name query.
+pub const DEFAULT_SCIP_RUST_WS_SYMBOL_LIMIT: u64 = 512;
+
 /// No resident was loaded when the query ran; a background load was
 /// kicked off and later queries get live answers.
 pub const RESIDENT_STATE_NOT_LOADED: &str = "not_loaded";

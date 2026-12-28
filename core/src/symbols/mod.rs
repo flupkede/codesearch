@@ -657,6 +657,19 @@ pub trait SymbolIndexer: Send + Sync {
         Ok(None)
     }
 
+    /// Key-less name path (Rust resident only): `workspace/symbol` hits
+    /// for a name the batch index never saw, narrowed to exact matches.
+    /// `Ok(None)` = no resident part (not Rust, layer off, nothing
+    /// loaded, or a not-current view); `Some(hits)` = the narrowed list
+    /// (possibly empty — the resident knows no such name either).
+    fn resident_name_lookup(
+        &self,
+        _db_path: &Path,
+        _name: &str,
+    ) -> Result<Option<Vec<resident::WsSymbolHit>>> {
+        Ok(None)
+    }
+
     /// How old is the current symbol index (seconds since last rebuild)?
     fn index_age(&self, db_path: &Path) -> u64;
 

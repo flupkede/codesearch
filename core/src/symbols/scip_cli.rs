@@ -1292,6 +1292,35 @@ impl SymbolIndexer for ScipCliIndexer {
         }
     }
 
+    fn resident_name_lookup(
+        &self,
+        db_path: &Path,
+        name: &str,
+    ) -> Result<Option<Vec<super::resident::WsSymbolHit>>> {
+        if self.lang != Lang::Rust || !super::rust_lsp::rust_resident_enabled() {
+            return Ok(None);
+        }
+        let repo_root = db_path.parent().unwrap_or(db_path).to_path_buf();
+        // Same freshness gate as both other resident paths.
+        if matches!(
+            self.pre_query_sync(db_path, &repo_root),
+            PreQuerySync::NotCurrent(_)
+        ) {
+            return Ok(None);
+        }
+        match super::rust_lsp::RUST_WORKSPACE_POOL
+            .query_if_resident(&repo_root, |client| client.workspace_symbols(name))
+        {
+            Ok(Some(hits)) => Ok(Some(narrow_ws_hits(hits, name))),
+            // The resident query itself failed (transport): a loud error,
+            // never a silent None that would read as "no such symbol".
+            Err(e) => Err(anyhow::anyhow!(
+                "resident workspace/symbol lookup for '{name}' failed: {e:#}"
+            )),
+            Ok(None) => Ok(None),
+        }
+    }
+
     fn index_age(&self, db_path: &Path) -> u64 {
         let env = match self.open_scip_env(db_path) {
             Ok(e) => e,
@@ -1470,6 +1499,33 @@ fn relocate_anchor(
             }
         }
     }
+}
+
+/// Narrow fuzzy `workspace/symbol` hits to exact matches: the query's
+/// last `.`-segment is the name, a leading segment is the container
+/// (`Type.method`); a hit matches when its own last segment equals the
+/// name and, when the query names a container, the hit sits inside it.
+/// Duplicate (name, file, line) entries collapse. Pure so the rule is
+/// unit-testable.
+fn narrow_ws_hits(
+    hits: Vec<super::resident::WsSymbolHit>,
+    query: &str,
+) -> Vec<super::resident::WsSymbolHit> {
+    let (container, name) = match query.rsplit_once('.') {
+        Some((c, n)) if !c.is_empty() && !n.is_empty() => (Some(c), n),
+        _ => (None, query),
+    };
+    let mut seen = std::collections::HashSet::new();
+    hits.into_iter()
+        .filter(|hit| {
+            let (hit_container, hit_name) = match hit.name.rsplit_once('.') {
+                Some((c, n)) => (Some(c), n),
+                None => (None, hit.name.as_str()),
+            };
+            hit_name == name && container.map(|c| hit_container == Some(c)).unwrap_or(true)
+        })
+        .filter(|hit| seen.insert((hit.name.clone(), hit.file.clone(), hit.line)))
+        .collect()
 }
 
 /// Stored refs from files the pre-query sync forwarded to the resident:

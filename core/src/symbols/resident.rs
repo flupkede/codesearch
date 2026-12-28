@@ -76,6 +76,16 @@ pub enum PositionLookup {
     Busy,
 }
 
+/// One `workspace/symbol` hit for a name the batch index does not know:
+/// display name, repo-relative file, 1-based line. Container narrowing
+/// (splitting `Type.method`) happens in the pure filter, not here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsSymbolHit {
+    pub name: String,
+    pub file: PathBuf,
+    pub line: u32,
+}
+
 /// Behaviour seam so the pool can be unit-tested without real processes.
 pub(crate) trait ClientLike: Send + Sync {
     fn find_refs(&self, symbol: &str) -> Result<ResidentRefs>;
@@ -104,6 +114,12 @@ pub(crate) trait ClientLike: Send + Sync {
     fn refs_for_line(&self, _file: &Path, _line: u32) -> Result<PositionLookup> {
         let _ = (_file, _line);
         bail!("this resident client cannot answer key-less position queries")
+    }
+    /// `workspace/symbol` hits for a name query — the key-less name path
+    /// when the batch index never saw the symbol. Default: unsupported.
+    fn workspace_symbols(&self, _query: &str) -> Result<Vec<WsSymbolHit>> {
+        let _ = _query;
+        bail!("this resident client cannot answer workspace symbol queries")
     }
     /// Kill the helper process. Must be idempotent and return only once the
     /// process has exited, also when another thread's kill is in progress.

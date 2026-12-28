@@ -1022,6 +1022,9 @@ struct FakeResident {
     /// The key-less position path's canned answer; unset → the call
     /// errors (no test reaches it by accident).
     line_answer: Option<crate::symbols::resident::PositionLookup>,
+    /// The key-less name path's canned answer; unset → the call
+    /// errors (no test reaches it by accident).
+    ws_hits: Option<Vec<crate::symbols::resident::WsSymbolHit>>,
 }
 
 impl FakeResident {
@@ -1032,6 +1035,7 @@ impl FakeResident {
             answer,
             doc_symbols: Vec::new(),
             line_answer: None,
+            ws_hits: None,
         })
     }
 }
@@ -1061,6 +1065,15 @@ impl crate::symbols::resident::ClientLike for FakeResident {
         self.line_answer
             .clone()
             .ok_or_else(|| anyhow::anyhow!("fake has no key-less line answer configured"))
+    }
+
+    fn workspace_symbols(
+        &self,
+        _query: &str,
+    ) -> Result<Vec<crate::symbols::resident::WsSymbolHit>> {
+        self.ws_hits
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("fake has no workspace symbol answer configured"))
     }
 
     fn update(&self, changed: &[PathBuf], deleted: &[PathBuf]) -> Result<UpdateOutcome> {
@@ -1382,6 +1395,114 @@ fn resident_position_lookup_maps_live_busy_and_absent() {
         .resident_position_lookup(&db, Path::new("src/lib.rs"), 43)
         .expect("lookup runs");
     assert!(lookup.is_none(), "no resident maps to None: {lookup:?}");
+}
+
+/// The workspace/symbol narrowing rule: only exact name matches survive,
+/// `Type.method` splits into container and name, duplicates collapse.
+#[test]
+fn narrow_ws_hits_keeps_exact_matches_and_splits_containers() {
+    use crate::symbols::resident::WsSymbolHit;
+    let hit = |name: &str, file: &str, line: u32| WsSymbolHit {
+        name: name.to_string(),
+        file: PathBuf::from(file),
+        line,
+    };
+    let hits = vec![
+        hit("add", "src/lib.rs", 10),
+        hit("Calculator.add", "src/calc.rs", 30),
+        hit("addition", "src/other.rs", 5),
+        hit("Sub.add", "src/sub.rs", 8),
+        hit("add", "src/lib.rs", 10),
+    ];
+    let narrowed = super::narrow_ws_hits(hits, "add");
+    assert_eq!(
+        narrowed,
+        vec![
+            hit("add", "src/lib.rs", 10),
+            hit("Calculator.add", "src/calc.rs", 30),
+            hit("Sub.add", "src/sub.rs", 8),
+        ],
+        "exact method-name matches survive (Type.method splits), fuzzy ones and duplicates drop"
+    );
+    let narrowed = super::narrow_ws_hits(
+        vec![
+            hit("Calculator.add", "src/calc.rs", 30),
+            hit("Sub.add", "src/sub.rs", 8),
+        ],
+        "Calculator.add",
+    );
+    assert_eq!(
+        narrowed,
+        vec![hit("Calculator.add", "src/calc.rs", 30)],
+        "a container in the query narrows to that container"
+    );
+}
+
+/// The key-less name path: a loaded resident's workspace/symbol answer
+/// is narrowed and returned; no resident maps to None; a transport
+/// error is loud, never a silent None.
+#[test]
+#[serial_test::serial]
+fn resident_name_lookup_narrows_and_fails_loud() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_dir, db, _add1) = sync_answer_fixture(now, &[]);
+    let root = db.parent().unwrap().to_path_buf();
+    crate::symbols::rust_lsp::clear_tree_scan(&root);
+
+    let mut fake = FakeResident::new(Vec::new());
+    std::sync::Arc::get_mut(&mut fake).unwrap().ws_hits = Some(vec![
+        crate::symbols::resident::WsSymbolHit {
+            name: "add".to_string(),
+            file: PathBuf::from("src/lib.rs"),
+            line: 10,
+        },
+        crate::symbols::resident::WsSymbolHit {
+            name: "add".to_string(),
+            file: PathBuf::from("src/lib.rs"),
+            line: 10,
+        },
+        crate::symbols::resident::WsSymbolHit {
+            name: "addition".to_string(),
+            file: PathBuf::from("src/other.rs"),
+            line: 5,
+        },
+    ]);
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    let hits = ScipCliIndexer::rust()
+        .resident_name_lookup(&db, "add")
+        .expect("lookup runs")
+        .expect("a resident answered");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    assert_eq!(
+        hits,
+        vec![crate::symbols::resident::WsSymbolHit {
+            name: "add".to_string(),
+            file: PathBuf::from("src/lib.rs"),
+            line: 10,
+        }],
+        "narrowed to the single exact hit, duplicate collapsed: {hits:?}"
+    );
+
+    // No resident → None.
+    let none = ScipCliIndexer::rust()
+        .resident_name_lookup(&db, "add")
+        .expect("lookup runs");
+    assert!(none.is_none(), "no resident maps to None: {none:?}");
+
+    // Transport failure → loud Err, never None.
+    let mut fake = FakeResident::new(Vec::new());
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, fake);
+    let err = ScipCliIndexer::rust()
+        .resident_name_lookup(&db, "add")
+        .expect_err("an unconfigured fake fails loudly");
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    assert!(
+        err.to_string().contains("workspace/symbol"),
+        "the error names the failed call: {err:#}"
+    );
 }
 
 /// The resident's part is persisted per symbol and read back per value:

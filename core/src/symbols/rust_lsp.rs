@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 
 use super::resident::{
     ClientLike, DocSymbol, PositionLookup, ResidentRefs, SpawnFn, UpdateOutcome, WorkspacePool,
+    WsSymbolHit,
 };
 use crate::constants::env_resolved;
 use crate::lmdb_registry::open_named_db;
@@ -235,6 +236,14 @@ impl RustAnalyzerClient {
                         "hierarchicalDocumentSymbolSupport": true
                     } }
                 },
+                // workspace/symbol defaults to only_types and a 128-entry
+                // limit — a plain function added after the rebuild would
+                // not be listed. all_symbols + a higher limit cover the
+                // key-less name path.
+                "initializationOptions": { "workspace": { "symbol": { "search": {
+                    "kind": crate::constants::SCIP_RUST_WS_SYMBOL_KIND,
+                    "limit": crate::constants::DEFAULT_SCIP_RUST_WS_SYMBOL_LIMIT
+                } } } },
             }),
             Duration::from_secs(crate::constants::SCIP_RESIDENT_INIT_TIMEOUT_SECS),
         )?;
@@ -373,6 +382,45 @@ impl ClientLike for RustAnalyzerClient {
             flatten_doc_symbol(&sym, &mut Vec::new(), &mut out);
         }
         Ok(out)
+    }
+
+    /// `workspace/symbol` hits, already narrowed to exact matches: the
+    /// server's answer is fuzzy, so the caller's pure filter decides what
+    /// counts. Lines convert to the 1-based convention every answer
+    /// shape in this pipeline uses.
+    fn workspace_symbols(&self, query: &str) -> Result<Vec<WsSymbolHit>> {
+        let result = self.request(
+            "workspace/symbol",
+            json!({ "query": query }),
+            Duration::from_secs(crate::constants::SCIP_RESIDENT_REQUEST_TIMEOUT_SECS),
+        )?;
+        let mut hits = Vec::new();
+        for sym in result.as_array().cloned().unwrap_or_default() {
+            let Some(name) = sym.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(file) = sym
+                .pointer("/location/uri")
+                .and_then(Value::as_str)
+                .and_then(|uri| uri_to_path(uri).ok())
+            else {
+                continue;
+            };
+            let Some(line) = sym
+                .pointer("/location/range/start/line")
+                .and_then(Value::as_u64)
+            else {
+                continue;
+            };
+            // Workspace-relative, the same shape a stored ref carries.
+            let rel = file.strip_prefix(&self.workspace).unwrap_or(&file);
+            hits.push(WsSymbolHit {
+                name: name.to_string(),
+                file: rel.to_path_buf(),
+                line: line as u32 + 1,
+            });
+        }
+        Ok(hits)
     }
 
     /// Key-less position path: references for whatever symbol sits at

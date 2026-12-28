@@ -1753,6 +1753,136 @@ async fn rust_position_miss_answers_from_a_loaded_resident() {
     );
 }
 
+/// A NAME query the batch index does not know answers from a loaded
+/// resident: one exact workspace/symbol hit resolves live through its
+/// position; several hits list as candidates with file and line —
+/// never a silent pick.
+#[tokio::test]
+#[serial_test::serial]
+async fn rust_name_miss_answers_from_a_loaded_resident() {
+    let helper_root = tempfile::tempdir().unwrap();
+    let _guard = make_helper_available(&helper_root);
+    let (service, project) = build_service();
+    std::fs::write(project.path().join("Cargo.toml"), "[package]\n").unwrap();
+    let root = project.path().to_path_buf();
+
+    struct NameResident {
+        hits: Vec<crate::symbols::resident::WsSymbolHit>,
+    }
+    impl crate::symbols::resident::ClientLike for NameResident {
+        fn find_refs(&self, _: &str) -> anyhow::Result<crate::symbols::resident::ResidentRefs> {
+            unreachable!("keyed path not under test")
+        }
+        fn find_refs_at(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+            _: u32,
+        ) -> anyhow::Result<crate::symbols::resident::ResidentRefs> {
+            unreachable!("keyed path not under test")
+        }
+        fn update(
+            &self,
+            _: &[std::path::PathBuf],
+            _: &[std::path::PathBuf],
+        ) -> anyhow::Result<crate::symbols::resident::UpdateOutcome> {
+            Ok(crate::symbols::resident::UpdateOutcome::NotResident)
+        }
+        fn kill(&self) {}
+        fn refs_for_line(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+        ) -> anyhow::Result<crate::symbols::resident::PositionLookup> {
+            Ok(crate::symbols::resident::PositionLookup::Live {
+                references: vec![crate::symbols::SymbolReference {
+                    file: std::path::PathBuf::from("src/lib.rs"),
+                    start_line: 12,
+                    end_line: 12,
+                    kind: "call".to_string(),
+                }],
+                warnings: Vec::new(),
+            })
+        }
+        fn workspace_symbols(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Vec<crate::symbols::resident::WsSymbolHit>> {
+            Ok(self.hits.clone())
+        }
+    }
+    let one = std::sync::Arc::new(NameResident {
+        hits: vec![crate::symbols::resident::WsSymbolHit {
+            name: "fresh_fn".to_string(),
+            file: std::path::PathBuf::from("src/lib.rs"),
+            line: 12,
+        }],
+    });
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, one);
+
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            symbol_name: Some("fresh_fn".to_string()),
+            language: Some("rust".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["references"].as_array().is_some_and(|a| !a.is_empty()),
+        "one exact hit answers live, got: {out}"
+    );
+    assert_eq!(v["resident"], "live", "the resident's part is stated");
+    assert!(
+        v.get("resolved_symbol").is_none(),
+        "a key-less answer carries no canonical key, got: {out}"
+    );
+
+    // Several exact hits: candidates with file and line, never a pick.
+    let (service, project) = build_service();
+    std::fs::write(project.path().join("Cargo.toml"), "[package]\n").unwrap();
+    let root = project.path().to_path_buf();
+    let many = std::sync::Arc::new(NameResident {
+        hits: vec![
+            crate::symbols::resident::WsSymbolHit {
+                name: "fresh_fn".to_string(),
+                file: std::path::PathBuf::from("src/a.rs"),
+                line: 3,
+            },
+            crate::symbols::resident::WsSymbolHit {
+                name: "fresh_fn".to_string(),
+                file: std::path::PathBuf::from("src/b.rs"),
+                line: 9,
+            },
+        ],
+    });
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.install_for_test(&root, many);
+    let out = tool_text(
+        &service,
+        FindImpactRequest {
+            symbol_name: Some("fresh_fn".to_string()),
+            language: Some("rust".to_string()),
+            ..find_impact_request()
+        },
+    )
+    .await;
+    crate::symbols::rust_lsp::RUST_WORKSPACE_POOL.evict(&root);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ambiguous"], true, "several hits list, got: {out}");
+    let candidates = v["candidates"].as_array().expect("candidates listed");
+    assert_eq!(candidates.len(), 2, "both hits listed, got: {out}");
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.as_str().is_some_and(|c| c.contains("src/a.rs:3"))),
+        "candidates carry file and line, got: {out}"
+    );
+}
+
 /// A POSITION query that misses the stored index answers a loud typed failure,
 /// never the empty-references shape: an agent copying (file, line) from a
 /// `find` result on a stale index read the silent empty answer as "zero
