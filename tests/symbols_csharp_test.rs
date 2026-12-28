@@ -477,3 +477,156 @@ fn test_csharp_pipeline_smallsolution_roundtrip() {
         "Expected 1 definition at Calculator.cs:8"
     );
 }
+
+// ── Gated restore flow (fake dotnet, Unix-only) ──────────────────────
+
+/// Item 41 (todo #377): a gated run whose per-project fallback leaves a
+/// restore still running exits 75 and writes the per-solution restore
+/// record from its completed attempts; the next run resumes fallback-only
+/// — the solution restore and the settled project are not re-run.
+///
+/// The fake `dotnet` is a shell script (the helper spawns `dotnet` via
+/// execvp, which on Windows resolves only `dotnet.exe`), so the test runs
+/// on Unix only — CI's csharp-integration job is ubuntu. Hermetic TEMP
+/// (tests/common) keeps the marker + record files inside test-scratch.
+#[test]
+#[cfg_attr(any(not(unix), not(feature = "csharp_helper_integration")), ignore)]
+fn gated_timeout_records_attempts_and_the_next_run_resumes_fallback_only() {
+    use std::process::Command;
+
+    let helper = locate_scip_helper().expect(
+        "scip-csharp helper not found. Set CODESEARCH_SCIP_CSHARP env var \
+         or build the helper via `dotnet publish`.",
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let sln = root.join("Acme.sln");
+    let alpha = root.join("src/Alpha/Alpha.csproj");
+    let beta = root.join("src/Beta/Beta.csproj");
+    std::fs::create_dir_all(alpha.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(beta.parent().unwrap()).unwrap();
+    std::fs::write(&alpha, "<Project Sdk=\"Microsoft.NET.Sdk\" />").unwrap();
+    std::fs::write(&beta, "<Project Sdk=\"Microsoft.NET.Sdk\" />").unwrap();
+    let project_type_guid = "8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942";
+    let alpha_guid = "11111111-1111-1111-1111-111111111111";
+    let beta_guid = "22222222-2222-2222-2222-222222222222";
+    std::fs::write(
+        &sln,
+        format!(
+            "Microsoft Visual Studio Solution File, Format Version 12.00\n\
+             Project(\"{{{project_type_guid}}}\") = \"Alpha\", \"src\\Alpha\\Alpha.csproj\", \"{{{alpha_guid}}}\"\n\
+             EndProject\n\
+             Project(\"{{{project_type_guid}}}\") = \"Beta\", \"src\\Beta\\Beta.csproj\", \"{{{beta_guid}}}\"\n\
+             EndProject\n\
+             Global\n\
+             \tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n\
+             \t\tDebug|Any CPU = Debug|Any CPU\n\
+             \tEndGlobalSection\n\
+             \tGlobalSection(ProjectConfigurationPlatforms) = preSolution\n\
+             \t\t{{{alpha_guid}}}.Debug|Any CPU.ActiveCfg = Debug|Any CPU\n\
+             \t\t{{{beta_guid}}}.Debug|Any CPU.ActiveCfg = Debug|Any CPU\n\
+             \tEndGlobalSection\n\
+             EndGlobal\n"
+        ),
+    )
+    .unwrap();
+
+    // Fake `dotnet`: the SDK list is deterministic; the solution and Alpha
+    // restores fail fast (NU1301, dead feed); Beta's restore outlives the
+    // 2 s budget so the gated run hits the pending arm. Every invocation
+    // is logged so the test can prove what ran.
+    let bin = root.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.join("dotnet-calls.log");
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(
+        bin.join("dotnet"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> \"{log}\"\n\
+             case \"$*\" in\n\
+             \t*--list-sdks*) echo \"10.0.405 /usr/share/dotnet/sdk\"; exit 0 ;;\n\
+             \t*Acme.sln*) echo \"  NU1301: Unable to load the service index for source http://127.0.0.1:1/v3/index.json.\"; exit 1 ;;\n\
+             \t*Alpha.csproj*) echo \"  NU1301: Unable to load the service index for source http://127.0.0.1:1/v3/index.json.\"; exit 1 ;;\n\
+             \t*Beta.csproj*) sleep 6; exit 1 ;;\n\
+             esac\n\
+             exit 0\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(bin.join("dotnet"))
+        .status()
+        .expect("chmod +x on the fake dotnet");
+
+    let run_helper = |label: &str| {
+        let out = Command::new(&helper)
+            .arg("index")
+            .arg("--solution")
+            .arg(&sln)
+            .arg("--output")
+            .arg(root.join(format!("out-{label}.json")))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("CODESEARCH_RESTORE_TIMEOUT_SECS", "2")
+            .output()
+            .expect("failed to spawn scip-csharp");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Run 1: the solution restore fails fast, Alpha's fallback restore
+    // fails fast (a completed attempt), Beta's outlives the budget → gated
+    // exit 75 with the record written from the completed attempts.
+    let (code, stderr) = run_helper("1");
+    assert_eq!(
+        code,
+        Some(75),
+        "run 1 must exit RestorePending, stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("per-project restore"),
+        "run 1 must name the still-running project restore, stderr:\n{stderr}"
+    );
+
+    // Beta's fake restore (sleep 6) must be dead before run 2, or the
+    // pending marker is still live and run 2 refuses at the gate.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+
+    // Run 2: the record settles Alpha and the solution-level steps are not
+    // repeated — only Beta's fallback restore runs (and pends again).
+    let (code, stderr) = run_helper("2");
+    assert_eq!(
+        code,
+        Some(75),
+        "run 2 must exit RestorePending again, stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("a valid restore record exists"),
+        "run 2 must resume from the record, stderr:\n{stderr}"
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let count = |needle: &str| calls.lines().filter(|line| line.contains(needle)).count();
+    assert_eq!(
+        count("Acme.sln"),
+        1,
+        "the solution restore must not repeat, calls:\n{calls}"
+    );
+    assert_eq!(
+        count("Alpha.csproj"),
+        1,
+        "the settled project must not be re-attempted, calls:\n{calls}"
+    );
+    assert_eq!(
+        count("Beta.csproj"),
+        2,
+        "only Beta's fallback restore retries, calls:\n{calls}"
+    );
+}

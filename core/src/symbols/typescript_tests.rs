@@ -267,6 +267,30 @@ fn write_failing_helper(dir: &Path) -> PathBuf {
     path
 }
 
+/// A fake `scip-typescript` that succeeds: writes the `--output` file
+/// (empty — parses as a valid default index) and exits 0. The adopt
+/// path's deferred writes land only after such a success.
+fn write_succeeding_helper(dir: &Path) -> PathBuf {
+    let (path, script) = if cfg!(windows) {
+        (
+            dir.join("fake-scip-typescript.cmd"),
+            "@echo off\r\ntype nul > \"%~3\"\r\nexit /b 0\r\n".to_string(),
+        )
+    } else {
+        (
+            dir.join("fake-scip-typescript"),
+            "#!/bin/sh\n: > \"$3\"\nexit 0\n".to_string(),
+        )
+    };
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
 #[test]
 #[serial_test::serial]
 fn rebuild_persists_the_nonzero_exit_warning_into_the_meta_table() {
@@ -481,6 +505,506 @@ fn install_failure_degrades_to_stale_but_usable() {
     assert!(
         !repo.join("node_modules").exists(),
         "a failed install must not leave node_modules behind"
+    );
+}
+
+/// A failing bun that counts its own invocations (append-per-run into the
+/// repo) — the seam for the skip/retry/adopt matrix: the line count IS the
+/// "did the package manager start" oracle.
+fn write_counting_failing_bun(dir: &Path) {
+    let (name, script) = if cfg!(windows) {
+        (
+            "bun.cmd",
+            "@echo off\r\necho run >> install-ran.txt\r\nexit /b 1\r\n".to_string(),
+        )
+    } else {
+        (
+            "bun",
+            "#!/bin/sh\necho run >> install-ran.txt\nexit 1\n".to_string(),
+        )
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A bun that hangs past any 1 s budget (ping ≈ 1 s per count) — the
+/// install-timeout fixture. Never creates node_modules.
+fn write_hanging_bun(dir: &Path) {
+    let (name, script) = if cfg!(windows) {
+        (
+            "bun.cmd",
+            "@echo off\r\nping -n 10 127.0.0.1 > nul\r\nexit /b 1\r\n".to_string(),
+        )
+    } else {
+        ("bun", "#!/bin/sh\nsleep 9\nexit 1\n".to_string())
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A helper that hangs past any 1 s budget and never writes the --output
+/// file — the index-timeout fixture: the rebuild must bail, not block.
+fn write_hanging_helper(dir: &Path) -> PathBuf {
+    let (path, script) = if cfg!(windows) {
+        (
+            dir.join("fake-scip-typescript.cmd"),
+            "@echo off\r\nping -n 10 127.0.0.1 > nul\r\nexit /b 3\r\n".to_string(),
+        )
+    } else {
+        (
+            dir.join("fake-scip-typescript"),
+            "#!/bin/sh\nsleep 9\nexit 3\n".to_string(),
+        )
+    };
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+/// Pin an mtime to `secs_ago` — the gate compares unix SECONDS, so a
+/// same-second rewrite would read as unchanged; stamping makes the matrix
+/// deterministic.
+fn set_mtime_secs_ago(path: &Path, secs_ago: u64) {
+    use std::fs::FileTimes;
+    let f = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+    f.set_times(FileTimes::new().set_modified(past)).unwrap();
+}
+
+fn bun_invocations(repo: &Path) -> usize {
+    std::fs::read_to_string(repo.join("install-ran.txt"))
+        .map(|s| s.lines().filter(|l| !l.is_empty()).count())
+        .unwrap_or(0)
+}
+
+/// Item 36: an install that overruns the shared budget is killed (whole
+/// tree reaped via the Job Object) and degrades — never an eternal rebuild.
+#[test]
+#[serial_test::serial]
+fn install_that_overruns_the_budget_is_killed_and_degrades() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_hanging_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _guard = crate::testing::EnvRestore::set(&[
+        ("PATH", path_override.as_str()),
+        (crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV, "1"),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let start = std::time::Instant::now();
+    let summary = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("an install timeout must degrade, not fail the rebuild");
+    assert!(
+        start.elapsed().as_secs() < 8,
+        "killed at the 1 s budget, not waited out"
+    );
+    assert!(
+        summary
+            .index_warnings
+            .iter()
+            .any(|w| w.contains("timed out")),
+        "the timeout must travel as an index warning: {:?}",
+        summary.index_warnings
+    );
+    assert_eq!(indexer.read_install_state(&db).as_deref(), Some("failed"));
+    assert!(
+        indexer.read_install_failed(&db).is_some(),
+        "the failed install must be remembered for the next gate decision"
+    );
+}
+
+/// Item 36: a hung scip-typescript index run is killed at the budget and
+/// the rebuild bails — no index is written from a partial run.
+#[test]
+#[serial_test::serial]
+fn index_helper_that_overruns_the_budget_is_killed_and_bails() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let helper = write_hanging_helper(&helper_bin);
+    let _guard = crate::testing::EnvRestore::set(&[
+        (crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV, "1"),
+        (
+            SCIP_TYPESCRIPT_HELPER_ENV,
+            helper.to_string_lossy().as_ref(),
+        ),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let start = std::time::Instant::now();
+    let err = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect_err("a helper timeout must fail the rebuild");
+    assert!(
+        start.elapsed().as_secs() < 8,
+        "killed at the 1 s budget, not waited out"
+    );
+    assert!(
+        format!("{err:#}").contains("timed out"),
+        "the failure must name the timeout: {err:#}"
+    );
+    assert!(
+        indexer
+            .lookup_warnings(&db, "scip-typescript npm mypkg 1.0.0 `src/x.ts`/f().")
+            .iter()
+            .any(|w| w.contains("timed out")),
+        "the timeout must land on the durable index-warnings channel: later \
+         answers from the old index must say why it is stale"
+    );
+}
+
+/// Item 36 matrix — skip: a second rebuild with unchanged inputs (same
+/// lockfile, no node_modules since the failure) does NOT start the package
+/// manager again.
+#[test]
+#[serial_test::serial]
+fn second_rebuild_skips_the_package_manager_after_a_recorded_failure() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_counting_failing_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _guard = crate::testing::EnvRestore::set(&[
+        ("PATH", path_override.as_str()),
+        (SCIP_TYPESCRIPT_HELPER_ENV, {
+            let helper_bin = dir.path().join("helper-bin2");
+            std::fs::create_dir(&helper_bin).unwrap();
+            write_failing_helper(&helper_bin).to_string_lossy().as_ref()
+        }),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let first = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the first failure degrades");
+    assert!(first
+        .index_warnings
+        .iter()
+        .any(|w| w.contains("dependency install failed")));
+    assert_eq!(bun_invocations(&repo), 1, "the package manager ran once");
+
+    let second = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the skip degrades the same way");
+    assert_eq!(
+        bun_invocations(&repo),
+        1,
+        "the second rebuild must not start the package manager"
+    );
+    assert!(
+        second
+            .index_warnings
+            .iter()
+            .any(|w| w.contains("dependency install skipped")),
+        "the skip must be visible as a warning: {:?}",
+        second.index_warnings
+    );
+    assert!(
+        second
+            .index_warnings
+            .iter()
+            .any(|w| w.contains("dependency install failed")),
+        "the skip must replay the recorded failure reason, not erase it: {:?}",
+        second.index_warnings
+    );
+    assert!(
+        indexer.read_install_failed(&db).is_some(),
+        "the record stands"
+    );
+}
+
+/// Item 36 matrix — retry: a changed lockfile is a changed problem, so the
+/// install runs again despite the remembered failure.
+#[test]
+#[serial_test::serial]
+fn a_changed_lockfile_retries_the_install() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+    set_mtime_secs_ago(&repo.join("bun.lock"), 100);
+
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_counting_failing_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let _guard = crate::testing::EnvRestore::set(&[
+        ("PATH", path_override.as_str()),
+        (
+            SCIP_TYPESCRIPT_HELPER_ENV,
+            write_failing_helper(&helper_bin).to_string_lossy().as_ref(),
+        ),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let _first = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the first failure degrades");
+    assert_eq!(bun_invocations(&repo), 1);
+
+    // The lockfile changed since the recorded failure → retry.
+    std::fs::write(repo.join("bun.lock"), "changed").unwrap();
+    set_mtime_secs_ago(&repo.join("bun.lock"), 50);
+    let _second = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the retry degrades the same way");
+    assert_eq!(
+        bun_invocations(&repo),
+        2,
+        "a changed lockfile must restart the package manager"
+    );
+}
+
+/// Item 36 matrix — adopt: node_modules newer than at the recorded failure
+/// is a manual install and is never overwritten. The adopt writes (marker,
+/// state, record clear) are DEFERRED until the helper run produced a usable
+/// index — here the helper HANGS and is killed at the budget, so the
+/// rebuild bails and the failure record must stand: a rebuild that stamped
+/// the marker anyway would let the next rebuild reinstall over the manual
+/// install.
+#[test]
+#[serial_test::serial]
+fn a_manual_install_survives_a_failing_helper_run() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_counting_failing_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let succeeding_helper = write_succeeding_helper(&helper_bin);
+    let _guard = crate::testing::EnvRestore::set(&[
+        ("PATH", path_override.as_str()),
+        (crate::constants::SCIP_CLI_HELPER_TIMEOUT_SECS_ENV, "1"),
+        (
+            SCIP_TYPESCRIPT_HELPER_ENV,
+            succeeding_helper.to_string_lossy().as_ref(),
+        ),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let _first = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the first failure degrades");
+    assert_eq!(bun_invocations(&repo), 1);
+    assert!(!repo.join("node_modules").exists());
+
+    // A manual install lands after the failure (node_modules was absent
+    // when the failure was recorded); the helper run then hangs and is
+    // killed at the budget — the rebuild bails.
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    let hanging_helper = write_hanging_helper(&helper_bin);
+    let _guard2 = crate::testing::EnvRestore::set(&[(
+        SCIP_TYPESCRIPT_HELPER_ENV,
+        hanging_helper.to_string_lossy().as_ref(),
+    )]);
+    let err = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect_err("a helper killed at the budget must bail the rebuild");
+    assert!(
+        format!("{err:#}").contains("timed out"),
+        "the failure must name the timeout: {err:#}"
+    );
+    assert_eq!(
+        bun_invocations(&repo),
+        1,
+        "the manual install must never be overwritten by a package-manager run"
+    );
+    assert!(
+        !repo
+            .join("node_modules")
+            .join(".codesearch-install")
+            .is_file(),
+        "the marker must not be stamped while the helper run failed"
+    );
+    assert_eq!(indexer.read_install_state(&db).as_deref(), Some("failed"));
+    assert!(
+        indexer.read_install_failed(&db).is_some(),
+        "a failing helper run must leave the failure record standing"
+    );
+}
+
+/// Item 36 matrix — adopt, success arm: the same manual install with a
+/// helper that succeeds — NOW the deferred writes land: marker stamped,
+/// gate state ready, failure record cleared.
+#[test]
+#[serial_test::serial]
+fn a_manual_install_is_adopted_after_a_successful_helper_run() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_counting_failing_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let helper_bin = dir.path().join("helper-bin");
+    std::fs::create_dir(&helper_bin).unwrap();
+    let _guard = crate::testing::EnvRestore::set(&[
+        ("PATH", path_override.as_str()),
+        (
+            SCIP_TYPESCRIPT_HELPER_ENV,
+            write_succeeding_helper(&helper_bin)
+                .to_string_lossy()
+                .as_ref(),
+        ),
+    ]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let _first = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the first failure degrades");
+    assert_eq!(bun_invocations(&repo), 1);
+
+    // A manual install lands after the failure; the helper run succeeds,
+    // so the adopt completes and the gate reads Ready next time.
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    let _second = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the adopt path completes through the helper run");
+    assert_eq!(
+        bun_invocations(&repo),
+        1,
+        "the manual install must never be overwritten by a package-manager run"
+    );
+    assert!(
+        repo.join("node_modules")
+            .join(".codesearch-install")
+            .is_file(),
+        "the marker must be stamped so the gate reads Ready next time"
+    );
+    assert_eq!(indexer.read_install_state(&db).as_deref(), Some("ready"));
+    assert!(
+        indexer.read_install_failed(&db).is_none(),
+        "a successful adopt clears the failure record"
+    );
+}
+
+/// Item 36 matrix — expiry: a failure older than the retry window is
+/// retried — a skip must never pin the index stale forever. The capture
+/// clock is not injectable, so the record is aged directly through the
+/// same meta write the gate reads.
+#[test]
+#[serial_test::serial]
+fn an_expired_failure_record_retries_the_install() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("db");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(repo.join("bun.lock"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    write_counting_failing_bun(&fake_bin);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = format!(
+        "{}{sep}{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _guard = crate::testing::EnvRestore::set(&[("PATH", path_override.as_str())]);
+
+    let indexer = TypeScriptSymbolIndexer::new();
+    let _first = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the first failure degrades");
+    assert_eq!(bun_invocations(&repo), 1);
+
+    let mut record = indexer
+        .read_install_failed(&db)
+        .expect("the failure is remembered");
+    record.failed_at_secs = record
+        .failed_at_secs
+        .saturating_sub(INSTALL_FAILURE_RETRY_SECS + 60);
+    indexer
+        .write_install_failed(&db, Some(&record))
+        .expect("the aged record must be writable");
+
+    let _second = indexer
+        .rebuild(&repo, &db, RebuildScope::Full)
+        .expect("the retry degrades the same way");
+    assert_eq!(
+        bun_invocations(&repo),
+        2,
+        "an expired record must restart the package manager"
     );
 }
 

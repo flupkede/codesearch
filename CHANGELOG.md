@@ -92,6 +92,20 @@ finalized in place with a date — no renaming/migration step needed.
   helper-gate slot forever), a resident whose handshake fails no longer leaks a half-ready
   helper, and all helper descendants share one hidden console instead of one conhost per
   process.
+- **TypeScript installs and helper runs are bounded and never leak (todo #377
+  items 33-36, 41).** `run_install` and the `scip-typescript` index invocation
+  run through the shared `spawn_capped`/`wait_deadline`/`reap_on_deadline`
+  tail: a kill-on-close Job Object, the `scip_helper_timeout_secs()` budget
+  and a null stdin (a piped stdin made some CLIs wait on a terminal read
+  that never came). A failed package-manager run is remembered in `scip_meta`
+  (time, lockfile and `node_modules` mtimes, the original warning): the next
+  rebuild skips the package manager instead of paying minutes for the same
+  failure, a changed lockfile retries, the skip expires after 1 h, and a
+  manual install is adopted only after the helper produced a parsed index —
+  every bail arm (timeout, spawn failure, corrupt output) leaves the record
+  standing. A helper timeout also persists its warning on the durable
+  index-warnings channel, so answers from the still-live previous index say
+  why it is stale.
 - **A slow `dotnet restore` no longer blocks the hub.** When the C# helper leaves a restore
   running in the background (exit 75), the hub kept waiting on the output pipes that restore had
   inherited: no time limit, helper slot occupied, and the restore-pending state only visible once
