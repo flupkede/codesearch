@@ -294,14 +294,14 @@ pub struct PersistentEmbeddingCache {
     db: Database<'static, Str, SerdeBincode<Vec<f32>>>,
     /// Insertion-order index: zero-padded insertion sequence → content hash.
     /// Fixed-width keys make lexicographic order equal numeric order, so a
-    /// forward cursor walk yields oldest-first eviction candidates. Rows
-    /// written before this index existed have no row here; eviction falls
-    /// back to lexicographic hash order for those.
+    /// forward cursor walk yields oldest-first eviction candidates. The
+    /// sequence is allocated inside each write transaction from the index's
+    /// own last key, so two processes writing the same model's cache (serve
+    /// plus a CLI index) serialize on the LMDB write lock instead of
+    /// colliding on a process-local counter. Rows written before this index
+    /// existed have no row here; eviction falls back to lexicographic hash
+    /// order for those.
     order_db: Database<'static, Str, Str>,
-    /// Next insertion sequence. `fetch_add` per inserted entry keeps
-    /// concurrent writers (the embedding pool shares one cache handle) on
-    /// distinct rows; gaps from rolled-back transactions are harmless.
-    next_seq: AtomicU64,
     cache_dir: PathBuf,
     /// Model name — used as the key into [`LIVE_CACHE_STATS`] and needed in
     /// [`Drop`] to unregister the entry.
@@ -469,21 +469,12 @@ impl PersistentEmbeddingCache {
             }
             wtxn.commit()?;
         }
-        let next_seq = {
-            let rtxn = env.read_txn()?;
-            order_db
-                .last(&rtxn)?
-                .map(|(k, _)| k.parse::<u64>().unwrap_or(0) + 1)
-                .unwrap_or(0)
-        };
-
         let cache = Self {
             env,
             db,
             order_db,
             cache_dir,
             model_name: model_name.to_string(),
-            next_seq: AtomicU64::new(next_seq),
         };
         // Publish initial stats so any in-process reader (e.g. `doctor` running
         // inside `serve`) sees them without having to open its own LMDB env.
@@ -654,12 +645,29 @@ impl PersistentEmbeddingCache {
         let mut wtxn = self.env.write_txn()?;
         if self.db.get(&wtxn, content_hash)?.is_none() {
             self.db.put(&mut wtxn, content_hash, &embedding.to_vec())?;
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            self.order_db
-                .put(&mut wtxn, &format!("{:020}", seq), content_hash)?;
+            self.append_order_row(&mut wtxn, content_hash)?;
         }
         wtxn.commit()?;
         self.refresh_live_stats();
+        Ok(())
+    }
+
+    /// Append one order row for `content_hash`, allocating the sequence from
+    /// the index's own last key inside the write transaction. Two processes
+    /// writing the same model's cache serialize on the LMDB write lock, so
+    /// the transaction sees the other process's committed rows; a
+    /// process-local counter would hand out colliding sequence keys.
+    fn append_order_row(&self, wtxn: &mut heed::RwTxn<'_>, content_hash: &str) -> Result<()> {
+        let seq = match self.order_db.last(wtxn)? {
+            Some((key, _)) => {
+                key.parse::<u64>()
+                    .map_err(|e| anyhow::anyhow!("corrupt insertion_order key {:?}: {}", key, e))?
+                    + 1
+            }
+            None => 0,
+        };
+        self.order_db
+            .put(wtxn, &format!("{:020}", seq), content_hash)?;
         Ok(())
     }
 
@@ -710,9 +718,7 @@ impl PersistentEmbeddingCache {
                 continue;
             }
             self.db.put(&mut wtxn, hash, &embedding.to_vec())?;
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            self.order_db
-                .put(&mut wtxn, &format!("{:020}", seq), hash)?;
+            self.append_order_row(&mut wtxn, hash)?;
         }
         wtxn.commit()?;
         self.refresh_live_stats();
@@ -810,7 +816,6 @@ impl PersistentEmbeddingCache {
         self.db.clear(&mut wtxn)?;
         self.order_db.clear(&mut wtxn)?;
         wtxn.commit()?;
-        self.next_seq.store(0, Ordering::Relaxed);
         self.refresh_live_stats();
         Ok(())
     }
@@ -1651,6 +1656,51 @@ mod tests {
             "entry written after the rebuild must survive eviction"
         );
         assert_eq!(cache.len().unwrap(), 3);
+
+        drop(cache);
+        drop(temp_dir);
+    }
+
+    #[test]
+    fn test_reput_existing_hash_keeps_original_order_row() {
+        // The skip-if-exists contract: a re-put carries an identical value and
+        // must not append a second order row, or re-embedded content would
+        // stay permanently fresh under oldest-first eviction.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let model = format!("evict-reput-{}-{}", std::process::id(), now.as_nanos());
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join(&model);
+        let cache = PersistentEmbeddingCache::open_with_cache_dir(&model, cache_dir).unwrap();
+        let emb: Vec<f32> = (0..384).map(|x| x as f32).collect();
+
+        let aa = format!("aa{:062}", 0);
+        let bb = format!("bb{:062}", 0);
+        let cc = format!("cc{:062}", 0);
+        cache.put(&aa, &emb).unwrap();
+        cache.put(&bb, &emb).unwrap();
+        cache.put(&aa, &emb).unwrap();
+        cache.put(&cc, &emb).unwrap();
+        assert_eq!(cache.len().unwrap(), 3);
+        {
+            let rtxn = cache.env.read_txn().unwrap();
+            assert_eq!(
+                cache.order_db.len(&rtxn).unwrap(),
+                3,
+                "a re-put must not append a second order row"
+            );
+        }
+
+        cache.evict_if_needed(2).unwrap();
+
+        assert!(
+            cache.get(&aa).unwrap().is_none(),
+            "a re-put must not refresh the entry's insertion order: the original oldest row must evict"
+        );
+        assert!(cache.get(&bb).unwrap().is_some());
+        assert!(cache.get(&cc).unwrap().is_some());
 
         drop(cache);
         drop(temp_dir);
