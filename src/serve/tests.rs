@@ -6416,13 +6416,20 @@ async fn run_phase_2_symbols_skips_on_demand_languages() {
 // ── serve-mode refresh_symbol_index (stage 4, todo #339) ──────────────
 
 /// Git-init `repo` with an identity and one empty commit; returns HEAD.
+/// Every call scrubs the hook git env: under a pre-push QC gate the test
+/// process inherits GIT_DIR/GIT_WORK_TREE pointing at the REAL repo, and
+/// an unscrubbed `git commit` then lands an empty "init" commit on the
+/// live branch while parallel tests race its HEAD (observed: a fresh-noop
+/// test seeded a sha another test's commit invalidated).
 fn git_head(repo: &std::path::Path) -> String {
     let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .output()
-            .expect("git on PATH");
+        let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+            &mut std::process::Command::new("git"),
+        )
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("git on PATH");
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",
@@ -6433,11 +6440,13 @@ fn git_head(repo: &std::path::Path) -> String {
     run(&["config", "user.email", "t@example.test"]);
     run(&["config", "user.name", "t"]);
     run(&["commit", "--allow-empty", "-q", "-m", "init"]);
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo)
-        .output()
-        .expect("git on PATH");
+    let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+        &mut std::process::Command::new("git"),
+    )
+    .args(["rev-parse", "HEAD"])
+    .current_dir(repo)
+    .output()
+    .expect("git on PATH");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 

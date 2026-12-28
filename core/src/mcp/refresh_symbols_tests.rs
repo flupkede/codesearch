@@ -36,11 +36,18 @@ async fn tool_text(service: &CodesearchService, req: RefreshSymbolsRequest) -> S
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .expect("git on PATH");
+    // Scrub the hook git env: under a pre-push QC gate the process
+    // inherits GIT_DIR/GIT_WORK_TREE of the REAL repo, and unscrubbed
+    // config/commit calls then land on the live branch instead of the
+    // fixture (observed as empty "init" commits on the checked-out
+    // branch during gate runs).
+    let out = crate::db_discovery::repos::test_support::scrub_hook_git_env(
+        &mut std::process::Command::new("git"),
+    )
+    .args(args)
+    .current_dir(repo)
+    .output()
+    .expect("git on PATH");
     assert!(
         out.status.success(),
         "git {:?} failed: {}",
