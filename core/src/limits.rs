@@ -277,15 +277,16 @@ pub fn directml_device() -> anyhow::Result<Option<DirectmlDevice>> {
 /// (`CODESEARCH_GPU_DUTY_TARGET`).
 pub const GPU_DUTY_TARGET_ENV: &str = "CODESEARCH_GPU_DUTY_TARGET";
 
-/// Parse [`GPU_DUTY_TARGET_ENV`]: the fraction of wall time background
-/// embedding may occupy on the GPU (default 0.6 — the iGPU usually drives
-/// the display too, and 0.9 left desktop composition stalling machine-wide
-/// during embedding passes; 0.6 leaves composition the minority share).
-/// After each GPU mini-batch the yielding pool pauses
-/// `batch_time × (1/duty − 1)`, so duty 0.6 sleeps ~2/3 of the batch
-/// duration; `1.0` disables the extra pause. CPU embedding keeps the fixed
-/// [`EMBED_PAUSE_MS_ENV`] pause. An invalid value is an error naming the
-/// variable, never a silent default.
+/// Parse [`GPU_DUTY_TARGET_ENV`]: the fraction of wall time ALL background
+/// embedding together may occupy on the GPU (default 0.6 — the iGPU usually
+/// drives the display too, and 0.9 left desktop composition stalling
+/// machine-wide during embedding passes; 0.6 leaves composition the
+/// minority share). The yielding pool runs every GPU mini-batch under one
+/// process-wide budget: a batch of `busy` pushes the next allowed start to
+/// `end + busy × (1/duty − 1)`, so concurrent passes share the budget
+/// instead of filling each other's pauses; `1.0` disables the pause. CPU
+/// embedding keeps the fixed [`EMBED_PAUSE_MS_ENV`] pause. An invalid value
+/// is an error naming the variable, never a silent default.
 pub fn gpu_duty_target() -> anyhow::Result<f64> {
     const DEFAULT: f64 = 0.6;
     let Ok(value) = std::env::var(GPU_DUTY_TARGET_ENV) else {

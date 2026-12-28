@@ -86,6 +86,17 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Fixed
 
+- **The GPU duty cap now bounds ALL background embedding together, not each pass
+  separately.** The yielding pool paused each pass proportionally to its own batch time
+  but outside the service lock, so concurrent passes (`CODESEARCH_INDEX_JOBS` allows 2+)
+  filled each other's pauses and the iGPU sat at ~100% despite the target — two
+  ~14-minute refreshes at once stalled desktop composition machine-wide. Every GPU
+  mini-batch now runs under one process-wide budget (`embedder::GpuDutyBudget`): a batch
+  of `busy` pushes the next allowed start to `end + busy × (1/duty − 1)`, with the guard
+  held across wait + embed + account, so the combined busy share converges to
+  `CODESEARCH_GPU_DUTY_TARGET` regardless of pass count. Interactive query embeds bypass
+  the budget (small and latency-sensitive); the fixed `CODESEARCH_EMBED_PAUSE_MS` pause
+  is unchanged.
 - **A timed-out LMDB compaction no longer hangs its caller's runtime.** `compact_bounded`
   dropped the compact task's `JoinHandle` on timeout, detaching the still-running copy; the
   `#[tokio::test]` runtime drop joins in-flight blocking tasks, so a wedged copy hung
