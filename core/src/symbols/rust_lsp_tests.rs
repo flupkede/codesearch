@@ -70,7 +70,8 @@ fn mock_server(stream: std::net::TcpStream, report_quiescent: bool) {
 /// the test kills the client. Workspace root matches the mock's URIs so
 /// relativization is exercised. Runs the initialize handshake — the mock
 /// marks quiescent only in reply to `initialized`, and `find_refs_at`
-/// waits for that flag.
+/// waits for that flag. Windows-only caller (the fixture is Windows-shaped).
+#[cfg(windows)]
 fn connected_client() -> RustAnalyzerClient {
     connected_client_with(true)
 }
