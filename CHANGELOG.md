@@ -37,6 +37,8 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Added
 
+- **Index Info shows four pipeline states.** The local overlay always displays `Scanning (fs)`, `Embedding`, `Symbol index` and `Symbol embedding`. Scanning and embedding derive from the existing progress phases, per-language SCIP statuses keep their detail, and symbol embedding is marked `n/a` because SCIP stores symbols in LMDB, not vectors.
+
 - **Phase-1 warmup queue shows `wait`.** Repositories selected for the startup warmup now display `wait` before their turn; repositories skipped by the age gate stay `idle`. Existing `open`/`indexing`/`error` states take precedence, completion or cancellation clears the label, and HTTP, the embedded and standalone TUIs and MCP status share it. Aggregate MCP status counts waiting DB-backed repositories as indexed and searchable.
 
 - **Rust resident freshness for `find_impact` (todo #384).** A resident rust-analyzer no longer
