@@ -90,6 +90,23 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Fixed
 
+- **Nested registered repos are no longer double-watched and double-indexed (todo #362).** A repo
+  registered inside another registered repo's root was walked AND watched by the parent too: both
+  indexes paid the full flush tail (metadata scan, removal work, HNSW rebuild) for the child's
+  files, and group searches returned the same content twice. The parent's FileWalker now prunes
+  the subtrees of other registered roots at `filter_entry`, before descending, and the parent's
+  FileWatcher drops those events at classification in both `poll_events` and the debouncer path —
+  deliberately outside `is_watchable`, whose Remove arm bypasses it, so child deletions never
+  enter `files_to_remove` either. Both gates mirror the longest-root-wins semantics
+  `containing_repo_alias` already applies to query routing and share one component-boundary,
+  UNC- and case-tolerant `path_contains` (moved from serve to `core::file`). Registration stays
+  allowed (worktree discovery already refuses nesting); the exclusion set is read from
+  `repos.json` at each walk/watcher construction. Known limits: a child registered while the
+  parent's watcher is already alive stays watcher-visible until that watcher is recreated (idle
+  eviction/reopen or restart); and an existing parent index keeps its already-indexed child
+  content — removal detection is tracked-but-not-on-disk — so run one
+  `codesearch index reindex --force` per affected parent (CLI, TUI or HTTP) to purge it.
+
 - **Fresh worktrees index in seconds instead of ~25 min (todo #392).** The persistent
   embedding cache sat at its 200,000-entry cap and evicted the lexicographically-lowest
   hashes first, so entries written moments earlier were evicted again right away: on a

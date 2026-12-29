@@ -244,10 +244,13 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 | Branch | Description |
 |---|
 | `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
+| `fix/nested-repo-double-watch` | todo #362 nested registered repos: parent walker+watcher exclusion |
 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** — nested registered repos are no longer double-watched and double-indexed (todo #362): the parent's FileWalker prunes other registered roots' subtrees before descending and its FileWatcher drops their events at classification (both `poll_events` and the debouncer path, outside `is_watchable` so the Remove arm is covered), mirroring longest-root-wins query routing through one shared component-boundary `path_contains`; registration stays allowed, and an existing parent index purges its already-indexed child content on a one-time `index reindex --force`.
 
 - **Pending**: the local Index Info overlay always shows `Scanning (fs)`, `Embedding`, `Symbol index` and `Symbol embedding` together. Symbol embedding stays `n/a` because SCIP stores symbols in LMDB, not vectors.
 
