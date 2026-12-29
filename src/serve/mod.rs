@@ -424,6 +424,16 @@ pub(crate) struct ServeState {
     config_mtime: std::sync::RwLock<Option<std::time::SystemTime>>,
     /// Optional override for the repos config path (used in tests to avoid env vars).
     config_path_override: Option<PathBuf>,
+    /// Removals the last config reload observed, awaiting the reaper's
+    /// containing-watcher restart. `reload_if_changed` runs on many callers
+    /// and whichever fires first consumes the mtime diff, so the pairs are
+    /// parked here instead of being lost with a discarded return value.
+    removed_repos_pending: std::sync::Mutex<Vec<(String, PathBuf)>>,
+    /// Containing-watcher restarts deferred because the container was
+    /// mid-indexing when its turn came. Distinct from
+    /// `removed_repos_pending`: these entries must NEVER be drained (the
+    /// container is alive) — only restarted, on a later reaper sweep.
+    watcher_restarts_pending: std::sync::Mutex<Vec<(String, PathBuf)>>,
     /// Aliases currently being indexed, per owner. Owners exist so one flow's
     /// completion marker cannot erase another's: the file-watcher callback
     /// used to clear the whole entry with a plain bool, wiping a concurrent
@@ -663,6 +673,8 @@ impl ServeState {
             config: Arc::new(std::sync::RwLock::new(config)),
             config_mtime: std::sync::RwLock::new(None),
             config_path_override,
+            removed_repos_pending: std::sync::Mutex::new(Vec::new()),
+            watcher_restarts_pending: std::sync::Mutex::new(Vec::new()),
             active_reindexes: Arc::new(DashMap::new()),
             indexing_last_active: Arc::new(DashMap::new()),
             indexing_windows: Arc::new(DashMap::new()),
@@ -821,10 +833,18 @@ impl ServeState {
         // worktree cannot be deleted in between. The drain runs before the
         // idle eviction so a removed repo is released on the first sweep
         // after the edit, not on the idle clock.
-        let removed = self.reload_if_changed().unwrap_or_else(|e| {
+        if let Err(e) = self.reload_if_changed() {
             warn!("reaper config reload failed: {e}");
-            Vec::new()
-        });
+        }
+        // Take whichever removals the last reload observed — an earlier
+        // caller may have consumed the mtime diff, so the pairs are parked
+        // in the state rather than carried by the return value.
+        let removed: Vec<(String, PathBuf)> = self
+            .removed_repos_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
         self.drain_aliases(&removed.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>())
             .await;
         // The watchers of open repos that contained a removed root hold a
@@ -832,6 +852,17 @@ impl ServeState {
         // matches the registry again. The restart's refresh re-walks the
         // now-unexcluded subtree, so the parent's index regains the content.
         for (alias, path) in &removed {
+            self.restart_fsw_of_containing_repos(alias, path).await;
+        }
+        // Deferred restarts: containers that were mid-indexing on an earlier
+        // sweep. The helper re-evaluates the guard and re-parks if needed.
+        let restarts: Vec<(String, PathBuf)> = self
+            .watcher_restarts_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for (alias, path) in &restarts {
             self.restart_fsw_of_containing_repos(alias, path).await;
         }
         // Reconcile beyond the mtime-gated diff: a config edit landing inside
@@ -2934,6 +2965,17 @@ impl ServeState {
                 .collect()
         };
 
+        // Park the removals for the reaper's containing-watcher restart:
+        // whichever caller consumes this mtime diff first discards the
+        // return value, and the reaper must still see the pairs. Poison
+        // recovery is safe — the Vec carries no invariant.
+        if !removed.is_empty() {
+            self.removed_repos_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(removed.iter().cloned());
+        }
+
         // Swap in the new config and mtime.
         // Note: these are two separate writes, so a concurrent reader could observe
         // the new config with the old mtime (or vice versa). This causes at most a
@@ -3033,6 +3075,18 @@ impl ServeState {
                 .map(|e| matches!(e.value(), RepoState::Write { .. }))
                 .unwrap_or(false);
             if !is_write {
+                continue;
+            }
+            // A repo mid-indexing owns its watcher window (the rebuild clears
+            // the stores a concurrent refresh would race; compact_repo
+            // refuses the same way). Re-park as a restart-pending entry: the
+            // reaper's next sweep retries once the marker clears or
+            // self-heals. Never parked as a removal — the container is alive.
+            if self.is_indexing(&alias) {
+                self.watcher_restarts_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((alias.clone(), changed_root.to_path_buf()));
                 continue;
             }
             let Some(stores) = self.stop_fsw(&alias) else {
@@ -3998,6 +4052,17 @@ impl ServeState {
     /// then starts the continuous file watcher loop. Updates the RepoState with
     /// the new cancel token and IndexManager.
     async fn restart_fsw(self: &Arc<Self>, alias: &str, stores: Arc<SharedStores>) {
+        // Cancel whatever token the state still holds for this alias before
+        // joining: a caller that skipped stop_fsw, or a raced second restart,
+        // would otherwise leave the previous task running while the entry is
+        // overwritten below — an uncancellable orphan watcher holding the
+        // repo's LMDB handles until serve restart.
+        if let Some(entry) = self.repos.get(alias) {
+            if let RepoState::Write { cancel_token, .. } = entry.value() {
+                cancel_token.cancel();
+            }
+        }
+
         // The caller already cancelled the previous FSW task via stop_fsw.
         // Await its exit so its Arc<SharedStores>/Arc<IndexManager> clones drop
         // before we spawn a new task against the same stores (and so the old
@@ -8309,14 +8374,6 @@ async fn add_repo_handler(
         alias
     };
 
-    // Watchers of open repos containing the new root hold a construction-time
-    // nested-root snapshot: recreate them so the new child's subtree is
-    // excluded again. Kept outside the config-guard block above: the guard is
-    // not Send and the restart awaits.
-    state
-        .restart_fsw_of_containing_repos(&alias, &canonical_path)
-        .await;
-
     // Open stores INLINE (fast -- just creates dirs + opens LMDB/Tantivy handles).
     // This eliminates the LMDB double-open race that occurred when the old
     //  path opened its own LMDB handle, conflicting with
@@ -8397,6 +8454,15 @@ async fn add_repo_handler(
             })),
         );
     }
+
+    // Watchers of open repos containing the new root hold a construction-time
+    // nested-root snapshot: recreate them so the new child's subtree is
+    // excluded again. After begin_indexing, so a failed add (the rollback
+    // above) never leaves the parent excluding an unregistered child, and the
+    // parent restart cannot race the child's own store setup.
+    state
+        .restart_fsw_of_containing_repos(&alias, &canonical_path)
+        .await;
 
     // Spawn the heavy indexing work in the background.  Returns 202 immediately.
     let alias_bg = alias.clone();

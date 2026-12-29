@@ -5200,6 +5200,116 @@ async fn reaper_reconciles_open_entries_absent_from_the_config() {
     );
 }
 
+/// A nested child removed by a DIRECT repos.json edit (never reported to
+/// this serve) must still restart the containing parent's watcher: the
+/// reload diff is consumed by whichever caller fires first, so the removed
+/// pairs are parked in the state for the reaper instead of travelling in a
+/// return value. Regression guard for the containing-watcher restart on
+/// external edits — an early `config_snapshot()` between the edit and the
+/// sweep is exactly the shape that used to swallow the diff.
+#[tokio::test]
+#[serial]
+async fn reaper_restarts_containing_watcher_after_external_child_removal() {
+    let (_home, _home_guard) = isolated_codesearch_home();
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("umbrella");
+    let child = parent.join("tools/audit");
+    std::fs::create_dir_all(&child).unwrap();
+
+    // The registry file the state override AND the watcher constructor both
+    // read: config_path_override and REPOS_CONFIG_ENV point at the same file.
+    let config_file = tmp.path().join("repos.json");
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(parent.clone(), Some("umbrella".to_string()))
+        .unwrap();
+    config
+        .register_with_alias(child.clone(), Some("audit".to_string()))
+        .unwrap();
+    config.save_to(&config_file).unwrap();
+    let _env = crate::testing::EnvRestore::set(&[(
+        crate::constants::REPOS_CONFIG_ENV,
+        config_file.to_str().unwrap(),
+    )]);
+    let state = Arc::new(ServeState::new(config, Some(config_file.clone())));
+
+    // Parent: a real index + manager, so the restart has a watcher to
+    // recreate and the assertion can read the fresh set through the state.
+    let parent_db = parent.join(DB_DIR_NAME);
+    std::fs::create_dir_all(&parent_db).unwrap();
+    std::fs::write(
+        parent_db.join("metadata.json"),
+        r#"{"version":"1.0.0","model_short_name":"test-model","dimensions":4}"#,
+    )
+    .unwrap();
+    let parent_file = parent.join("lib.rs");
+    std::fs::write(&parent_file, "fn p() {}").unwrap();
+    let mut meta = crate::cache::FileMetaStore::new("test-model".to_string(), 4);
+    meta.update_file(&parent_file, "lib.rs", vec![1]).unwrap();
+    meta.save(&parent_db).unwrap();
+    let OpenedStores::Write(stores) = state
+        .try_open_stores("umbrella", &parent_db, true, false, None)
+        .expect("open must succeed")
+    else {
+        panic!("existing index must open Write");
+    };
+    let im = Arc::new(
+        crate::index::IndexManager::new_without_refresh(&parent, stores.clone(), None)
+            .await
+            .expect("manager with an existing index"),
+    );
+    state.repos.insert(
+        "umbrella".to_string(),
+        RepoState::Write {
+            stores,
+            index_manager: Some(im.clone()),
+            cancel_token: CancellationToken::new(),
+        },
+    );
+
+    // Precondition: the parent's watcher excludes the nested child.
+    assert_eq!(
+        im.watcher_nested_roots_for_tests().await,
+        vec![crate::cache::normalize_path(&child)],
+        "the constructor must have wired the registry-derived exclusion"
+    );
+
+    // The external edit: rewrite repos.json without the child, with an mtime
+    // the warmed cache can never hold (the NTFS tick flake).
+    let mut config = ReposConfig::default();
+    config
+        .register_with_alias(parent.clone(), Some("umbrella".to_string()))
+        .unwrap();
+    config.save_to(&config_file).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&config_file)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)),
+        )
+        .unwrap();
+
+    // An early consumer eats the mtime diff; the parked pairs must survive.
+    let _ = state.config_snapshot();
+
+    state.reaper_sweep().await;
+
+    let entry = state.repos.get("umbrella").expect("parent stays open");
+    let RepoState::Write {
+        index_manager: Some(restarted),
+        ..
+    } = entry.value()
+    else {
+        panic!("the restart must leave the parent Write with a manager");
+    };
+    assert!(
+        restarted.watcher_nested_roots_for_tests().await.is_empty(),
+        "the restarted watcher must match the registry again (child gone)"
+    );
+}
+
 /// `reload_if_changed` reports the aliases the new config dropped and swaps
 /// the config in, but leaves the open-state entries for the reaper's drain:
 /// the query-path callers only need the config view, and the drain needs the

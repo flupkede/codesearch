@@ -719,6 +719,14 @@ impl IndexManager {
         self.stores.clone()
     }
 
+    /// Test-only readback of the constructed watcher's nested-root set, so
+    /// wiring tests outside this module can assert what the registry
+    /// produced (the gate itself is pinned in watch/mod.rs).
+    #[cfg(test)]
+    pub(crate) async fn watcher_nested_roots_for_tests(&self) -> Vec<PathBuf> {
+        self.watcher.lock().await.nested_roots_for_tests().to_vec()
+    }
+
     /// Find and create Git HEAD watcher for branch change detection.
     ///
     /// This method attempts to find the git repository root and creates

@@ -102,8 +102,11 @@ finalized in place with a date — no renaming/migration step needed.
   UNC- and case-tolerant `path_contains` (moved from serve to `core::file`). Registration stays
   allowed (worktree discovery already refuses nesting); the exclusion set is read from
   `repos.json` at each walk/watcher construction. Registering or unregistering a repo inside a
-  live parent's root also restarts that parent's FSW, so the exclusion set never goes stale in
-  either direction. An existing parent index keeps its already-indexed child content (removal
+  live parent's root restarts that parent's FSW: immediately over the serve's own add/remove
+  paths, and for a removal via a direct `repos.json` edit at the next reaper sweep (an addition
+  via a direct edit lands when the parent's watcher is next recreated); a parent that is
+  mid-indexing defers its restart to the next sweep. An existing parent index keeps its
+  already-indexed child content (removal
   detection is tracked-but-not-on-disk), so run one
   `codesearch index reindex --force` per affected parent (CLI, TUI or HTTP) to purge it.
 
