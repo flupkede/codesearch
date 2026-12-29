@@ -7618,6 +7618,52 @@ fn indexing_progress_text_composes_the_shared_line() {
     );
 }
 
+/// The single registry phase becomes two honest text-pipeline rows: a later
+/// phase proves scanning finished, while no pass leaves both rows idle.
+#[test]
+fn text_pipeline_states_split_the_single_registry_phase() {
+    use crate::index::progress::IndexProgressSnapshot;
+    use crate::serve::tui_common::text_pipeline_states;
+
+    let snapshot = |phase: &str| IndexProgressSnapshot {
+        phase: phase.to_string(),
+        device: "GPU".to_string(),
+        files_done: 3,
+        files_total: 10,
+        chunks_done: 30,
+        elapsed_secs: 65,
+    };
+    let live =
+        |phase: &str| format!("{phase} [GPU] · 3/10 files (30%) · 30 chunks · 1m 05s").to_string();
+
+    assert_eq!(
+        text_pipeline_states(None),
+        ("idle".to_string(), "idle".to_string())
+    );
+    let cases = vec![
+        ("queued", "queued".to_string(), "waiting".to_string()),
+        ("scanning", live("scanning"), "waiting".to_string()),
+        (
+            "embedding",
+            "done · 10 files".to_string(),
+            live("embedding"),
+        ),
+        (
+            "finalizing",
+            "done · 10 files".to_string(),
+            "done · 30 chunks · finalizing".to_string(),
+        ),
+        ("mystery", "unknown".to_string(), live("mystery")),
+    ];
+    for (phase, scanning, embedding) in cases {
+        assert_eq!(
+            text_pipeline_states(Some(&snapshot(phase))),
+            (scanning, embedding),
+            "phase {phase}"
+        );
+    }
+}
+
 /// The peer-reported progress type converts into the same snapshot shape
 /// the local registry produces — the bridge that lets both overlays render
 /// through one text builder.
@@ -8160,6 +8206,96 @@ fn overlay_footer_shows_boost_hint_only_while_indexing() {
         busy_text.contains("[b]oost"),
         "a running index (full or incremental) must advertise the boost key: {busy_text:?}"
     );
+}
+
+/// The local Info overlay always exposes the four requested pipeline rows.
+/// Idle repos get honest empty states; a live pass and SCIP statuses keep
+/// their existing detail instead of collapsing back into one Indexing line.
+#[test]
+fn info_overlay_renders_all_four_pipeline_states() {
+    use ratatui::backend::TestBackend;
+
+    let base = || crate::serve::tui_common::OverlayState::Info {
+        alias: "demo.app".to_string(),
+        path: "P".repeat(60),
+        chunks: 0,
+        files: 0,
+        max_chunk_id: 0,
+        db_size_human: String::new(),
+        model: String::new(),
+        dims: 0,
+        lock: "write".to_string(),
+        index_age: String::new(),
+        last_compact: "never".to_string(),
+        symbol_warnings: vec![],
+        symbol_index: Vec::new(),
+        indexing_progress: None,
+        copy_feedback: None,
+    };
+    let render = |overlay: &crate::serve::tui_common::OverlayState| {
+        let mut terminal =
+            ratatui::Terminal::new(TestBackend::new(140, 32)).expect("test terminal");
+        terminal
+            .draw(|f| {
+                crate::serve::tui_common::render_overlay(f, f.area(), overlay);
+            })
+            .expect("overlay must render");
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+
+    let idle_text = render(&base());
+    for label in [
+        "Scanning (fs):",
+        "Embedding:",
+        "Symbol index:",
+        "Symbol embedding:",
+    ] {
+        assert!(idle_text.contains(label), "missing {label}: {idle_text:?}");
+    }
+    assert!(idle_text.contains("no SCIP status available"));
+    assert!(idle_text.contains("n/a · SCIP stores symbols in LMDB, not vectors"));
+
+    let mut busy = base();
+    if let crate::serve::tui_common::OverlayState::Info {
+        indexing_progress,
+        symbol_index,
+        ..
+    } = &mut busy
+    {
+        *indexing_progress = Some(crate::index::progress::IndexProgressSnapshot {
+            phase: "embedding".to_string(),
+            device: "CPU·boost".to_string(),
+            files_done: 3,
+            files_total: 10,
+            chunks_done: 30,
+            elapsed_secs: 5,
+        });
+        *symbol_index = vec![
+            codesearch_core::symbols::SymbolIndexStatus {
+                language: "rust".to_string(),
+                state: "ready".to_string(),
+                age_seconds: 65,
+                not_applicable: false,
+            },
+            codesearch_core::symbols::SymbolIndexStatus {
+                language: "csharp".to_string(),
+                state: "stale".to_string(),
+                age_seconds: 120,
+                not_applicable: false,
+            },
+        ];
+    }
+    let busy_text = render(&busy);
+    assert!(busy_text.contains("done · 10 files"));
+    assert!(busy_text.contains("embedding [CPU·boost] · 3/10 files (30%)"));
+    assert!(busy_text.contains("rust: ready · 1m"), "{busy_text:?}");
+    assert!(busy_text.contains("csharp: stale · 2m"));
 }
 
 /// The clipboard text is the full record: alias header naming the subject,

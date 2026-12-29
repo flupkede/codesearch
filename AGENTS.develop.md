@@ -249,6 +249,8 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 ## Changelog highlights (recent)
 
+- **Pending**: the local Index Info overlay always shows `Scanning (fs)`, `Embedding`, `Symbol index` and `Symbol embedding` together. Symbol embedding stays `n/a` because SCIP stores symbols in LMDB, not vectors.
+
 - **Pending** — phase-1 warmup shows `wait` for selected repos: age-gate-skipped repos stay `idle`, existing `open`/`indexing`/`error` states take precedence, and completion or cancellation clears the pending label across HTTP, both TUIs and MCP status.
 
 - **Pending** — fresh worktrees index in seconds instead of ~25 min (todo #392): the persistent embedding cache evicted lowest-hashes-first at its 200k cap, so freshly written entries died immediately (~81% of chunks could never hit; two same-repo worktrees reused nothing); eviction now walks a new insertion-order LMDB index oldest-first with a 90% low-water trim (legacy caches rebuild the index on open, and the sequence is allocated inside the write txn so serve + a CLI index can share one cache), the default cap rises to 1M entries (~3.2 GB), per-pass hit/miss counts log at info level, and the worktree-seed message no longer claims an unchecked warm cache. Measured: second same-repo worktree 25 s at 28,260/28,260 cache hits.
