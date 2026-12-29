@@ -1325,6 +1325,36 @@ pub(crate) fn indexing_progress_text(
     )
 }
 
+/// Split the registry's single current phase into the two text-pipeline rows.
+/// A later phase proves the earlier one finished; no pass means both are idle.
+pub(crate) fn text_pipeline_states(
+    progress: Option<&crate::index::progress::IndexProgressSnapshot>,
+) -> (String, String) {
+    let Some(p) = progress else {
+        return ("idle".to_string(), "idle".to_string());
+    };
+    let live = indexing_progress_text(
+        &p.phase,
+        &p.device,
+        p.files_done,
+        p.files_total,
+        p.files_percent(),
+        p.chunks_done,
+        p.elapsed_secs,
+    );
+    let scan_done = format!("done · {} files", p.files_total);
+    match p.phase.as_str() {
+        "scanning" => (live, "waiting".to_string()),
+        "embedding" => (scan_done, live),
+        "finalizing" => (
+            scan_done,
+            format!("done · {} chunks · finalizing", p.chunks_done),
+        ),
+        "queued" => ("queued".to_string(), "waiting".to_string()),
+        _ => ("unknown".to_string(), live),
+    }
+}
+
 /// Render the current overlay on top of the frame.
 /// The table/footer remain visible outside the modal — only the modal area itself is cleared.
 pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState) {
@@ -1400,40 +1430,69 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                 ]),
             ];
             let mut lines = lines;
-            // Live indexing progress from the serve's in-process registry —
-            // only rendered while a pass is actually running.
-            if let Some(p) = indexing_progress {
+            // The registry holds one current phase; the two rows derive the
+            // completed earlier phase from it and stay visible when idle.
+            let (scanning_state, embedding_state) =
+                text_pipeline_states(indexing_progress.as_ref());
+            let scanning_active = indexing_progress
+                .as_ref()
+                .is_some_and(|p| p.phase == "scanning");
+            let embedding_active = indexing_progress
+                .as_ref()
+                .is_some_and(|p| matches!(p.phase.as_str(), "embedding" | "finalizing"));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Index pipeline:",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "    Scanning (fs):    ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    scanning_state,
+                    Style::default().fg(if scanning_active {
+                        Color::Cyan
+                    } else {
+                        Color::DarkGray
+                    }),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "    Embedding:        ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    embedding_state,
+                    Style::default().fg(if embedding_active {
+                        Color::Cyan
+                    } else {
+                        Color::DarkGray
+                    }),
+                ),
+            ]));
+            // Per-language SCIP status stays on the shared collector so the
+            // TUI, REST info and find_impact answers cannot disagree.
+            if symbol_index.is_empty() {
                 lines.push(Line::from(vec![
-                    Span::styled("  Indexing:   ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
-                        indexing_progress_text(
-                            &p.phase,
-                            &p.device,
-                            p.files_done,
-                            p.files_total,
-                            p.files_percent(),
-                            p.chunks_done,
-                            p.elapsed_secs,
-                        ),
-                        Style::default().fg(Color::Cyan),
+                        "    Symbol index:     ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        "no SCIP status available",
+                        Style::default().fg(Color::DarkGray),
                     ),
                 ]));
-            }
-            // Per-language symbol-index status — the same shared collector
-            // find_impact answers carry. The chunk stats above say nothing
-            // about the SCIP index; this line-up does.
-            if !symbol_index.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "  Symbol index:",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                for status in symbol_index {
+            } else {
+                for (index, status) in symbol_index.iter().enumerate() {
                     let (color, note) = match status.state.as_str() {
                         "ready" => (Color::Green, ""),
-                        "degraded" => (Color::Red, " (incomplete — see warnings)"),
+                        "degraded" => (Color::Red, " (incomplete; see warnings)"),
                         "stale" => (
                             Color::Yellow,
                             " (another build produced it; rebuild queued)",
@@ -1442,18 +1501,36 @@ pub fn render_overlay(f: &mut ratatui::Frame, area: Rect, overlay: &OverlayState
                         "install-pending" => (Color::Yellow, " (dependency install in progress)"),
                         _ => (Color::DarkGray, ""),
                     };
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "    {}: {} · {}{}",
-                            status.language,
-                            status.state,
-                            super::tui::human_age_seconds(status.age_seconds),
-                            note
+                    let label = if index == 0 {
+                        "    Symbol index:     "
+                    } else {
+                        "                      "
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(label, Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!(
+                                "{}: {} · {}{}",
+                                status.language,
+                                status.state,
+                                super::tui::human_age_seconds(status.age_seconds),
+                                note
+                            ),
+                            Style::default().fg(color),
                         ),
-                        Style::default().fg(color),
-                    )));
+                    ]));
                 }
             }
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "    Symbol embedding: ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    "n/a · SCIP stores symbols in LMDB, not vectors",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
             // Durable record of a degraded symbol index: the build problems
             // the helper survived. Red — the table's `C#⚠` indicator is
             // yellow (degraded-index semantics stay the stronger red here).
