@@ -5200,17 +5200,19 @@ async fn reaper_reconciles_open_entries_absent_from_the_config() {
     );
 }
 
-/// A nested child removed by a DIRECT repos.json edit (never reported to
-/// this serve) must still restart the containing parent's watcher: the
-/// reload diff is consumed by whichever caller fires first, so the removed
-/// pairs are parked in the state for the reaper instead of travelling in a
-/// return value. Regression guard for the containing-watcher restart on
-/// external edits — an early `config_snapshot()` between the edit and the
-/// sweep is exactly the shape that used to swallow the diff.
-#[tokio::test]
-#[serial]
-async fn reaper_restarts_containing_watcher_after_external_child_removal() {
-    let (_home, _home_guard) = isolated_codesearch_home();
+/// Shared setup for the containing-watcher restart tests: an isolated home,
+/// a temp registry (env var AND config override point at the same file)
+/// registering `umbrella` with nested `audit`, and the parent open in Write
+/// state with a real manager whose watcher excludes the child. Returns the
+/// pieces the assertions need; the temp dir and env guard keep everything
+/// alive for the test's lifetime.
+async fn nested_parent_child_state() -> (
+    tempfile::TempDir,
+    crate::testing::EnvRestore,
+    Arc<ServeState>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().join("umbrella");
     let child = parent.join("tools/audit");
@@ -5218,7 +5220,13 @@ async fn reaper_restarts_containing_watcher_after_external_child_removal() {
 
     // The registry file the state override AND the watcher constructor both
     // read: config_path_override and REPOS_CONFIG_ENV point at the same file.
+    // The isolated home rides in the same guard: reaper_sweep persists the
+    // access sidecar to codesearch_home(), which must never be the real one.
     let config_file = tmp.path().join("repos.json");
+    let cs_home = tmp.path().join("cs-home");
+    let bare_home = tmp.path().join("bare-home");
+    std::fs::create_dir_all(&cs_home).unwrap();
+    std::fs::create_dir_all(&bare_home).unwrap();
     let mut config = ReposConfig::default();
     config
         .register_with_alias(parent.clone(), Some("umbrella".to_string()))
@@ -5227,10 +5235,18 @@ async fn reaper_restarts_containing_watcher_after_external_child_removal() {
         .register_with_alias(child.clone(), Some("audit".to_string()))
         .unwrap();
     config.save_to(&config_file).unwrap();
-    let _env = crate::testing::EnvRestore::set(&[(
-        crate::constants::REPOS_CONFIG_ENV,
-        config_file.to_str().unwrap(),
-    )]);
+    let env_guard = crate::testing::EnvRestore::set(&[
+        (
+            codesearch_core::constants::CODESEARCH_HOME_ENV,
+            cs_home.to_str().expect("tempdir path is utf-8"),
+        ),
+        ("HOME", bare_home.to_str().unwrap()),
+        ("USERPROFILE", bare_home.to_str().unwrap()),
+        (
+            crate::constants::REPOS_CONFIG_ENV,
+            config_file.to_str().unwrap(),
+        ),
+    ]);
     let state = Arc::new(ServeState::new(config, Some(config_file.clone())));
 
     // Parent: a real index + manager, so the restart has a watcher to
@@ -5274,22 +5290,45 @@ async fn reaper_restarts_containing_watcher_after_external_child_removal() {
         "the constructor must have wired the registry-derived exclusion"
     );
 
-    // The external edit: rewrite repos.json without the child, with an mtime
-    // the warmed cache can never hold (the NTFS tick flake).
+    // Drop the guard binding the home isolation into the return value: the
+    // caller holds it for the test's lifetime via `_env`.
+    (tmp, env_guard, state, child, config_file)
+}
+
+/// Rewrite the registry file without the child (a non-delegated
+/// `codesearch index rm` shape), with an mtime the warmed cache can never
+/// hold (the NTFS tick flake).
+fn rewrite_registry_without_child(config_file: &std::path::Path, parent: &std::path::Path) {
     let mut config = ReposConfig::default();
     config
-        .register_with_alias(parent.clone(), Some("umbrella".to_string()))
+        .register_with_alias(parent.to_path_buf(), Some("umbrella".to_string()))
         .unwrap();
-    config.save_to(&config_file).unwrap();
+    config.save_to(config_file).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&config_file)
+        .open(config_file)
         .unwrap()
         .set_times(
             std::fs::FileTimes::new()
                 .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)),
         )
         .unwrap();
+}
+
+/// A nested child removed by a DIRECT repos.json edit (never reported to
+/// this serve) must still restart the containing parent's watcher: the
+/// reload diff is consumed by whichever caller fires first, so the removed
+/// pairs are parked in the state for the reaper instead of travelling in a
+/// return value. Regression guard for the containing-watcher restart on
+/// external edits — an early `config_snapshot()` between the edit and the
+/// sweep is exactly the shape that used to swallow the diff.
+#[tokio::test]
+#[serial]
+async fn reaper_restarts_containing_watcher_after_external_child_removal() {
+    let (_tmp, _env, state, child, config_file) = nested_parent_child_state().await;
+    let parent = _tmp.path().join("umbrella");
+
+    rewrite_registry_without_child(&config_file, &parent);
 
     // An early consumer eats the mtime diff; the parked pairs must survive.
     let _ = state.config_snapshot();
@@ -5307,6 +5346,62 @@ async fn reaper_restarts_containing_watcher_after_external_child_removal() {
     assert!(
         restarted.watcher_nested_roots_for_tests().await.is_empty(),
         "the restarted watcher must match the registry again (child gone)"
+    );
+    let _ = child;
+}
+
+/// A containing restart deferred because the parent was mid-indexing must
+/// still fire on a later sweep: the re-parked entry is keyed by the CHANGED
+/// child's alias, because the restart helper's filter excludes the changed
+/// alias itself — parking the container's alias dropped exactly the repo
+/// that needed the restart, and the stale exclusion survived forever.
+#[tokio::test]
+#[serial]
+async fn reaper_defers_containing_restart_while_parent_is_indexing() {
+    let (_tmp, _env, state, _child, config_file) = nested_parent_child_state().await;
+    let parent = _tmp.path().join("umbrella");
+
+    rewrite_registry_without_child(&config_file, &parent);
+    let _ = state.config_snapshot();
+
+    // Mid-indexing: the sweep must defer the restart and never drain the
+    // container (a restart-pending entry is not a removal).
+    assert!(state.begin_indexing("umbrella", IndexingOwner::Reindex));
+    state.reaper_sweep().await;
+    assert!(
+        state.repos.contains_key("umbrella"),
+        "a deferred restart must not drain the container"
+    );
+    assert_eq!(
+        {
+            let entry = state.repos.get("umbrella").unwrap();
+            match entry.value() {
+                RepoState::Write {
+                    index_manager: Some(im),
+                    ..
+                } => im.watcher_nested_roots_for_tests().await,
+                other => panic!("parent must stay Write with a manager: {other:?}"),
+            }
+        },
+        vec![crate::cache::normalize_path(
+            &_tmp.path().join("umbrella/tools/audit"),
+        )],
+        "mid-indexing, the stale exclusion survives until the restart can run"
+    );
+    state.end_indexing("umbrella", IndexingOwner::Reindex);
+
+    state.reaper_sweep().await;
+    let entry = state.repos.get("umbrella").expect("parent stays open");
+    let RepoState::Write {
+        index_manager: Some(restarted),
+        ..
+    } = entry.value()
+    else {
+        panic!("the deferred restart must leave the parent Write with a manager");
+    };
+    assert!(
+        restarted.watcher_nested_roots_for_tests().await.is_empty(),
+        "the deferred restart must fire once the indexing marker clears"
     );
 }
 

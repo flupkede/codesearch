@@ -845,8 +845,23 @@ impl ServeState {
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect();
-        self.drain_aliases(&removed.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>())
-            .await;
+        // A parked pair can go stale: an alias removed by an external edit
+        // and re-registered before this sweep must keep its live state (the
+        // open entry and its in-flight build share one token) — drain only
+        // what is still unregistered. The containing-watcher restart runs
+        // for every pair either way: a container whose exclusion set was
+        // built while the child was absent still needs the re-derived set.
+        let still_gone: Vec<String> = removed
+            .iter()
+            .filter(|(alias, _)| {
+                self.config
+                    .read()
+                    .map(|c| !c.repos.contains_key(alias))
+                    .unwrap_or(true)
+            })
+            .map(|(a, _)| a.clone())
+            .collect();
+        self.drain_aliases(&still_gone).await;
         // The watchers of open repos that contained a removed root hold a
         // construction-time nested-root snapshot: recreate them so the set
         // matches the registry again. The restart's refresh re-walks the
@@ -3079,14 +3094,17 @@ impl ServeState {
             }
             // A repo mid-indexing owns its watcher window (the rebuild clears
             // the stores a concurrent refresh would race; compact_repo
-            // refuses the same way). Re-park as a restart-pending entry: the
+            // refuses the same way). Re-park as a restart-pending entry,
+            // keyed by the CHANGED child's alias — the helper's filter
+            // excludes the changed alias itself, so parking the container
+            // here would drop exactly the repo that needs the restart. The
             // reaper's next sweep retries once the marker clears or
             // self-heals. Never parked as a removal — the container is alive.
             if self.is_indexing(&alias) {
                 self.watcher_restarts_pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((alias.clone(), changed_root.to_path_buf()));
+                    .push((changed_alias.to_string(), changed_root.to_path_buf()));
                 continue;
             }
             let Some(stores) = self.stop_fsw(&alias) else {
@@ -4150,6 +4168,13 @@ impl ServeState {
                 self.fsw_tasks.insert(alias.to_string(), fsw_handle);
 
                 if let Some(mut entry) = self.repos.get_mut(alias) {
+                    // A raced second restart may have installed a newer task
+                    // while this one awaited the old task's exit: cancel its
+                    // token before overwriting, so the surviving watcher is
+                    // always the cancellable one this block installs.
+                    if let RepoState::Write { cancel_token, .. } = entry.value() {
+                        cancel_token.cancel();
+                    }
                     *entry.value_mut() = RepoState::Write {
                         stores,
                         index_manager: Some(im_arc),
