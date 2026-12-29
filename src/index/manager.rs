@@ -693,7 +693,8 @@ impl IndexManager {
 
         // Create file watcher (but don't start it yet)
         debug!("👀 Creating file watcher...");
-        let watcher = FileWatcher::new(path_buf.clone());
+        let watcher = FileWatcher::new(path_buf.clone())
+            .with_nested_roots(super::nested_registered_roots_for(&path_buf));
         let watcher = Arc::new(Mutex::new(watcher));
 
         // Create Git HEAD watcher for branch change detection
@@ -794,7 +795,8 @@ impl IndexManager {
 
         // Create file watcher (but don't start it yet)
         debug!("👀 Creating file watcher...");
-        let watcher = FileWatcher::new(path_buf.clone());
+        let watcher = FileWatcher::new(path_buf.clone())
+            .with_nested_roots(super::nested_registered_roots_for(&path_buf));
         let watcher = Arc::new(Mutex::new(watcher));
 
         // Create Git HEAD watcher for branch change detection
