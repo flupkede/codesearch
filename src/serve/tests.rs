@@ -7081,6 +7081,74 @@ fn status_response_without_new_keys_still_deserializes() {
     assert!(!response.rust_helper);
 }
 
+#[test]
+fn warmup_pending_wait_requires_db_and_yields_to_active_states() {
+    let (_tmp, repo_path, bare) = state_with_repo("waitrepo");
+    let state = Arc::new(bare);
+    let label = || {
+        state
+            .repo_statuses_lightweight()
+            .into_iter()
+            .find(|(alias, _)| alias == "waitrepo")
+            .expect("waitrepo row")
+            .1
+            .status
+    };
+    let pending = WarmupPendingGuard::new(&state, &["waitrepo".to_string()]);
+
+    assert_eq!(label(), RepoStateLabel::NoIndex);
+    std::fs::create_dir_all(repo_path.join(DB_DIR_NAME)).unwrap();
+    assert_eq!(label(), RepoStateLabel::Wait);
+
+    assert!(state.begin_indexing("waitrepo", IndexingOwner::Reindex));
+    assert_eq!(label(), RepoStateLabel::Indexing);
+    state.end_indexing("waitrepo", IndexingOwner::Reindex);
+    state.indexing_last_active.remove("waitrepo");
+    assert_eq!(label(), RepoStateLabel::Wait);
+
+    state
+        .repos
+        .insert("waitrepo".to_string(), RepoState::Conflicted);
+    assert_eq!(label(), RepoStateLabel::Error);
+    state.repos.remove("waitrepo");
+
+    pending.complete("waitrepo");
+    assert_eq!(label(), RepoStateLabel::Idle);
+}
+
+#[test]
+fn warmup_pending_guard_clears_the_queue_on_drop() {
+    let (_tmp, _repo_path, bare) = state_with_repo("cancelrepo");
+    let state = Arc::new(bare);
+    let aliases = vec!["cancelrepo".to_string(), "other".to_string()];
+    {
+        let _pending = WarmupPendingGuard::new(&state, &aliases);
+        assert!(state.warmup_pending.contains("cancelrepo"));
+        assert!(state.warmup_pending.contains("other"));
+    }
+    assert!(!state.warmup_pending.contains("cancelrepo"));
+    assert!(!state.warmup_pending.contains("other"));
+}
+
+#[tokio::test]
+async fn warmup_wait_status_uses_the_shared_http_wire_label() {
+    let (_tmp, repo_path, bare) = state_with_repo("wirewait");
+    let state = Arc::new(bare);
+    std::fs::create_dir_all(repo_path.join(DB_DIR_NAME)).unwrap();
+    let _pending = WarmupPendingGuard::new(&state, &["wirewait".to_string()]);
+    state.status_snapshot.store(state.compute_status_snapshot());
+
+    let res = status_handler(axum::extract::State(state)).await;
+    let repo = res.0["repos"]
+        .as_array()
+        .expect("repos array")
+        .iter()
+        .find(|r| r["alias"] == "wirewait")
+        .expect("wirewait row");
+    assert_eq!(repo["status"], "wait");
+    assert_eq!(repo["lock_mode"], "—");
+}
+
 /// Tripwire (todo #317): recorded find_impact latency, cold-open counts and
 /// the graph-dirty sample must surface in the lightweight status pass —
 /// these are the fields `/status` renders, so a starvation regression is

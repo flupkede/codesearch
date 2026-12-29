@@ -58,7 +58,7 @@ pub struct RepoRow {
     /// actions and the info lookup). `None` everywhere else.
     pub display_name: Option<String>,
     /// Human-readable status: "open", "warm", "readonly", "idle" (wire "idle"/"closed":
-    /// index on disk, repo unloaded — resting, not indexing), "indexing", "error", "no_index"
+    /// index on disk, repo unloaded — resting, not indexing), "wait", "indexing", "error", "no_index"
     pub status: String,
     /// C# index status: "none", "ready", "indexing", "error" (empty also treated as none)
     pub csharp_index: String,
