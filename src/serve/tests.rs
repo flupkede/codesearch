@@ -11278,6 +11278,86 @@ fn warmup_partition_gates_on_persisted_age() {
     assert_eq!(warm, vec!["ahead".to_string()]);
 }
 
+#[tokio::test]
+#[serial]
+async fn phase_1_warmup_marks_only_selected_aliases_and_completes_each_attempt() {
+    use RepoStateLabel::{Idle, Wait};
+
+    let (_home, _home_guard) = isolated_codesearch_home();
+    let _age = crate::testing::EnvRestore::set(&[(crate::constants::WARMUP_MAX_AGE_DAYS_ENV, "5")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = ReposConfig::default();
+    for alias in ["a-ok", "b-err", "c-ok", "stale"] {
+        let path = tmp.path().join(alias);
+        std::fs::create_dir_all(path.join(DB_DIR_NAME)).unwrap();
+        config
+            .register_with_alias(path, Some(alias.to_string()))
+            .unwrap();
+    }
+    let config_file = tmp.path().join("repos.json");
+    config.save_to(&config_file).unwrap();
+    let state = Arc::new(ServeState::new(config, Some(config_file)));
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    let now = ServeState::unix_now_ms();
+    let access_path = ServeState::access_times_path().expect("isolated codesearch home");
+    crate::vectordb::atomic_write_json(
+        &access_path,
+        &serde_json::json!({
+            "a-ok": now,
+            "b-err": now - 1_000,
+            "c-ok": now - 2_000,
+            "stale": now - 10 * DAY_MS,
+        }),
+    )
+    .unwrap();
+
+    let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&observations);
+    let observed_state = Arc::clone(&state);
+    state
+        .run_phase_1_warmup_all_with(move |alias| {
+            let observed = Arc::clone(&observed);
+            let state = Arc::clone(&observed_state);
+            async move {
+                let labels: Vec<(String, RepoStateLabel)> = state
+                    .repo_statuses_lightweight()
+                    .into_iter()
+                    .map(|(alias, info)| (alias, info.status))
+                    .collect();
+                observed.lock().unwrap().push((alias.clone(), labels));
+                if alias == "b-err" {
+                    Err("injected warmup failure".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+
+    let recorded = observations.lock().unwrap();
+    assert_eq!(recorded.len(), 3, "the stale repo must never warm");
+    let expected = [
+        ("a-ok", [Wait, Wait, Wait, Idle]),
+        ("b-err", [Idle, Wait, Wait, Idle]),
+        ("c-ok", [Idle, Idle, Wait, Idle]),
+    ];
+    for ((alias, labels), (expected_alias, expected_labels)) in recorded.iter().zip(expected) {
+        assert_eq!(alias.as_str(), expected_alias);
+        let actual: Vec<RepoStateLabel> = labels.iter().map(|(_, label)| *label).collect();
+        assert_eq!(actual, expected_labels, "observation for {alias}");
+    }
+    drop(recorded);
+
+    assert!(state.warmup_pending.is_empty());
+    let final_labels: Vec<RepoStateLabel> = state
+        .repo_statuses_lightweight()
+        .into_iter()
+        .map(|(_, info)| info.status)
+        .collect();
+    assert_eq!(final_labels, vec![Idle, Idle, Idle, Idle]);
+}
+
 #[test]
 fn access_times_sidecar_round_trip_and_corruption_tolerance() {
     let tmp = tempfile::tempdir().unwrap();

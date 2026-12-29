@@ -2469,6 +2469,19 @@ impl ServeState {
     /// Phase 1: warm all repos sequentially, awaiting incremental refresh per repo.
     /// Stale entries (database missing or repo path gone) are auto-pruned from repos.json.
     pub(crate) async fn run_phase_1_warmup_all(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        self.run_phase_1_warmup_all_with(move |alias| {
+            let state = Arc::clone(&state);
+            async move { state.warmup_repo(&alias).await }
+        })
+        .await;
+    }
+
+    async fn run_phase_1_warmup_all_with<F, Fut>(self: &Arc<Self>, warmup: F)
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), String>>,
+    {
         // Order by persisted last use: the repos an agent actively queried
         // before the restart warm first. Registry order was effectively random
         // (HashMap keys), so the working set reliably warmed last. A repo with
@@ -2510,7 +2523,7 @@ impl ServeState {
         let mut pruned: Vec<String> = Vec::new();
 
         for alias in &aliases {
-            match self.warmup_repo(alias).await {
+            match warmup(alias.clone()).await {
                 Ok(()) => info!("phase-1: warmed '{}'", alias),
                 Err(e) => {
                     // Auto-prune stale entries where the database or repo path no longer exists.
