@@ -6264,46 +6264,20 @@ struct IndexingResponse {
     waited_ms: u64,
 }
 
-/// Component-boundary prefix match: does `target` lie inside `root`?
-///
-/// `/x/xy` must NOT match root `/x` — comparing components (not string
-/// prefixes) makes the boundary exact. On Windows the comparison is
-/// case-insensitive (`repos.json` may record a different case than the
-/// caller's path); on other platforms it is exact.
-fn path_contains(target: &Path, root: &Path) -> bool {
-    let t: Vec<_> = target.components().collect();
-    let r: Vec<_> = root.components().collect();
-    if r.len() > t.len() {
-        return false;
-    }
-    let eq = |a: &std::path::Component<'_>, b: &std::path::Component<'_>| {
-        if a == b {
-            return true;
-        }
-        if cfg!(windows) {
-            a.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-        } else {
-            false
-        }
-    };
-    r.iter().zip(t.iter()).all(|(a, b)| eq(a, b))
-}
-
 /// Resolve `target` to the registered repo that contains it.
 ///
 /// Longest root wins, so nested registered repos (a repo inside another
 /// repo's tree) resolve to the inner one. Returns `None` for paths outside
 /// every registered repo (including relative paths — callers must pass
-/// absolute paths).
+/// absolute paths). The component-boundary containment test lives in
+/// `crate::file::path_contains`, shared with the walker/watcher exclusion.
 fn containing_repo_alias(
     repos: &std::collections::HashMap<String, PathBuf>,
     target: &Path,
 ) -> Option<String> {
     repos
         .iter()
-        .filter(|(_, root)| path_contains(target, root))
+        .filter(|(_, root)| crate::file::path_contains(target, root))
         .max_by_key(|(_, root)| root.components().count())
         .map(|(alias, _)| alias.clone())
 }

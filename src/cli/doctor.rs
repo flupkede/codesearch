@@ -345,7 +345,8 @@ fn check_file_integrity(db_path: &Path, project_path: &Path) -> CheckResult {
     let stale_count = stale_files.len();
 
     // Walk disk to find all indexable files (uses the real FileWalker)
-    let walker = crate::file::FileWalker::new(project_path.to_path_buf());
+    let walker = crate::file::FileWalker::new(project_path.to_path_buf())
+        .with_nested_roots(crate::index::nested_registered_roots_for(project_path));
     let files = match walker.walk() {
         Ok((files, _)) => files,
         Err(e) => {

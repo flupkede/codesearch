@@ -38,6 +38,21 @@ pub use build_log::BuildLog;
 mod key_migration;
 pub(crate) use key_migration::repair_legacy_index;
 
+/// Registered roots strictly inside `codebase_path`, from the global
+/// registry — the walker/watcher exclusion set for this repo: a nested
+/// registered repo's subtree belongs to that repo's index alone, so the
+/// parent neither walks nor watches it (mirror of longest-root-wins query
+/// routing). Empty when the registry is unavailable or nothing nests here.
+pub fn nested_registered_roots_for(codebase_path: &Path) -> Vec<PathBuf> {
+    match crate::db_discovery::load_repos_config() {
+        Ok(config) => crate::file::nested_registered_roots(codebase_path, &config.repos),
+        Err(e) => {
+            debug!("Registry unavailable, no nested-root exclusion: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
 /// Live indexing-progress registry (serve-state only; see module docs).
 pub mod progress;
 

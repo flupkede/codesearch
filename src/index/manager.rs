@@ -1015,9 +1015,14 @@ impl IndexManager {
         // traversal). Offload it to `spawn_blocking` so it does not block tokio
         // worker threads during warmup.
         let codebase = codebase_path.to_path_buf();
-        let (files, _stats) = tokio::task::spawn_blocking(move || FileWalker::new(codebase).walk())
-            .await
-            .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
+        let nested_roots = super::nested_registered_roots_for(codebase_path);
+        let (files, _stats) = tokio::task::spawn_blocking(move || {
+            FileWalker::new(codebase)
+                .with_nested_roots(nested_roots)
+                .walk()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
 
         // Find changed and deleted files
         let mut changed_files = Vec::new();
@@ -3422,10 +3427,14 @@ impl IndexManager {
             // Phase 1: Discover current files on disk.
             // `walk()` is synchronous + I/O-heavy — offload off the async executor.
             let codebase = codebase_path.to_path_buf();
-            let (files, stats) =
-                tokio::task::spawn_blocking(move || FileWalker::new(codebase).walk())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
+            let nested_roots = super::nested_registered_roots_for(codebase_path);
+            let (files, stats) = tokio::task::spawn_blocking(move || {
+                FileWalker::new(codebase)
+                    .with_nested_roots(nested_roots)
+                    .walk()
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
             info!(
                 "🔍 Branch refresh: discovered {} indexable files ({} skipped)",
                 files.len(),
