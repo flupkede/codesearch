@@ -825,7 +825,15 @@ impl ServeState {
             warn!("reaper config reload failed: {e}");
             Vec::new()
         });
-        self.drain_removed_repos(&removed).await;
+        self.drain_aliases(&removed.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>())
+            .await;
+        // The watchers of open repos that contained a removed root hold a
+        // construction-time nested-root snapshot: recreate them so the set
+        // matches the registry again. The restart's refresh re-walks the
+        // now-unexcluded subtree, so the parent's index regains the content.
+        for (alias, path) in &removed {
+            self.restart_fsw_of_containing_repos(alias, path).await;
+        }
         // Reconcile beyond the mtime-gated diff: a config edit landing inside
         // a cold open re-creates a ghost AFTER the reload consumed the mtime
         // (the open's insert into `repos` happens last), and the diff-based
@@ -848,7 +856,7 @@ impl ServeState {
                 Vec::new()
             }
         };
-        self.drain_removed_repos(&ghosts).await;
+        self.drain_aliases(&ghosts).await;
         let evicted = self.evict_idle_repos().await;
         self.sweep_index_tasks();
         self.recover_readonly_fallbacks();
@@ -2854,7 +2862,8 @@ impl ServeState {
 
     /// Reload repos config from disk if the file has changed.
     ///
-    /// Returns the aliases the new config dropped. This fn deliberately does
+    /// Returns the (alias, registered path) pairs the new config dropped.
+    /// This fn deliberately does
     /// NOT touch the open state for them: the query-path callers only need
     /// the config view, and dropping an open repo here would detach its FSW
     /// task — an unbounded drain holding the LMDB env and the repo's
@@ -2863,7 +2872,7 @@ impl ServeState {
     /// calls [`Self::drain_removed_repos`], which cancels, removes and
     /// JOINS, so the handles are released within the cooperative budget even
     /// when no query ever comes.
-    fn reload_if_changed(&self) -> anyhow::Result<Vec<String>> {
+    fn reload_if_changed(&self) -> anyhow::Result<Vec<(String, PathBuf)>> {
         let config_path = match self.config_path_override.as_ref() {
             Some(p) => p.clone(),
             None => match ReposConfig::path() {
@@ -2908,16 +2917,20 @@ impl ServeState {
             }
         };
 
-        // Compute removed aliases under read lock (don't hold it long)
-        let removed: Vec<String> = {
+        // Compute removed aliases with their registered paths under read
+        // lock (don't hold it long). The path is the one the OLD config
+        // registered: the drain needs it to restart the watchers of open
+        // repos that contained the removed root (their nested-root exclusion
+        // set is a construction-time snapshot).
+        let removed: Vec<(String, PathBuf)> = {
             let old = self
                 .config
                 .read()
                 .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
             old.repos
-                .keys()
-                .filter(|k| !new_config.repos.contains_key(*k))
-                .cloned()
+                .iter()
+                .filter(|(k, _)| !new_config.repos.contains_key(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
 
@@ -2943,19 +2956,20 @@ impl ServeState {
         Ok(removed)
     }
 
-    /// Drop the repos a config reload removed, and join their FSW tasks.
+    /// Drop the given aliases' open state and join their FSW tasks.
     ///
-    /// The reaper is the only caller: it is the one component that must make
-    /// the handles GONE, not merely cancelled. An `index rm` that did not
-    /// reach this serve (a direct repos.json edit, `--keep-config`, serve
-    /// briefly unreachable at rm time) leaves the repo open here — LMDB mmap
-    /// plus the FSW task's directory-watch handle on the worktree — and the
-    /// agent deleting that worktree right after trips over both until this
-    /// drain runs (≤ one reaper interval, no query needed). The join is
-    /// bounded, so a stuck task detaches with a warning instead of wedging
-    /// the reaper.
-    async fn drain_removed_repos(&self, removed: &[String]) {
-        for alias in removed {
+    /// Callers are the components that must make the handles GONE, not
+    /// merely cancelled: the reaper's reload diff and ghost reconcile, and
+    /// the query-path backstop for a removed alias still open. An
+    /// `index rm` that did not reach this serve (a direct repos.json edit,
+    /// `--keep-config`, serve briefly unreachable at rm time) leaves the
+    /// repo open here — LMDB mmap plus the FSW task's directory-watch
+    /// handle on the worktree — and the agent deleting that worktree right
+    /// after trips over both until this drain runs (≤ one reaper interval,
+    /// no query needed). The join is bounded, so a stuck task detaches with
+    /// a warning instead of wedging the reaper.
+    async fn drain_aliases(&self, aliases: &[String]) {
+        for alias in aliases {
             // Remove first, cancel second — safe here: the token is shared
             // with the task, and restart_fsw refuses an alias absent from
             // config, so no restarted task can outlive the drain. (The old
@@ -2970,6 +2984,65 @@ impl ServeState {
             self.last_access.remove(alias);
             self.await_fsw_shutdown(alias).await;
             tracing::info!("🕐 Drained repo '{}' (removed from repos config)", alias);
+        }
+    }
+
+    /// Restart the FSW of every open repo whose root contains `changed_root`.
+    ///
+    /// A watcher's nested-root exclusion set is a construction-time snapshot
+    /// of the registry: registering or unregistering a repo INSIDE another
+    /// repo's root leaves the container's live watcher stale — still watching
+    /// a newly registered child, or still ignoring a removed one (whose files
+    /// would then be in no index at all). Recreating the watcher re-derives
+    /// the set, and the restart's refresh re-walks with it. Warm repos have
+    /// no watcher yet and derive a fresh one on their next Warm→Write.
+    async fn restart_fsw_of_containing_repos(
+        self: &Arc<Self>,
+        changed_alias: &str,
+        changed_root: &Path,
+    ) {
+        let changed = PathBuf::from(crate::cache::normalize_path(changed_root));
+        let affected: Vec<String> = {
+            let config = match self.config.read() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("Config lock poisoned, skipping watcher restart: {}", e);
+                    return;
+                }
+            };
+            config
+                .repos
+                .iter()
+                .filter(|(alias, root)| {
+                    alias.as_str() != changed_alias
+                        && crate::file::path_contains(
+                            &changed,
+                            &PathBuf::from(crate::cache::normalize_path(root)),
+                        )
+                })
+                .map(|(alias, _)| alias.clone())
+                .collect()
+        };
+        for alias in affected {
+            // Only a Write-state repo has a live watcher to stale; Warm has
+            // none and stop_fsw would hand back its stores without a token
+            // to cancel, turning the restart into an unintended Warm→Write.
+            let is_write = self
+                .repos
+                .get(&alias)
+                .map(|e| matches!(e.value(), RepoState::Write { .. }))
+                .unwrap_or(false);
+            if !is_write {
+                continue;
+            }
+            let Some(stores) = self.stop_fsw(&alias) else {
+                continue;
+            };
+            tracing::info!(
+                "Restarting FSW of '{}' to pick up the registry change under its root",
+                alias
+            );
+            self.restart_fsw(&alias, stores).await;
         }
     }
 
@@ -2994,7 +3067,7 @@ impl ServeState {
     /// to its local path, which cannot release serve's LMDB mmap or FSW watch
     /// handle: the worktree stayed undeletable until the idle eviction.
     pub(crate) async fn remove_repo_with_budget(
-        &self,
+        self: &Arc<Self>,
         alias: &str,
         index_task_budget: Duration,
         keep_config: bool,
@@ -3046,18 +3119,27 @@ impl ServeState {
         // wants the files gone and the handles released, but the registration
         // kept (CLI `--keep-config` semantics).
         if !keep_config {
-            let mut config = self
-                .config
-                .write()
-                .map_err(|e| anyhow::anyhow!("Config lock poisoned: {}", e))?;
-            config.unregister_alias(alias);
-            if let Err(e) = self.persist_config(&config) {
-                tracing::warn!(
-                    "Failed to save repos config after removing '{}': {}",
-                    alias,
-                    e
-                );
+            {
+                let mut config = self
+                    .config
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("Config lock poisoned: {}", e))?;
+                config.unregister_alias(alias);
+                if let Err(e) = self.persist_config(&config) {
+                    tracing::warn!(
+                        "Failed to save repos config after removing '{}': {}",
+                        alias,
+                        e
+                    );
+                }
             }
+
+            // The watchers of open repos that contained the removed root hold
+            // a construction-time nested-root snapshot: recreate them so the
+            // removed subtree is watched and re-walked again. Outside the
+            // guard block above: the guard is not Send and the restart awaits.
+            self.restart_fsw_of_containing_repos(alias, &project_path)
+                .await;
         }
 
         // 4. Delete the database directory with retries.
@@ -4322,7 +4404,12 @@ impl ServeState {
                 .map(|c| !c.repos.contains_key(alias))
                 .unwrap_or(false)
         {
-            self.drain_removed_repos(&[alias.to_string()]).await;
+            // Path-less backstop: this drain runs when a query hits a
+            // removed alias before the reaper's sweep. The removed root's
+            // path is unknown here (the config already dropped it), so the
+            // containing watcher's restart waits for the reaper's paired
+            // reload diff instead of skipping it entirely.
+            self.drain_aliases(&[alias.to_string()]).await;
             return Err(format!("Unknown alias '{}'", alias));
         }
 
@@ -8221,6 +8308,14 @@ async fn add_repo_handler(
 
         alias
     };
+
+    // Watchers of open repos containing the new root hold a construction-time
+    // nested-root snapshot: recreate them so the new child's subtree is
+    // excluded again. Kept outside the config-guard block above: the guard is
+    // not Send and the restart awaits.
+    state
+        .restart_fsw_of_containing_repos(&alias, &canonical_path)
+        .await;
 
     // Open stores INLINE (fast -- just creates dirs + opens LMDB/Tantivy handles).
     // This eliminates the LMDB double-open race that occurred when the old

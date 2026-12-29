@@ -148,6 +148,14 @@ impl FileWatcher {
         self
     }
 
+    /// Test-only readback of the nested-root exclusion set, so wiring tests
+    /// can assert what the constructor actually passed (the gate itself is
+    /// pinned by the injected-roots tests below).
+    #[cfg(test)]
+    pub(crate) fn nested_roots_for_tests(&self) -> &[PathBuf] {
+        &self.nested_roots
+    }
+
     /// Test-only hook: make `start` block until the flag flips, so tests can
     /// pin the cancellable-start behavior (todo #330).
     #[cfg(test)]

@@ -4573,3 +4573,50 @@ mod index_status_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod nested_registry_tests {
+    use super::nested_registered_roots_for;
+    use crate::db_discovery::repos::ReposConfig;
+    use crate::testing::EnvRestore;
+    use serial_test::serial;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    /// The registry-derived exclusion set: a nested registered repo's root
+    /// comes out of the env-pointed registry, the parent's own root does
+    /// not. Mutation guard: an empty return here silently disables the
+    /// whole exclusion across every walker and watcher call site.
+    #[test]
+    #[serial]
+    fn nested_registered_roots_for_reads_the_registry() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("umbrella");
+        let child = parent.join("tools/audit");
+        std::fs::create_dir_all(&child).unwrap();
+        let repos_path = temp.path().join("repos.json");
+        ReposConfig {
+            repos: HashMap::from([
+                ("umbrella".to_string(), parent.clone()),
+                ("audit".to_string(), child.clone()),
+            ]),
+            ..Default::default()
+        }
+        .save_to(&repos_path)
+        .unwrap();
+        let _env = EnvRestore::set(&[(
+            crate::constants::REPOS_CONFIG_ENV,
+            repos_path.to_str().unwrap(),
+        )]);
+
+        assert_eq!(
+            nested_registered_roots_for(&parent),
+            vec![PathBuf::from(crate::cache::normalize_path(&child))],
+        );
+        assert!(
+            nested_registered_roots_for(&child).is_empty(),
+            "the parent is never inside its own child"
+        );
+    }
+}

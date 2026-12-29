@@ -101,10 +101,10 @@ finalized in place with a date — no renaming/migration step needed.
   `containing_repo_alias` already applies to query routing and share one component-boundary,
   UNC- and case-tolerant `path_contains` (moved from serve to `core::file`). Registration stays
   allowed (worktree discovery already refuses nesting); the exclusion set is read from
-  `repos.json` at each walk/watcher construction. Known limits: a child registered while the
-  parent's watcher is already alive stays watcher-visible until that watcher is recreated (idle
-  eviction/reopen or restart); and an existing parent index keeps its already-indexed child
-  content — removal detection is tracked-but-not-on-disk — so run one
+  `repos.json` at each walk/watcher construction. Registering or unregistering a repo inside a
+  live parent's root also restarts that parent's FSW, so the exclusion set never goes stale in
+  either direction. An existing parent index keeps its already-indexed child content (removal
+  detection is tracked-but-not-on-disk), so run one
   `codesearch index reindex --force` per affected parent (CLI, TUI or HTTP) to purge it.
 
 - **Fresh worktrees index in seconds instead of ~25 min (todo #392).** The persistent

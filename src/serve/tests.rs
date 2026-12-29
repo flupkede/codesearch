@@ -497,6 +497,7 @@ async fn remove_repo_reports_db_deleted_when_delete_succeeds() {
     // Put a file in the DB dir so delete has real work.
     std::fs::write(db_path.join("data.mdb"), "fake").unwrap();
 
+    let state = Arc::new(state);
     let outcome = state
         .remove_repo_with_budget(
             "somerepo",
@@ -546,6 +547,7 @@ async fn remove_repo_releases_cache_only_shared_env_before_delete() {
         "precondition: the cached env is alive before the removal"
     );
 
+    let state = Arc::new(state);
     let outcome = state
         .remove_repo_with_budget(
             "cachewipe",
@@ -701,6 +703,7 @@ async fn remove_repo_reports_db_locked_when_delete_fails() {
     let db_path = repo_path.join(DB_DIR_NAME);
     std::fs::write(&db_path, "not a directory").unwrap();
 
+    let state = Arc::new(state);
     let outcome = state
         .remove_repo_with_budget(
             "somerepo",
@@ -735,6 +738,7 @@ async fn remove_repo_quarantines_db_dir_when_delete_budget_expires() {
     let db_path = repo_path.join(DB_DIR_NAME);
     std::fs::write(&db_path, "not a directory").unwrap();
 
+    let state = Arc::new(state);
     let outcome = state
         .remove_repo_with_budget(
             "ghostrepo",
@@ -921,6 +925,7 @@ async fn remove_repo_during_active_build_self_cleans_db_dir() {
     );
 
     // remove_repo lands WHILE the spawn_blocking build is still sleeping.
+    let state = Arc::new(state);
     let outcome = state
         .remove_repo_with_budget(
             "buildrepo",
@@ -5225,7 +5230,11 @@ async fn reload_reports_removed_aliases_and_swaps_the_config() {
         .unwrap();
 
     let removed = state.reload_if_changed().expect("reload must succeed");
-    assert_eq!(removed, vec!["gone".to_string()]);
+    assert_eq!(
+        removed.iter().map(|(alias, _)| alias).collect::<Vec<_>>(),
+        vec!["gone"],
+        "the removed alias is reported, paired with its registered path"
+    );
     assert!(
         !state.config_snapshot().repos.contains_key("gone"),
         "the swapped-in config must no longer register the alias"
@@ -9191,6 +9200,7 @@ async fn remove_repo_defers_db_delete_while_index_task_is_still_running() {
         },
     );
 
+    let state = Arc::new(state);
     let outcome = state
         .remove_repo_with_budget("slowrepo", Duration::from_millis(100), false)
         .await

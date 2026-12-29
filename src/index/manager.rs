@@ -3943,6 +3943,50 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::RwLock;
 
+    /// The watcher a constructor builds must carry the registry-derived
+    /// nested-root exclusion. Mutation guard: dropping the
+    /// `with_nested_roots` wiring here (or emptying the helper) must fail
+    /// here — the gate itself is pinned by the injected-roots tests in
+    /// watch/mod.rs.
+    #[tokio::test]
+    #[serial]
+    async fn constructor_wires_registry_nested_roots_into_the_watcher() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("umbrella");
+        let child = parent.join("tools/audit");
+        std::fs::create_dir_all(&child).unwrap();
+        let repos_path = temp.path().join("repos.json");
+        crate::db_discovery::repos::ReposConfig {
+            repos: std::collections::HashMap::from([
+                ("umbrella".to_string(), parent.clone()),
+                ("audit".to_string(), child.clone()),
+            ]),
+            ..Default::default()
+        }
+        .save_to(&repos_path)
+        .unwrap();
+        let _env = crate::testing::EnvRestore::set(&[(
+            crate::constants::REPOS_CONFIG_ENV,
+            repos_path.to_str().unwrap(),
+        )]);
+
+        let db_path = parent.join(DB_DIR_NAME);
+        std::fs::create_dir_all(&db_path).unwrap();
+        crate::cache::FileMetaStore::new("test-model".to_string(), 4)
+            .save(&db_path)
+            .unwrap();
+        let stores = create_test_stores(&db_path, 4).await;
+
+        let im = IndexManager::new_without_refresh(&parent, stores.into(), None)
+            .await
+            .expect("manager with an existing index");
+        assert_eq!(
+            im.watcher.lock().await.nested_roots_for_tests().to_vec(),
+            vec![PathBuf::from(crate::cache::normalize_path(&child))],
+            "the constructor must pass the registry-derived nested roots"
+        );
+    }
+
     /// The watcher must classify every restore input by file NAME,
     /// case-insensitively (NuGet honours lowercase nuget.config on
     /// case-sensitive filesystems), and must not classify lookalikes.
