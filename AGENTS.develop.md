@@ -244,7 +244,6 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 | Branch | Description |
 |---|
 | `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
-| `fix/nested-repo-double-watch` | todo #362 nested registered repos: parent walker+watcher exclusion |
 
 ---
 

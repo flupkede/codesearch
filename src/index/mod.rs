@@ -789,7 +789,8 @@ async fn index_with_options(
     log_print!("{}", "-".repeat(60));
 
     let start = Instant::now();
-    let walker = FileWalker::new(project_path.clone());
+    let walker = FileWalker::new(project_path.clone())
+        .with_nested_roots(nested_registered_roots_for(&project_path));
     let (mut files, stats) = walker.walk()?;
     let discovery_duration = start.elapsed();
 
