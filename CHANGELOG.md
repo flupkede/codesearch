@@ -37,6 +37,8 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Added
 
+- **Phase-1 warmup queue shows `wait`.** Repositories selected for the startup warmup now display `wait` before their turn; repositories skipped by the age gate stay `idle`. Existing `open`/`indexing`/`error` states take precedence, completion or cancellation clears the label, and HTTP, the embedded and standalone TUIs and MCP status share it. Aggregate MCP status counts waiting DB-backed repositories as indexed and searchable.
+
 - **Rust resident freshness for `find_impact` (todo #384).** A resident rust-analyzer no longer
   answers from a stale view: every query first diffs the working tree against the batch
   rebuild's start (a new START meta key) and forwards changed/deleted files to the resident
