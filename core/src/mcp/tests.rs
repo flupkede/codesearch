@@ -3124,7 +3124,7 @@ fn index_status_summary_reports_error_when_every_store_failed() {
 
 #[test]
 fn aggregate_serve_index_status_counts_idle_repos_as_indexed() {
-    let (indexed, status, message) = super::aggregate_serve_index_status(26, 1, 0, 0, 26);
+    let (indexed, status, message) = super::aggregate_serve_index_status(26, 1, 0, 0, 0, 26);
     assert!(indexed, "an all-idle hub is still searchable");
     assert_eq!(status, "ready");
     assert!(
@@ -3134,8 +3134,21 @@ fn aggregate_serve_index_status_counts_idle_repos_as_indexed() {
 }
 
 #[test]
+fn aggregate_serve_index_status_counts_waiting_repos_as_indexed() {
+    let (indexed, status, message) = super::aggregate_serve_index_status(38, 1, 0, 0, 15, 23);
+    assert!(indexed, "waiting repos still have their index on disk");
+    assert_eq!(status, "ready");
+    assert!(
+        message.contains("Indexed and searchable: 38")
+            && message.contains("Wait: 15")
+            && message.contains("Idle: 23"),
+        "got: {message}"
+    );
+}
+
+#[test]
 fn aggregate_serve_index_status_reports_no_index_when_nothing_is_on_disk() {
-    let (indexed, status, message) = super::aggregate_serve_index_status(3, 1, 0, 0, 0);
+    let (indexed, status, message) = super::aggregate_serve_index_status(3, 1, 0, 0, 0, 0);
     assert!(!indexed);
     assert_eq!(status, "no_index");
     assert!(message.contains("No index built yet"), "got: {message}");
@@ -3143,7 +3156,7 @@ fn aggregate_serve_index_status_reports_no_index_when_nothing_is_on_disk() {
 
 #[test]
 fn aggregate_serve_index_status_reports_no_repos_on_an_empty_hub() {
-    let (indexed, status, message) = super::aggregate_serve_index_status(0, 0, 0, 0, 0);
+    let (indexed, status, message) = super::aggregate_serve_index_status(0, 0, 0, 0, 0, 0);
     assert!(!indexed);
     assert_eq!(status, "no_repos");
     assert!(message.contains("0 repo(s)"), "got: {message}");

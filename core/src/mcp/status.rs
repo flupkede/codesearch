@@ -306,6 +306,12 @@ impl CodesearchService {
                         matches!(r.status, super::status_snapshot::RepoStateLabel::Warm)
                     })
                     .count();
+                let wait_count = statuses
+                    .iter()
+                    .filter(|(_, r)| {
+                        matches!(r.status, super::status_snapshot::RepoStateLabel::Wait)
+                    })
+                    .count();
                 let idle_count = statuses
                     .iter()
                     .filter(|(_, r)| {
@@ -320,6 +326,7 @@ impl CodesearchService {
                     group_count,
                     open_count,
                     warm_count,
+                    wait_count,
                     idle_count,
                 );
 
@@ -728,6 +735,12 @@ fn snapshot_status_fields(
             "indexing".to_string(),
             "index run in progress; counts appear when the run records stats".to_string(),
         ),
+        super::status_snapshot::RepoStateLabel::Wait => (
+            true,
+            "wait".to_string(),
+            "startup warmup queued; index on disk, stores open when this repo is reached"
+                .to_string(),
+        ),
         super::status_snapshot::RepoStateLabel::Open
         | super::status_snapshot::RepoStateLabel::Warm
         | super::status_snapshot::RepoStateLabel::Readonly
@@ -823,6 +836,21 @@ mod snapshot_status_tests {
         assert_eq!(status, "indexing");
         assert!(msg.contains("index run in progress"));
         assert!(msg.contains("store indexing"));
+    }
+
+    #[test]
+    fn wait_reports_queued_startup_warmup_with_an_index_on_disk() {
+        let (indexed, status, msg) = snapshot_status_fields(
+            &repo_info(137303, LOCK_STATUS_AVAILABLE, None),
+            RepoStateLabel::Wait,
+            2,
+            None,
+            None,
+        );
+        assert!(indexed);
+        assert_eq!(status, "wait");
+        assert!(msg.contains("startup warmup queued"), "got: {msg}");
+        assert!(msg.contains("index on disk"), "got: {msg}");
     }
 
     #[test]

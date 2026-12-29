@@ -724,6 +724,7 @@ fn map_repo_rows(
                 super::RepoStateLabel::Warm => "warm",
                 super::RepoStateLabel::Readonly => "readonly",
                 super::RepoStateLabel::Idle => "idle",
+                super::RepoStateLabel::Wait => "wait",
                 super::RepoStateLabel::Indexing => "indexing",
                 super::RepoStateLabel::Error => "error",
                 super::RepoStateLabel::NoIndex => "no_index",
@@ -1946,12 +1947,13 @@ mod family_note_tests {
     /// The queued-pass rewrite: a live `queued` phase turns the indexer
     /// label into "wait"; every other combination keeps the underlying label.
     #[test]
-    fn status_cell_label_shows_wait_only_for_a_queued_pass() {
+    fn status_cell_label_preserves_wait_and_rewrites_queued_indexing() {
         let queued = crate::index::progress::phase_name(crate::index::progress::PHASE_QUEUED);
         assert_eq!(status_cell_label("indexing", Some(queued)), "wait");
         assert_eq!(status_cell_label("indexing", Some("embedding")), "indexing");
         assert_eq!(status_cell_label("indexing", None), "indexing");
         assert_eq!(status_cell_label("idle", Some(queued)), "idle");
+        assert_eq!(status_cell_label("wait", None), "wait");
     }
 
     /// map_repo_rows' family_note wiring: the main-tree row reads

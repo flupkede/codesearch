@@ -186,9 +186,10 @@ pub(crate) fn aggregate_serve_index_status(
     group_count: usize,
     open: usize,
     warm: usize,
+    wait: usize,
     idle: usize,
 ) -> (bool, String, String) {
-    let indexed_repos = open + warm + idle;
+    let indexed_repos = open + warm + wait + idle;
     let status = if indexed_repos > 0 {
         "ready".to_string()
     } else if repo_count > 0 {
@@ -198,7 +199,7 @@ pub(crate) fn aggregate_serve_index_status(
     };
     let status_message = if indexed_repos > 0 {
         format!(
-            "{repo_count} repo(s) registered, {group_count} group(s). Indexed and searchable: {indexed_repos}. Open: {open}, Warm: {warm}, Idle: {idle} (idle = index on disk, stores auto-reopen on first query)."
+            "{repo_count} repo(s) registered, {group_count} group(s). Indexed and searchable: {indexed_repos}. Open: {open}, Warm: {warm}, Wait: {wait}, Idle: {idle} (wait = startup warmup queued; idle = index on disk, stores auto-reopen on first query)."
         )
     } else {
         format!(

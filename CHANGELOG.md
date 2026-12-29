@@ -37,6 +37,8 @@ finalized in place with a date — no renaming/migration step needed.
 
 ### Added
 
+- **Phase-1 warmup queue shows `wait`.** Repositories selected for the startup warmup now display `wait` before their turn; repositories skipped by the age gate stay `idle`. Existing `open`/`indexing`/`error` states take precedence, completion or cancellation clears the label, and HTTP, the embedded and standalone TUIs and MCP status share it. Aggregate MCP status counts waiting DB-backed repositories as indexed and searchable.
+
 - **Rust resident freshness for `find_impact` (todo #384).** A resident rust-analyzer no longer
   answers from a stale view: every query first diffs the working tree against the batch
   rebuild's start (a new START meta key) and forwards changed/deleted files to the resident
@@ -89,7 +91,7 @@ finalized in place with a date — no renaming/migration step needed.
 - **Fresh worktrees index in seconds instead of ~25 min (todo #392).** The persistent
   embedding cache sat at its 200,000-entry cap and evicted the lexicographically-lowest
   hashes first, so entries written moments earlier were evicted again right away: on a
-  29k-chunk repo ~81% of chunks could never hit, and two BOIN worktrees indexed after each
+  29k-chunk repo ~81% of chunks could never hit, and two same-repo worktrees indexed after each
   other took 25 and 24 min with zero reuse. `PersistentEmbeddingCache` now keeps an
   insertion-order LMDB index (`insertion_order`: zero-padded seq -> hash), evicts
   oldest-first and trims to 90% of the cap so it does not re-run on every batch; caches
@@ -97,7 +99,7 @@ finalized in place with a date — no renaming/migration step needed.
   rises to 1,000,000 entries (~3.2 GB at the measured ~3.2 KB per entry;
   `CODESEARCH_EMBEDDING_CACHE_MAX_ENTRIES` still overrides). Per-pass persistent-cache
   hit/miss counts now log at info level, and the serve worktree-seed message no longer
-  claims the cache is "already warm" without checking. Measured on BOIN: the second
+  claims the cache is "already warm" without checking. Measured: the second
   worktree of the same repo drops from ~24 min to 25 s (28,260 of 28,260 chunks cache hits).
 
 - **The GPU duty cap now bounds ALL background embedding together, not each pass

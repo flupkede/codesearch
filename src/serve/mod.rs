@@ -388,6 +388,8 @@ pub(crate) struct ServeState {
     /// the whole (possibly hours-long) warmup. The entry is removed on
     /// cancel so the next pass gets a fresh token.
     preempt_tokens: DashMap<String, CancellationToken>,
+    /// Display-only phase-1 queue; never drives reaper or indexing guards.
+    warmup_pending: DashSet<String>,
     /// Repo alias → last time [`Self::is_indexing`] / [`Self::sweep_index_tasks`]
     /// warned that a *live* task's marker crossed `MAX_INDEXING_SECS`.
     /// Throttles the wedge warning to once per alias per few minutes.
@@ -567,6 +569,36 @@ pub(crate) struct ServeState {
     worktree_discovery: tokio::sync::Mutex<u64>,
 }
 
+/// Clears the display-only warmup queue if the startup task is cancelled.
+struct WarmupPendingGuard {
+    state: Arc<ServeState>,
+    aliases: Vec<String>,
+}
+
+impl WarmupPendingGuard {
+    fn new(state: &Arc<ServeState>, aliases: &[String]) -> Self {
+        for alias in aliases {
+            state.warmup_pending.insert(alias.clone());
+        }
+        Self {
+            state: Arc::clone(state),
+            aliases: aliases.to_vec(),
+        }
+    }
+
+    fn complete(&self, alias: &str) {
+        self.state.warmup_pending.remove(alias);
+    }
+}
+
+impl Drop for WarmupPendingGuard {
+    fn drop(&mut self) {
+        for alias in &self.aliases {
+            self.state.warmup_pending.remove(alias);
+        }
+    }
+}
+
 impl std::fmt::Debug for ServeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let config = self.config.read().unwrap();
@@ -623,6 +655,7 @@ impl ServeState {
             fsw_tasks: DashMap::new(),
             index_tasks: DashMap::new(),
             preempt_tokens: DashMap::new(),
+            warmup_pending: DashSet::new(),
             stale_live_warned: DashMap::new(),
             format_recovery_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             format_recovery_done: DashMap::new(),
@@ -2436,6 +2469,19 @@ impl ServeState {
     /// Phase 1: warm all repos sequentially, awaiting incremental refresh per repo.
     /// Stale entries (database missing or repo path gone) are auto-pruned from repos.json.
     pub(crate) async fn run_phase_1_warmup_all(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        self.run_phase_1_warmup_all_with(move |alias| {
+            let state = Arc::clone(&state);
+            async move { state.warmup_repo(&alias).await }
+        })
+        .await;
+    }
+
+    async fn run_phase_1_warmup_all_with<F, Fut>(self: &Arc<Self>, warmup: F)
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), String>>,
+    {
         // Order by persisted last use: the repos an agent actively queried
         // before the restart warm first. Registry order was effectively random
         // (HashMap keys), so the working set reliably warmed last. A repo with
@@ -2473,10 +2519,11 @@ impl ServeState {
             head.join(", ")
         );
 
+        let pending = WarmupPendingGuard::new(self, &aliases);
         let mut pruned: Vec<String> = Vec::new();
 
         for alias in &aliases {
-            match self.warmup_repo(alias).await {
+            match warmup(alias.clone()).await {
                 Ok(()) => info!("phase-1: warmed '{}'", alias),
                 Err(e) => {
                     // Auto-prune stale entries where the database or repo path no longer exists.
@@ -2528,6 +2575,7 @@ impl ServeState {
                     }
                 }
             }
+            pending.complete(alias);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
@@ -5669,6 +5717,8 @@ impl ServeState {
                     None => {
                         if !db_exists {
                             RepoStateLabel::NoIndex
+                        } else if self.warmup_pending.contains(alias) {
+                            RepoStateLabel::Wait
                         } else {
                             RepoStateLabel::Idle
                         }
@@ -5776,6 +5826,7 @@ impl ServeState {
                 RepoStateLabel::Warm => "Warm",
                 RepoStateLabel::Readonly => "Readonly",
                 RepoStateLabel::Idle => "Idle",
+                RepoStateLabel::Wait => "Wait",
                 RepoStateLabel::Indexing => "Indexing",
                 RepoStateLabel::Error => "Error",
                 RepoStateLabel::NoIndex => "No Index",
@@ -6452,6 +6503,7 @@ async fn status_handler(
                 RepoStateLabel::Warm => "warm",
                 RepoStateLabel::Readonly => "readonly",
                 RepoStateLabel::Idle => "idle",
+                RepoStateLabel::Wait => "wait",
                 RepoStateLabel::Indexing => "indexing",
                 RepoStateLabel::Error => "error",
                 RepoStateLabel::NoIndex => "no_index",
