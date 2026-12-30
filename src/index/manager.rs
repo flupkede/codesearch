@@ -693,7 +693,8 @@ impl IndexManager {
 
         // Create file watcher (but don't start it yet)
         debug!("👀 Creating file watcher...");
-        let watcher = FileWatcher::new(path_buf.clone());
+        let watcher = FileWatcher::new(path_buf.clone())
+            .with_nested_roots(super::nested_registered_roots_for(&path_buf));
         let watcher = Arc::new(Mutex::new(watcher));
 
         // Create Git HEAD watcher for branch change detection
@@ -716,6 +717,14 @@ impl IndexManager {
     /// Get a reference to the shared stores (for CodesearchService)
     pub fn stores(&self) -> Arc<SharedStores> {
         self.stores.clone()
+    }
+
+    /// Test-only readback of the constructed watcher's nested-root set, so
+    /// wiring tests outside this module can assert what the registry
+    /// produced (the gate itself is pinned in watch/mod.rs).
+    #[cfg(test)]
+    pub(crate) async fn watcher_nested_roots_for_tests(&self) -> Vec<PathBuf> {
+        self.watcher.lock().await.nested_roots_for_tests().to_vec()
     }
 
     /// Find and create Git HEAD watcher for branch change detection.
@@ -794,7 +803,8 @@ impl IndexManager {
 
         // Create file watcher (but don't start it yet)
         debug!("👀 Creating file watcher...");
-        let watcher = FileWatcher::new(path_buf.clone());
+        let watcher = FileWatcher::new(path_buf.clone())
+            .with_nested_roots(super::nested_registered_roots_for(&path_buf));
         let watcher = Arc::new(Mutex::new(watcher));
 
         // Create Git HEAD watcher for branch change detection
@@ -1015,9 +1025,14 @@ impl IndexManager {
         // traversal). Offload it to `spawn_blocking` so it does not block tokio
         // worker threads during warmup.
         let codebase = codebase_path.to_path_buf();
-        let (files, _stats) = tokio::task::spawn_blocking(move || FileWalker::new(codebase).walk())
-            .await
-            .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
+        let nested_roots = super::nested_registered_roots_for(codebase_path);
+        let (files, _stats) = tokio::task::spawn_blocking(move || {
+            FileWalker::new(codebase)
+                .with_nested_roots(nested_roots)
+                .walk()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
 
         // Find changed and deleted files
         let mut changed_files = Vec::new();
@@ -3422,10 +3437,14 @@ impl IndexManager {
             // Phase 1: Discover current files on disk.
             // `walk()` is synchronous + I/O-heavy — offload off the async executor.
             let codebase = codebase_path.to_path_buf();
-            let (files, stats) =
-                tokio::task::spawn_blocking(move || FileWalker::new(codebase).walk())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
+            let nested_roots = super::nested_registered_roots_for(codebase_path);
+            let (files, stats) = tokio::task::spawn_blocking(move || {
+                FileWalker::new(codebase)
+                    .with_nested_roots(nested_roots)
+                    .walk()
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("file walk task panicked: {}", e))??;
             info!(
                 "🔍 Branch refresh: discovered {} indexable files ({} skipped)",
                 files.len(),
@@ -3931,6 +3950,50 @@ mod tests {
     use serial_test::serial;
     use tempfile::tempdir;
     use tokio::sync::RwLock;
+
+    /// The watcher a constructor builds must carry the registry-derived
+    /// nested-root exclusion. Mutation guard: dropping the
+    /// `with_nested_roots` wiring here (or emptying the helper) must fail
+    /// here — the gate itself is pinned by the injected-roots tests in
+    /// watch/mod.rs.
+    #[tokio::test]
+    #[serial]
+    async fn constructor_wires_registry_nested_roots_into_the_watcher() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("umbrella");
+        let child = parent.join("tools/audit");
+        std::fs::create_dir_all(&child).unwrap();
+        let repos_path = temp.path().join("repos.json");
+        crate::db_discovery::repos::ReposConfig {
+            repos: std::collections::HashMap::from([
+                ("umbrella".to_string(), parent.clone()),
+                ("audit".to_string(), child.clone()),
+            ]),
+            ..Default::default()
+        }
+        .save_to(&repos_path)
+        .unwrap();
+        let _env = crate::testing::EnvRestore::set(&[(
+            crate::constants::REPOS_CONFIG_ENV,
+            repos_path.to_str().unwrap(),
+        )]);
+
+        let db_path = parent.join(DB_DIR_NAME);
+        std::fs::create_dir_all(&db_path).unwrap();
+        crate::cache::FileMetaStore::new("test-model".to_string(), 4)
+            .save(&db_path)
+            .unwrap();
+        let stores = create_test_stores(&db_path, 4).await;
+
+        let im = IndexManager::new_without_refresh(&parent, stores.into(), None)
+            .await
+            .expect("manager with an existing index");
+        assert_eq!(
+            im.watcher.lock().await.nested_roots_for_tests().to_vec(),
+            vec![PathBuf::from(crate::cache::normalize_path(&child))],
+            "the constructor must pass the registry-derived nested roots"
+        );
+    }
 
     /// The watcher must classify every restore input by file NAME,
     /// case-insensitively (NuGet honours lowercase nuget.config on

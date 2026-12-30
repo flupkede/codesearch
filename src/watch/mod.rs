@@ -110,6 +110,10 @@ pub struct FileWatcher {
     parent_gitignores: Vec<ParentIgnore>,
     /// Whitelist matcher (.codesearchinclude); None = no whitelist active.
     include_matcher: Option<Gitignore>,
+    /// Registered roots strictly inside `root` (see `nested_registered_roots`):
+    /// their subtrees belong to those repos' own indexes, so events under them
+    /// never enter this watcher's queues (mirror of longest-root-wins routing).
+    nested_roots: Vec<PathBuf>,
     /// Test-only: when set, `start` spins (50ms slices, 10s cap) until the
     /// flag flips, so tests can pin the cancellable-start behavior (todo
     /// #330) without leaving a sleeping thread for the runtime to wait on.
@@ -130,9 +134,26 @@ impl FileWatcher {
             gitignore,
             parent_gitignores,
             include_matcher,
+            nested_roots: Vec::new(),
             #[cfg(test)]
             start_delay: None,
         }
+    }
+
+    /// Gate events under the given registered roots (see
+    /// `nested_registered_roots`): the child repo's own watcher owns that
+    /// subtree.
+    pub fn with_nested_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.nested_roots = roots;
+        self
+    }
+
+    /// Test-only readback of the nested-root exclusion set, so wiring tests
+    /// can assert what the constructor actually passed (the gate itself is
+    /// pinned by the injected-roots tests below).
+    #[cfg(test)]
+    pub(crate) fn nested_roots_for_tests(&self) -> &[PathBuf] {
+        &self.nested_roots
     }
 
     /// Test-only hook: make `start` block until the flag flips, so tests can
@@ -363,6 +384,19 @@ impl FileWatcher {
         false
     }
 
+    /// Check if a path lies under a nested registered repo's root: the
+    /// child's own watcher owns that subtree, so the parent must neither
+    /// index nor remove it (mirror of longest-root-wins query routing).
+    /// Event paths and the roots are both normalized, so the
+    /// component-boundary containment test is exact.
+    fn is_in_nested_root(&self, path: &Path) -> bool {
+        !self.nested_roots.is_empty()
+            && self
+                .nested_roots
+                .iter()
+                .any(|r| crate::file::path_contains(path, r))
+    }
+
     /// Check if a path is matched by .gitignore rules (relative to repo root).
     /// Uses `is_dir=true` so directory patterns like `obj/` match files inside them.
     fn is_gitignored(&self, path: &Path) -> bool {
@@ -492,8 +526,12 @@ impl FileWatcher {
                             // Normalize path: strip UNC prefix, convert backslashes
                             let path = normalize_event_path(raw_path);
 
-                            // Skip ignored directories
-                            if self.is_in_ignored_dir(&path) || seen_paths.contains(&path) {
+                            // Skip ignored directories, nested registered
+                            // repos' subtrees and duplicates
+                            if self.is_in_ignored_dir(&path)
+                                || self.is_in_nested_root(&path)
+                                || seen_paths.contains(&path)
+                            {
                                 continue;
                             }
                             seen_paths.insert(path.clone());
@@ -567,8 +605,10 @@ impl FileWatcher {
                         // Normalize path: strip UNC prefix, convert backslashes
                         let path = normalize_event_path(raw_path);
 
-                        // Skip ignored directories and duplicates
+                        // Skip ignored directories, nested registered
+                        // repos' subtrees and duplicates
                         if self.is_in_ignored_dir(&path)
+                            || self.is_in_nested_root(&path)
                             || self.is_gitignored(&path)
                             || seen_paths.contains(&path)
                         {
@@ -1036,6 +1076,117 @@ mod tests {
         fs::create_dir_all(sub.join("src")).unwrap();
         fs::write(sub.join("src/main.rs"), "fn main() {}").unwrap();
         assert!(watcher.is_watchable(&sub.join("src/main.rs")));
+    }
+
+    /// Events under a nested registered repo's root never reach the
+    /// parent's classification (todo #362): the child repo's own watcher
+    /// owns that subtree. The gate sits beside `is_in_ignored_dir`, NOT
+    /// inside `is_watchable` — the Remove arm bypasses `is_watchable` by
+    /// design (directory deletions report the directory path), so a gate
+    /// there would still let child deletions into `files_to_remove`.
+    #[test]
+    #[serial]
+    fn nested_registered_root_events_do_not_enter_the_parent_queues() {
+        use notify_debouncer_full::DebouncedEvent;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("umbrella");
+        let child = root.join("tools/audit");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(child.join("lib.rs"), "fn a() {}").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let watcher =
+            watcher_with_isolated_home(root.clone()).with_nested_roots(vec![child.clone()]);
+        assert!(watcher.is_in_nested_root(&child.join("lib.rs")));
+        assert!(!watcher.is_in_nested_root(&root.join("src/main.rs")));
+
+        // Modified AND Deleted under the child are dropped at
+        // classification; the event outside the nested root survives.
+        let mut events = Vec::new();
+        let mut seen = HashSet::new();
+        let classified = [
+            (
+                notify::EventKind::Create(notify::event::CreateKind::Any),
+                child.join("lib.rs"),
+            ),
+            (
+                notify::EventKind::Remove(notify::event::RemoveKind::Any),
+                child.join("lib.rs"),
+            ),
+            (
+                notify::EventKind::Create(notify::event::CreateKind::Any),
+                root.join("src/main.rs"),
+            ),
+        ];
+        for (kind, path) in classified {
+            let mut event = notify::Event::new(kind);
+            event.paths = vec![path];
+            watcher.process_debounce_result(
+                Ok(vec![DebouncedEvent::new(event, std::time::Instant::now())]),
+                &mut events,
+                &mut seen,
+            );
+        }
+        assert_eq!(
+            events,
+            vec![FileEvent::Modified(root.join("src/main.rs"))],
+            "only the event outside the nested root survives classification"
+        );
+    }
+
+    /// Sibling pin for `poll_events`' copy of the nested-root gate: the
+    /// debouncer path above is a separate classification loop, and the two
+    /// already disagree on `is_gitignored` (pre-existing) — exactly the
+    /// drift shape the gates-must-not-drift rule targets. Injects the
+    /// receiver directly, so no live notify watcher is needed.
+    #[test]
+    #[serial]
+    fn poll_events_drops_nested_registered_root_events() {
+        use notify_debouncer_full::DebouncedEvent;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("umbrella");
+        let child = root.join("tools/audit");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(child.join("lib.rs"), "fn a() {}").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let mut watcher =
+            watcher_with_isolated_home(root.clone()).with_nested_roots(vec![child.clone()]);
+        let (tx, rx) = std::sync::mpsc::channel::<notify_debouncer_full::DebounceEventResult>();
+        for (kind, path) in [
+            (
+                notify::EventKind::Create(notify::event::CreateKind::Any),
+                child.join("lib.rs"),
+            ),
+            (
+                notify::EventKind::Remove(notify::event::RemoveKind::Any),
+                child.join("lib.rs"),
+            ),
+            (
+                notify::EventKind::Create(notify::event::CreateKind::Any),
+                root.join("src/main.rs"),
+            ),
+        ] {
+            let mut event = notify::Event::new(kind);
+            event.paths = vec![path];
+            tx.send(Ok(vec![DebouncedEvent::new(
+                event,
+                std::time::Instant::now(),
+            )]))
+            .unwrap();
+        }
+        watcher.receiver = Some(rx);
+
+        let events = watcher.poll_events();
+        assert_eq!(
+            events,
+            vec![FileEvent::Modified(root.join("src/main.rs"))],
+            "poll_events' own gate copy drops the nested-root events"
+        );
     }
 
     /// A parent rule anchors at the directory that owns the file: a

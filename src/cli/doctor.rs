@@ -345,7 +345,8 @@ fn check_file_integrity(db_path: &Path, project_path: &Path) -> CheckResult {
     let stale_count = stale_files.len();
 
     // Walk disk to find all indexable files (uses the real FileWalker)
-    let walker = crate::file::FileWalker::new(project_path.to_path_buf());
+    let walker = crate::file::FileWalker::new(project_path.to_path_buf())
+        .with_nested_roots(crate::index::nested_registered_roots_for(project_path));
     let files = match walker.walk() {
         Ok((files, _)) => files,
         Err(e) => {
@@ -989,6 +990,71 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use tempfile::tempdir;
+
+    /// The doctor's walk must carry the registry-derived nested-root
+    /// exclusion: a child repo's file is the CHILD's index concern, not an
+    /// "unindexed" gap in the parent. Mutation guard for the walker wiring
+    /// at this site — an empty helper return makes the child file count as
+    /// unindexed again.
+    #[test]
+    #[serial]
+    fn file_integrity_walk_excludes_nested_registered_roots() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("umbrella");
+        let child = parent.join("tools/audit");
+        fs::create_dir_all(&child).unwrap();
+        let parent_file = parent.join("lib.rs");
+        fs::write(&parent_file, "fn p() {}").unwrap();
+        fs::write(child.join("c.rs"), "fn c() {}").unwrap();
+
+        let repos_path = temp.path().join("repos.json");
+        crate::db_discovery::repos::ReposConfig {
+            repos: std::collections::HashMap::from([
+                ("umbrella".to_string(), parent.clone()),
+                ("audit".to_string(), child.clone()),
+            ]),
+            ..Default::default()
+        }
+        .save_to(&repos_path)
+        .unwrap();
+
+        // Isolate the global ignore/include config the walker reads, then
+        // point the registry at the temp file.
+        let cs_home = temp.path().join("cs-home");
+        let bare_home = temp.path().join("bare-home");
+        fs::create_dir_all(&cs_home).unwrap();
+        fs::create_dir_all(&bare_home).unwrap();
+        let _env = crate::testing::EnvRestore::set(&[
+            (
+                crate::constants::CODESEARCH_HOME_ENV,
+                cs_home.to_str().unwrap(),
+            ),
+            ("HOME", bare_home.to_str().unwrap()),
+            ("USERPROFILE", bare_home.to_str().unwrap()),
+            (
+                crate::constants::REPOS_CONFIG_ENV,
+                repos_path.to_str().unwrap(),
+            ),
+        ]);
+
+        let db_path = temp.path().join("db");
+        fs::create_dir_all(&db_path).unwrap();
+        let mut store = crate::cache::FileMetaStore::new("test-model".to_string(), 4);
+        store.update_file(&parent_file, "lib.rs", vec![1]).unwrap();
+        store.save(&db_path).unwrap();
+
+        let result = check_file_integrity(&db_path, &parent);
+        assert!(
+            !result.message.contains("unindexed"),
+            "the child repo's file must not count as the parent's gap: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("up to date"),
+            "the parent's own file must still be checked: {}",
+            result.message
+        );
+    }
 
     fn create_metadata_json(dir: &Path, model_short_name: &str) {
         let metadata_path = dir.join("metadata.json");

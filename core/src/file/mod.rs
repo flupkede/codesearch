@@ -81,6 +81,10 @@ pub struct FileWalker {
     root: PathBuf,
     respect_gitignore: bool,
     include_hidden: bool,
+    /// Registered roots strictly inside `root` (see `nested_registered_roots`):
+    /// their subtrees belong to those repos' own indexes, so this walk prunes
+    /// them instead of double-indexing their content. Empty = walk everything.
+    nested_roots: Vec<PathBuf>,
 }
 
 /// Build the whitelist matcher from `.codesearchinclude` (repo root) and the
@@ -149,13 +153,72 @@ pub fn is_included(matcher: &Gitignore, root: &Path, path: &Path) -> bool {
     included
 }
 
+/// Component-boundary prefix match: does `target` lie inside `root`?
+///
+/// `/x/xy` must NOT match root `/x` — comparing components (not string
+/// prefixes) makes the boundary exact. On Windows the comparison is
+/// case-insensitive (`repos.json` may record a different case than the
+/// caller's path); on other platforms it is exact.
+pub fn path_contains(target: &Path, root: &Path) -> bool {
+    let t: Vec<_> = target.components().collect();
+    let r: Vec<_> = root.components().collect();
+    if r.len() > t.len() {
+        return false;
+    }
+    let eq = |a: &std::path::Component<'_>, b: &std::path::Component<'_>| {
+        if a == b {
+            return true;
+        }
+        if cfg!(windows) {
+            a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        } else {
+            false
+        }
+    };
+    r.iter().zip(t.iter()).all(|(a, b)| eq(a, b))
+}
+
+/// Registered roots strictly inside `root` — the walker/watcher exclusion
+/// set mirroring `containing_repo_alias`'s longest-root-wins query routing:
+/// a subtree owned by another registered repo belongs to that repo's index
+/// alone, so the parent neither walks nor watches it.
+///
+/// Returned paths are normalized (`normalize_path`: UNC prefix stripped,
+/// forward slashes), matching the form of watcher event paths; the inputs
+/// may carry a Windows UNC prefix or backslashes.
+pub fn nested_registered_roots(root: &Path, repos: &HashMap<String, PathBuf>) -> Vec<PathBuf> {
+    let root_norm = PathBuf::from(crate::cache::normalize_path(root));
+    let root_depth = root_norm.components().count();
+    let mut nested: Vec<PathBuf> = repos
+        .values()
+        .filter_map(|q| {
+            let q_norm = PathBuf::from(crate::cache::normalize_path(q));
+            (q_norm.components().count() > root_depth && path_contains(&q_norm, &root_norm))
+                .then_some(q_norm)
+        })
+        .collect();
+    nested.sort();
+    nested.dedup();
+    nested
+}
+
 impl FileWalker {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             respect_gitignore: true,
             include_hidden: false,
+            nested_roots: Vec::new(),
         }
+    }
+
+    /// Prune the subtrees of the given registered roots from the walk (see
+    /// `nested_registered_roots`).
+    pub fn with_nested_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.nested_roots = roots;
+        self
     }
 
     /// Walk files, returning detailed file information
@@ -213,9 +276,12 @@ impl FileWalker {
             }
         }
 
+        // filter_entry's closure is `'static`, so the exclusion set is moved
+        // in rather than borrowed.
+        let nested_roots = self.nested_roots.clone();
         builder
             // Filter out excluded directories BEFORE descending into them
-            .filter_entry(|entry| {
+            .filter_entry(move |entry| {
                 // Always allow the root entry
                 if entry.depth() == 0 {
                     return true;
@@ -227,6 +293,21 @@ impl FileWalker {
                         debug!("Excluding directory: {}", entry.path().display());
                         return false;
                     }
+                }
+
+                // A nested registered repo's subtree belongs to that repo's
+                // own index — prune before descending so the parent never
+                // walks it (mirror of longest-root-wins query routing).
+                if !nested_roots.is_empty()
+                    && nested_roots.iter().any(|r| {
+                        path_contains(Path::new(&crate::cache::normalize_path(entry.path())), r)
+                    })
+                {
+                    debug!(
+                        "Excluding nested registered repo: {}",
+                        entry.path().display()
+                    );
+                    return false;
                 }
                 true
             });
@@ -602,6 +683,100 @@ mod tests {
             files.len(),
             2,
             "a present-but-empty include list = historical behavior"
+        );
+    }
+
+    #[test]
+    fn nested_registered_roots_finds_only_strictly_nested_roots() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("umbrella");
+        let child = root.join("tools/audit");
+        let deep = child.join("vendor/lib");
+        let outside = dir.path().join("elsewhere");
+        let repos = HashMap::from([
+            ("umbrella".to_string(), root.clone()),
+            ("audit".to_string(), child.clone()),
+            ("vendored".to_string(), deep.clone()),
+            ("other".to_string(), outside),
+            // Same root under a second alias: not strictly nested, must not
+            // exclude the repo's own content.
+            ("umbrella-alias".to_string(), root.clone()),
+        ]);
+
+        let mut found = nested_registered_roots(&root, &repos);
+        assert_eq!(
+            found,
+            vec![child.clone(), deep.clone()],
+            "only roots strictly inside `root`, sorted, deduplicated"
+        );
+
+        // The child repo's own view: the deep root is nested inside it, the
+        // umbrella is not (a parent is never inside its child).
+        found = nested_registered_roots(&child, &repos);
+        assert_eq!(found, vec![deep.clone()]);
+    }
+
+    #[test]
+    fn nested_registered_roots_normalizes_unc_and_case() {
+        if !cfg!(windows) {
+            // UNC prefixes and case-insensitivity are Windows concerns; on
+            // Unix a backslash is a legal filename character, so a
+            // `\\?\`-prefixed input is not a path prefix at all.
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        let child = root.join("sub");
+
+        // UNC-prefixed registration (\\?\C:\...) must still match.
+        let unc = PathBuf::from(format!(r"\\?\{}", child.display()));
+        let repos = HashMap::from([("child".to_string(), unc)]);
+        assert_eq!(
+            nested_registered_roots(&root, &repos),
+            vec![child.clone()],
+            "UNC prefix stripped before containment"
+        );
+
+        // Case-insensitive on Windows (repos.json may record another case);
+        // the returned root is the registered path, normalized.
+        let upper_raw = child.to_string_lossy().to_uppercase();
+        let repos = HashMap::from([("child".to_string(), PathBuf::from(&upper_raw))]);
+        assert_eq!(
+            nested_registered_roots(&root, &repos),
+            vec![PathBuf::from(crate::cache::normalize_path_str(&upper_raw,))],
+            "Windows containment is case-insensitive"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn walker_prunes_nested_registered_subtrees() {
+        let _isolation = isolated_global_ignore_env();
+        let dir = TempDir::new().unwrap();
+        let child = dir.path().join("child");
+        let deep = child.join("deep");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(dir.path().join("top.rs"), "fn top() {}").unwrap();
+        fs::write(child.join("c.rs"), "fn c() {}").unwrap();
+        fs::write(deep.join("d.rs"), "fn d() {}").unwrap();
+
+        let sorted = |files: &[FileInfo]| {
+            let mut paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+            paths.sort();
+            paths
+        };
+
+        // Exclude the direct child: its whole subtree (incl. `deep`) is gone.
+        let walker = FileWalker::new(dir.path()).with_nested_roots(vec![child.clone()]);
+        let (files, _) = walker.walk().unwrap();
+        assert_eq!(sorted(&files), vec![dir.path().join("top.rs")]);
+
+        // Exclude only the deeper root: `child`'s own file stays, `deep` goes.
+        let walker = FileWalker::new(dir.path()).with_nested_roots(vec![deep]);
+        let (files, _) = walker.walk().unwrap();
+        assert_eq!(
+            sorted(&files),
+            vec![child.join("c.rs"), dir.path().join("top.rs")]
         );
     }
 }

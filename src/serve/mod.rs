@@ -424,6 +424,16 @@ pub(crate) struct ServeState {
     config_mtime: std::sync::RwLock<Option<std::time::SystemTime>>,
     /// Optional override for the repos config path (used in tests to avoid env vars).
     config_path_override: Option<PathBuf>,
+    /// Removals the last config reload observed, awaiting the reaper's
+    /// containing-watcher restart. `reload_if_changed` runs on many callers
+    /// and whichever fires first consumes the mtime diff, so the pairs are
+    /// parked here instead of being lost with a discarded return value.
+    removed_repos_pending: std::sync::Mutex<Vec<(String, PathBuf)>>,
+    /// Containing-watcher restarts deferred because the container was
+    /// mid-indexing when its turn came. Distinct from
+    /// `removed_repos_pending`: these entries must NEVER be drained (the
+    /// container is alive) — only restarted, on a later reaper sweep.
+    watcher_restarts_pending: std::sync::Mutex<Vec<(String, PathBuf)>>,
     /// Aliases currently being indexed, per owner. Owners exist so one flow's
     /// completion marker cannot erase another's: the file-watcher callback
     /// used to clear the whole entry with a plain bool, wiping a concurrent
@@ -663,6 +673,8 @@ impl ServeState {
             config: Arc::new(std::sync::RwLock::new(config)),
             config_mtime: std::sync::RwLock::new(None),
             config_path_override,
+            removed_repos_pending: std::sync::Mutex::new(Vec::new()),
+            watcher_restarts_pending: std::sync::Mutex::new(Vec::new()),
             active_reindexes: Arc::new(DashMap::new()),
             indexing_last_active: Arc::new(DashMap::new()),
             indexing_windows: Arc::new(DashMap::new()),
@@ -821,11 +833,53 @@ impl ServeState {
         // worktree cannot be deleted in between. The drain runs before the
         // idle eviction so a removed repo is released on the first sweep
         // after the edit, not on the idle clock.
-        let removed = self.reload_if_changed().unwrap_or_else(|e| {
+        if let Err(e) = self.reload_if_changed() {
             warn!("reaper config reload failed: {e}");
-            Vec::new()
-        });
-        self.drain_removed_repos(&removed).await;
+        }
+        // Take whichever removals the last reload observed — an earlier
+        // caller may have consumed the mtime diff, so the pairs are parked
+        // in the state rather than carried by the return value.
+        let removed: Vec<(String, PathBuf)> = self
+            .removed_repos_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        // A parked pair can go stale: an alias removed by an external edit
+        // and re-registered before this sweep must keep its live state (the
+        // open entry and its in-flight build share one token) — drain only
+        // what is still unregistered. The containing-watcher restart runs
+        // for every pair either way: a container whose exclusion set was
+        // built while the child was absent still needs the re-derived set.
+        let still_gone: Vec<String> = removed
+            .iter()
+            .filter(|(alias, _)| {
+                self.config
+                    .read()
+                    .map(|c| !c.repos.contains_key(alias))
+                    .unwrap_or(true)
+            })
+            .map(|(a, _)| a.clone())
+            .collect();
+        self.drain_aliases(&still_gone).await;
+        // The watchers of open repos that contained a removed root hold a
+        // construction-time nested-root snapshot: recreate them so the set
+        // matches the registry again. The restart's refresh re-walks the
+        // now-unexcluded subtree, so the parent's index regains the content.
+        for (alias, path) in &removed {
+            self.restart_fsw_of_containing_repos(alias, path).await;
+        }
+        // Deferred restarts: containers that were mid-indexing on an earlier
+        // sweep. The helper re-evaluates the guard and re-parks if needed.
+        let restarts: Vec<(String, PathBuf)> = self
+            .watcher_restarts_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for (alias, path) in &restarts {
+            self.restart_fsw_of_containing_repos(alias, path).await;
+        }
         // Reconcile beyond the mtime-gated diff: a config edit landing inside
         // a cold open re-creates a ghost AFTER the reload consumed the mtime
         // (the open's insert into `repos` happens last), and the diff-based
@@ -848,7 +902,7 @@ impl ServeState {
                 Vec::new()
             }
         };
-        self.drain_removed_repos(&ghosts).await;
+        self.drain_aliases(&ghosts).await;
         let evicted = self.evict_idle_repos().await;
         self.sweep_index_tasks();
         self.recover_readonly_fallbacks();
@@ -2854,7 +2908,8 @@ impl ServeState {
 
     /// Reload repos config from disk if the file has changed.
     ///
-    /// Returns the aliases the new config dropped. This fn deliberately does
+    /// Returns the (alias, registered path) pairs the new config dropped.
+    /// This fn deliberately does
     /// NOT touch the open state for them: the query-path callers only need
     /// the config view, and dropping an open repo here would detach its FSW
     /// task — an unbounded drain holding the LMDB env and the repo's
@@ -2863,7 +2918,7 @@ impl ServeState {
     /// calls [`Self::drain_removed_repos`], which cancels, removes and
     /// JOINS, so the handles are released within the cooperative budget even
     /// when no query ever comes.
-    fn reload_if_changed(&self) -> anyhow::Result<Vec<String>> {
+    fn reload_if_changed(&self) -> anyhow::Result<Vec<(String, PathBuf)>> {
         let config_path = match self.config_path_override.as_ref() {
             Some(p) => p.clone(),
             None => match ReposConfig::path() {
@@ -2908,18 +2963,33 @@ impl ServeState {
             }
         };
 
-        // Compute removed aliases under read lock (don't hold it long)
-        let removed: Vec<String> = {
+        // Compute removed aliases with their registered paths under read
+        // lock (don't hold it long). The path is the one the OLD config
+        // registered: the drain needs it to restart the watchers of open
+        // repos that contained the removed root (their nested-root exclusion
+        // set is a construction-time snapshot).
+        let removed: Vec<(String, PathBuf)> = {
             let old = self
                 .config
                 .read()
                 .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
             old.repos
-                .keys()
-                .filter(|k| !new_config.repos.contains_key(*k))
-                .cloned()
+                .iter()
+                .filter(|(k, _)| !new_config.repos.contains_key(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
+
+        // Park the removals for the reaper's containing-watcher restart:
+        // whichever caller consumes this mtime diff first discards the
+        // return value, and the reaper must still see the pairs. Poison
+        // recovery is safe — the Vec carries no invariant.
+        if !removed.is_empty() {
+            self.removed_repos_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(removed.iter().cloned());
+        }
 
         // Swap in the new config and mtime.
         // Note: these are two separate writes, so a concurrent reader could observe
@@ -2943,19 +3013,20 @@ impl ServeState {
         Ok(removed)
     }
 
-    /// Drop the repos a config reload removed, and join their FSW tasks.
+    /// Drop the given aliases' open state and join their FSW tasks.
     ///
-    /// The reaper is the only caller: it is the one component that must make
-    /// the handles GONE, not merely cancelled. An `index rm` that did not
-    /// reach this serve (a direct repos.json edit, `--keep-config`, serve
-    /// briefly unreachable at rm time) leaves the repo open here — LMDB mmap
-    /// plus the FSW task's directory-watch handle on the worktree — and the
-    /// agent deleting that worktree right after trips over both until this
-    /// drain runs (≤ one reaper interval, no query needed). The join is
-    /// bounded, so a stuck task detaches with a warning instead of wedging
-    /// the reaper.
-    async fn drain_removed_repos(&self, removed: &[String]) {
-        for alias in removed {
+    /// Callers are the components that must make the handles GONE, not
+    /// merely cancelled: the reaper's reload diff and ghost reconcile, and
+    /// the query-path backstop for a removed alias still open. An
+    /// `index rm` that did not reach this serve (a direct repos.json edit,
+    /// `--keep-config`, serve briefly unreachable at rm time) leaves the
+    /// repo open here — LMDB mmap plus the FSW task's directory-watch
+    /// handle on the worktree — and the agent deleting that worktree right
+    /// after trips over both until this drain runs (≤ one reaper interval,
+    /// no query needed). The join is bounded, so a stuck task detaches with
+    /// a warning instead of wedging the reaper.
+    async fn drain_aliases(&self, aliases: &[String]) {
+        for alias in aliases {
             // Remove first, cancel second — safe here: the token is shared
             // with the task, and restart_fsw refuses an alias absent from
             // config, so no restarted task can outlive the drain. (The old
@@ -2970,6 +3041,80 @@ impl ServeState {
             self.last_access.remove(alias);
             self.await_fsw_shutdown(alias).await;
             tracing::info!("🕐 Drained repo '{}' (removed from repos config)", alias);
+        }
+    }
+
+    /// Restart the FSW of every open repo whose root contains `changed_root`.
+    ///
+    /// A watcher's nested-root exclusion set is a construction-time snapshot
+    /// of the registry: registering or unregistering a repo INSIDE another
+    /// repo's root leaves the container's live watcher stale — still watching
+    /// a newly registered child, or still ignoring a removed one (whose files
+    /// would then be in no index at all). Recreating the watcher re-derives
+    /// the set, and the restart's refresh re-walks with it. Warm repos have
+    /// no watcher yet and derive a fresh one on their next Warm→Write.
+    async fn restart_fsw_of_containing_repos(
+        self: &Arc<Self>,
+        changed_alias: &str,
+        changed_root: &Path,
+    ) {
+        let changed = PathBuf::from(crate::cache::normalize_path(changed_root));
+        let affected: Vec<String> = {
+            let config = match self.config.read() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("Config lock poisoned, skipping watcher restart: {}", e);
+                    return;
+                }
+            };
+            config
+                .repos
+                .iter()
+                .filter(|(alias, root)| {
+                    alias.as_str() != changed_alias
+                        && crate::file::path_contains(
+                            &changed,
+                            &PathBuf::from(crate::cache::normalize_path(root)),
+                        )
+                })
+                .map(|(alias, _)| alias.clone())
+                .collect()
+        };
+        for alias in affected {
+            // Only a Write-state repo has a live watcher to stale; Warm has
+            // none and stop_fsw would hand back its stores without a token
+            // to cancel, turning the restart into an unintended Warm→Write.
+            let is_write = self
+                .repos
+                .get(&alias)
+                .map(|e| matches!(e.value(), RepoState::Write { .. }))
+                .unwrap_or(false);
+            if !is_write {
+                continue;
+            }
+            // A repo mid-indexing owns its watcher window (the rebuild clears
+            // the stores a concurrent refresh would race; compact_repo
+            // refuses the same way). Re-park as a restart-pending entry,
+            // keyed by the CHANGED child's alias — the helper's filter
+            // excludes the changed alias itself, so parking the container
+            // here would drop exactly the repo that needs the restart. The
+            // reaper's next sweep retries once the marker clears or
+            // self-heals. Never parked as a removal — the container is alive.
+            if self.is_indexing(&alias) {
+                self.watcher_restarts_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((changed_alias.to_string(), changed_root.to_path_buf()));
+                continue;
+            }
+            let Some(stores) = self.stop_fsw(&alias) else {
+                continue;
+            };
+            tracing::info!(
+                "Restarting FSW of '{}' to pick up the registry change under its root",
+                alias
+            );
+            self.restart_fsw(&alias, stores).await;
         }
     }
 
@@ -2994,7 +3139,7 @@ impl ServeState {
     /// to its local path, which cannot release serve's LMDB mmap or FSW watch
     /// handle: the worktree stayed undeletable until the idle eviction.
     pub(crate) async fn remove_repo_with_budget(
-        &self,
+        self: &Arc<Self>,
         alias: &str,
         index_task_budget: Duration,
         keep_config: bool,
@@ -3046,18 +3191,27 @@ impl ServeState {
         // wants the files gone and the handles released, but the registration
         // kept (CLI `--keep-config` semantics).
         if !keep_config {
-            let mut config = self
-                .config
-                .write()
-                .map_err(|e| anyhow::anyhow!("Config lock poisoned: {}", e))?;
-            config.unregister_alias(alias);
-            if let Err(e) = self.persist_config(&config) {
-                tracing::warn!(
-                    "Failed to save repos config after removing '{}': {}",
-                    alias,
-                    e
-                );
+            {
+                let mut config = self
+                    .config
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("Config lock poisoned: {}", e))?;
+                config.unregister_alias(alias);
+                if let Err(e) = self.persist_config(&config) {
+                    tracing::warn!(
+                        "Failed to save repos config after removing '{}': {}",
+                        alias,
+                        e
+                    );
+                }
             }
+
+            // The watchers of open repos that contained the removed root hold
+            // a construction-time nested-root snapshot: recreate them so the
+            // removed subtree is watched and re-walked again. Outside the
+            // guard block above: the guard is not Send and the restart awaits.
+            self.restart_fsw_of_containing_repos(alias, &project_path)
+                .await;
         }
 
         // 4. Delete the database directory with retries.
@@ -3916,6 +4070,17 @@ impl ServeState {
     /// then starts the continuous file watcher loop. Updates the RepoState with
     /// the new cancel token and IndexManager.
     async fn restart_fsw(self: &Arc<Self>, alias: &str, stores: Arc<SharedStores>) {
+        // Cancel whatever token the state still holds for this alias before
+        // joining: a caller that skipped stop_fsw, or a raced second restart,
+        // would otherwise leave the previous task running while the entry is
+        // overwritten below — an uncancellable orphan watcher holding the
+        // repo's LMDB handles until serve restart.
+        if let Some(entry) = self.repos.get(alias) {
+            if let RepoState::Write { cancel_token, .. } = entry.value() {
+                cancel_token.cancel();
+            }
+        }
+
         // The caller already cancelled the previous FSW task via stop_fsw.
         // Await its exit so its Arc<SharedStores>/Arc<IndexManager> clones drop
         // before we spawn a new task against the same stores (and so the old
@@ -4003,6 +4168,13 @@ impl ServeState {
                 self.fsw_tasks.insert(alias.to_string(), fsw_handle);
 
                 if let Some(mut entry) = self.repos.get_mut(alias) {
+                    // A raced second restart may have installed a newer task
+                    // while this one awaited the old task's exit: cancel its
+                    // token before overwriting, so the surviving watcher is
+                    // always the cancellable one this block installs.
+                    if let RepoState::Write { cancel_token, .. } = entry.value() {
+                        cancel_token.cancel();
+                    }
                     *entry.value_mut() = RepoState::Write {
                         stores,
                         index_manager: Some(im_arc),
@@ -4322,7 +4494,12 @@ impl ServeState {
                 .map(|c| !c.repos.contains_key(alias))
                 .unwrap_or(false)
         {
-            self.drain_removed_repos(&[alias.to_string()]).await;
+            // Path-less backstop: this drain runs when a query hits a
+            // removed alias before the reaper's sweep. The removed root's
+            // path is unknown here (the config already dropped it), so the
+            // containing watcher's restart waits for the reaper's paired
+            // reload diff instead of skipping it entirely.
+            self.drain_aliases(&[alias.to_string()]).await;
             return Err(format!("Unknown alias '{}'", alias));
         }
 
@@ -6264,46 +6441,20 @@ struct IndexingResponse {
     waited_ms: u64,
 }
 
-/// Component-boundary prefix match: does `target` lie inside `root`?
-///
-/// `/x/xy` must NOT match root `/x` — comparing components (not string
-/// prefixes) makes the boundary exact. On Windows the comparison is
-/// case-insensitive (`repos.json` may record a different case than the
-/// caller's path); on other platforms it is exact.
-fn path_contains(target: &Path, root: &Path) -> bool {
-    let t: Vec<_> = target.components().collect();
-    let r: Vec<_> = root.components().collect();
-    if r.len() > t.len() {
-        return false;
-    }
-    let eq = |a: &std::path::Component<'_>, b: &std::path::Component<'_>| {
-        if a == b {
-            return true;
-        }
-        if cfg!(windows) {
-            a.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-        } else {
-            false
-        }
-    };
-    r.iter().zip(t.iter()).all(|(a, b)| eq(a, b))
-}
-
 /// Resolve `target` to the registered repo that contains it.
 ///
 /// Longest root wins, so nested registered repos (a repo inside another
 /// repo's tree) resolve to the inner one. Returns `None` for paths outside
 /// every registered repo (including relative paths — callers must pass
-/// absolute paths).
+/// absolute paths). The component-boundary containment test lives in
+/// `crate::file::path_contains`, shared with the walker/watcher exclusion.
 fn containing_repo_alias(
     repos: &std::collections::HashMap<String, PathBuf>,
     target: &Path,
 ) -> Option<String> {
     repos
         .iter()
-        .filter(|(_, root)| path_contains(target, root))
+        .filter(|(_, root)| crate::file::path_contains(target, root))
         .max_by_key(|(_, root)| root.components().count())
         .map(|(alias, _)| alias.clone())
 }
@@ -8328,6 +8479,15 @@ async fn add_repo_handler(
             })),
         );
     }
+
+    // Watchers of open repos containing the new root hold a construction-time
+    // nested-root snapshot: recreate them so the new child's subtree is
+    // excluded again. After begin_indexing, so a failed add (the rollback
+    // above) never leaves the parent excluding an unregistered child, and the
+    // parent restart cannot race the child's own store setup.
+    state
+        .restart_fsw_of_containing_repos(&alias, &canonical_path)
+        .await;
 
     // Spawn the heavy indexing work in the background.  Returns 202 immediately.
     let alias_bg = alias.clone();

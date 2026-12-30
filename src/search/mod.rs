@@ -951,7 +951,8 @@ fn sync_database(db_path: &Path, model_type: EmbeddingModel) -> Result<()> {
     }
 
     // Walk the file system
-    let walker = FileWalker::new(project_path.to_path_buf());
+    let walker = FileWalker::new(project_path.to_path_buf())
+        .with_nested_roots(crate::index::nested_registered_roots_for(project_path));
     let (files, _stats) = walker.walk()?;
 
     // Initialize services

@@ -38,6 +38,21 @@ pub use build_log::BuildLog;
 mod key_migration;
 pub(crate) use key_migration::repair_legacy_index;
 
+/// Registered roots strictly inside `codebase_path`, from the global
+/// registry — the walker/watcher exclusion set for this repo: a nested
+/// registered repo's subtree belongs to that repo's index alone, so the
+/// parent neither walks nor watches it (mirror of longest-root-wins query
+/// routing). Empty when the registry is unavailable or nothing nests here.
+pub fn nested_registered_roots_for(codebase_path: &Path) -> Vec<PathBuf> {
+    match crate::db_discovery::load_repos_config() {
+        Ok(config) => crate::file::nested_registered_roots(codebase_path, &config.repos),
+        Err(e) => {
+            debug!("Registry unavailable, no nested-root exclusion: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
 /// Live indexing-progress registry (serve-state only; see module docs).
 pub mod progress;
 
@@ -774,7 +789,8 @@ async fn index_with_options(
     log_print!("{}", "-".repeat(60));
 
     let start = Instant::now();
-    let walker = FileWalker::new(project_path.clone());
+    let walker = FileWalker::new(project_path.clone())
+        .with_nested_roots(nested_registered_roots_for(&project_path));
     let (mut files, stats) = walker.walk()?;
     let discovery_duration = start.elapsed();
 
@@ -4555,5 +4571,52 @@ mod index_status_tests {
             IndexStatusAnswer::Local(None) => {}
             other => panic!("expected Local(None), got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod nested_registry_tests {
+    use super::nested_registered_roots_for;
+    use crate::db_discovery::repos::ReposConfig;
+    use crate::testing::EnvRestore;
+    use serial_test::serial;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    /// The registry-derived exclusion set: a nested registered repo's root
+    /// comes out of the env-pointed registry, the parent's own root does
+    /// not. Mutation guard: an empty return here silently disables the
+    /// whole exclusion across every walker and watcher call site.
+    #[test]
+    #[serial]
+    fn nested_registered_roots_for_reads_the_registry() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("umbrella");
+        let child = parent.join("tools/audit");
+        std::fs::create_dir_all(&child).unwrap();
+        let repos_path = temp.path().join("repos.json");
+        ReposConfig {
+            repos: HashMap::from([
+                ("umbrella".to_string(), parent.clone()),
+                ("audit".to_string(), child.clone()),
+            ]),
+            ..Default::default()
+        }
+        .save_to(&repos_path)
+        .unwrap();
+        let _env = EnvRestore::set(&[(
+            crate::constants::REPOS_CONFIG_ENV,
+            repos_path.to_str().unwrap(),
+        )]);
+
+        assert_eq!(
+            nested_registered_roots_for(&parent),
+            vec![PathBuf::from(crate::cache::normalize_path(&child))],
+        );
+        assert!(
+            nested_registered_roots_for(&child).is_empty(),
+            "the parent is never inside its own child"
+        );
     }
 }
