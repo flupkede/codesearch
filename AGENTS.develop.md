@@ -254,7 +254,6 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 | Branch | Description |
 |---|
-| `feature/qc-tiered-gates` | tiered validation: light changed-file gate at push, full suite at the PR |
 | `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
 
 ---
