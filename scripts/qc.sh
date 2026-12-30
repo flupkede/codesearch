@@ -127,36 +127,23 @@ else
 fi
 
 if ! $FULL; then
-    # ── Light tier: tests mapped from the changed files ──
+    # ── Light tier: the step plan from scripts/qc-changed.sh ──
+    # < <(...), never a pipe: step() appends to FAILED, and a pipeline loop
+    # would run in a subshell and lose every failure.
     if ! CHANGED_RAW=$(git diff --name-only origin/develop...HEAD); then
         # An unknown diff never skips: the lib suite is the bounded floor.
-        step "cargo test --workspace --lib (floor: diff unknown)" "cargo test --workspace --lib -- --nocapture 2>&1"
+        while IFS=$'\t' read -r kind name cmd; do
+            [ "$kind" = "step" ] && step "$name" "$cmd"
+        done < <(light_tier_plan_floor "diff unknown")
     else
         mapfile -t CHANGED_ARR <<< "$CHANGED_RAW"
-        select_changed_tests "${CHANGED_ARR[@]}"
-        if [ "$FLOOR" -eq 1 ]; then
-            step "cargo test --workspace --lib (floor: changed build input)" "cargo test --workspace --lib -- --nocapture 2>&1"
-        fi
-        if [ "$GATE" -eq 1 ]; then
-            step "cargo test --workspace --lib qc_gate_tests::" "cargo test --workspace --lib qc_gate_tests:: -- --nocapture 2>&1"
-        fi
-        for f in "${UNIT_FILTERS[@]:-}"; do
-            [ -z "$f" ] && continue
-            step "cargo test --workspace --lib $f" "cargo test --workspace --lib $f -- --nocapture 2>&1"
-        done
-        for n in "${INTEGRATION_NAMES[@]:-}"; do
-            [ -z "$n" ] && continue
-            step "cargo test --workspace --test $n" "cargo test --workspace --test $n -- --nocapture 2>&1"
-        done
-        for note in "${NOTES[@]:-}"; do
-            [ -z "$note" ] && continue
-            echo ""
-            echo -e "  ${GRAY}note: $note${NC}"
-        done
-        if [ "$FLOOR" -eq 0 ] && [ "$GATE" -eq 0 ] && [ -z "${UNIT_FILTERS[@]:-}" ] && [ -z "${INTEGRATION_NAMES[@]:-}" ]; then
-            echo ""
-            echo -e "  ${GRAY}no changed-file tests selected; check + clippy are this push's gate${NC}"
-        fi
+        while IFS=$'\t' read -r kind name cmd; do
+            case "$kind" in
+                step) step "$name" "$cmd" ;;
+                note) echo ""; echo -e "  ${GRAY}note: $name${NC}" ;;
+                info) echo ""; echo -e "  ${GRAY}$name${NC}" ;;
+            esac
+        done < <(light_tier_plan_changed "${CHANGED_ARR[@]}")
     fi
 else
     # ── Full tier: every test, both feature configurations ──

@@ -16,6 +16,7 @@ New-Item -ItemType Directory -Force -Path @(
     (Join-Path $fixture 'helpers/csharp')
 ) | Out-Null
 @('src/api.rs', 'src/api_tests.rs', 'src/solo.rs', 'src/solo_tests.rs', 'src/lonely.rs',
+  'src/a b.rs', 'src/a b_tests.rs',
   'tests/net.rs', 'core/src/db/thing.rs', 'core/src/db/thing_tests.rs',
   'helpers/csharp/a.cs', 'Cargo.lock', 'README.md') | ForEach-Object {
     Set-Content -LiteralPath (Join-Path $fixture $_) -Value 'x'
@@ -74,6 +75,45 @@ T 'an empty diff selects nothing' {
 T 'unrelated files select nothing' {
     $t = Get-ChangedTestTargets -ChangedFiles 'README.md', 'docs/x.md' -RepoRoot $fixture
     if ($t.UnitFilters.Count -or $t.Gate -or $t.Floor) { throw 'selected something' }
+}
+
+# ── Get-LightTierPlan: the ordered rows the gate executes ──
+# The space-name case is the cargo-splat pin: the filter must be ONE array
+# element, or cargo's substring matching splits it and silently runs a
+# different (possibly empty) selection with exit 0.
+T 'plan: a sibling pair yields its lib step' {
+    $plan = Get-LightTierPlan -ChangedFiles 'src/api.rs' -RepoRoot $fixture
+    if ($plan.Count -ne 1 -or $plan[0].Kind -ne 'step') { throw "got $($plan.Count) rows, kind $($plan[0].Kind)" }
+    $want = @('test', '--workspace', '--lib', 'api_tests::', '--', '--nocapture')
+    if (Compare-Object $plan[0].Args $want) { throw "args: $($plan[0].Args -join ' ')" }
+}
+T 'plan: a space-named sibling stays one argument' {
+    $plan = Get-LightTierPlan -ChangedFiles 'src/a b.rs' -RepoRoot $fixture
+    if ($plan.Count -ne 1) { throw "got $($plan.Count) rows" }
+    if ($plan[0].Args[3] -cne 'a b_tests::') { throw "filter element: '$($plan[0].Args[3])'" }
+    if ($plan[0].Args.Count -ne 6) { throw "args count $($plan[0].Args.Count)" }
+}
+T 'plan: an integration binary maps by stem' {
+    $plan = Get-LightTierPlan -ChangedFiles 'tests/net.rs'
+    if ($plan[0].Args[3] -ne 'net') { throw "got '$($plan[0].Args[3])'" }
+}
+T 'plan: diff-unknown yields only the lib floor' {
+    $plan = Get-LightTierPlan -DiffUnknown
+    if ($plan.Count -ne 1 -or $plan[0].Name -notmatch 'floor: diff unknown') { throw "rows: $($plan | ForEach-Object Name)" }
+}
+T 'plan: build input floors, gate path adds the drift test' {
+    $plan = Get-LightTierPlan -ChangedFiles 'Cargo.lock', 'scripts/qc.ps1'
+    $names = $plan | ForEach-Object Name
+    if (($names -join '`n') -notmatch 'floor: changed build input') { throw "no floor row: $($names -join ' | ')" }
+    if (($names -join '`n') -notmatch 'qc_gate_tests::') { throw 'no gate row' }
+}
+T 'plan: csharp paths become a note row' {
+    $plan = Get-LightTierPlan -ChangedFiles 'helpers/csharp/a.cs'
+    if ($plan.Count -ne 1 -or $plan[0].Kind -ne 'note') { throw "got $($plan[0].Kind)" }
+}
+T 'plan: an empty diff becomes the no-selection info row' {
+    $plan = Get-LightTierPlan -ChangedFiles @()
+    if ($plan.Count -ne 1 -or $plan[0].Kind -ne 'info') { throw "got $($plan[0].Kind)" }
 }
 
 Write-Host 'ok    changed-file test selection pins its mapping'

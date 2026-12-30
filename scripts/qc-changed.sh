@@ -37,7 +37,7 @@ select_changed_tests() {
     local file leaf dir stem
     for file in "$@"; do
         case "$file" in
-            helpers/csharp/*|core/src/symbols/*|tests/symbols_csharp_test.rs)
+            helpers/csharp/*|core/src/symbols/*|tests/symbols_csharp_test.rs|global.json)
                 [ ${#NOTES[@]} -eq 0 ] && NOTES+=("csharp helper changes are gated by CI's csharp-integration-tests job (dotnet publish; not run locally)")
                 continue ;;
             Cargo.toml|Cargo.lock|core/Cargo.toml|core/Cargo.lock|server/Cargo.toml|server/Cargo.lock|rust-toolchain|rust-toolchain.toml|.cargo/*)
@@ -74,4 +74,46 @@ select_changed_tests() {
         done
         [ $seen -eq 0 ] && UNIT_FILTERS+=("$v")
     done
+}
+
+# ── The light tier's ordered step plan ───────────────────────────────────────
+# Rows on stdout, TAB-separated:  step<TAB>name<TAB>command   |  note<TAB>text
+# |  info<TAB>text. Every mapped argument in a command is single-quoted, so
+# qc.sh's eval parses "a b_tests::" as ONE word — unquoted, cargo's substring
+# filter would split on the space and silently run a different (possibly
+# empty) selection with exit 0. Pinned by scripts/test-qc-changed.sh.
+_emit_step() { printf 'step\t%s\t%s\n' "$1" "$2"; }
+
+light_tier_plan_floor() { # $1 = reason: "diff unknown" | "changed build input"
+    _emit_step "cargo test --workspace --lib (floor: $1)" \
+        "cargo test --workspace --lib -- --nocapture 2>&1"
+}
+
+light_tier_plan_changed() {
+    select_changed_tests "$@"
+    if [ "$FLOOR" -eq 1 ]; then light_tier_plan_floor "changed build input"; fi
+    if [ "$GATE" -eq 1 ]; then
+        _emit_step "cargo test --workspace --lib qc_gate_tests::" \
+            "cargo test --workspace --lib qc_gate_tests:: -- --nocapture 2>&1"
+    fi
+    local f n
+    for f in "${UNIT_FILTERS[@]:-}"; do
+        [ -z "$f" ] && continue
+        _emit_step "cargo test --workspace --lib $f" \
+            "cargo test --workspace --lib '$f' -- --nocapture 2>&1"
+    done
+    for n in "${INTEGRATION_NAMES[@]:-}"; do
+        [ -z "$n" ] && continue
+        _emit_step "cargo test --workspace --test $n" \
+            "cargo test --workspace --test '$n' -- --nocapture 2>&1"
+    done
+    local note
+    for note in "${NOTES[@]:-}"; do
+        [ -z "$note" ] && continue
+        printf 'note\t%s\n' "$note"
+    done
+    if [ "$FLOOR" -eq 0 ] && [ "$GATE" -eq 0 ] && [ -z "${UNIT_FILTERS[@]:-}" ] \
+        && [ -z "${INTEGRATION_NAMES[@]:-}" ] && [ -z "${NOTES[@]:-}" ]; then
+        printf 'info\tno changed-file tests selected; check + clippy are this push'"'"'s gate\n'
+    fi
 }

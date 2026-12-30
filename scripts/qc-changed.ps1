@@ -19,8 +19,9 @@
 $script:QcGatePaths = '^(scripts/(qc|qc-changed|test-qc-changed)\.(ps1|sh)|\.github/workflows/ci\.yml|src/qc_gate_tests\.rs|\.githooks/)'
 
 # C# helper paths are CI's change-gated job (dotnet publish + CODESEARCH_SCIP_CSHARP);
-# the light tier reports them, it does not run them locally.
-$script:CsharpPaths = '^(helpers/csharp/|core/src/symbols/|tests/symbols_csharp_test\.rs)'
+# the light tier reports them, it does not run them locally. global.json pins the
+# SDK band the helper builds with — CI's change gate counts it C#-relevant too.
+$script:CsharpPaths = '^(helpers/csharp/|core/src/symbols/|tests/symbols_csharp_test\.rs|global\.json$)'
 
 # Build inputs cannot map to a test: everything downstream of a toolchain/manifest
 # change is re-typed by check+clippy, and the lib suite is the bounded floor.
@@ -86,4 +87,74 @@ function Get-ChangedTestTargets {
         }
     }
     [PSCustomObject]$result
+}
+
+<#
+    .SYNOPSIS
+        The light tier's ordered step plan: floor, gate test, mapped lib filters,
+        mapped integration binaries, notes. Get-LightTierPlan -DiffUnknown (git
+        failed) yields the single lib-floor step — an unknown diff never skips.
+
+    .DESCRIPTION
+        Step rows carry the cargo arguments as an array: the caller splats them
+        (cargo @row.Args), so a mapped filter is ONE argument even when the
+        changed file's name contains spaces or shell metacharacters — cargo's
+        substring filter can then never silently widen to a different selection.
+        Pinned by scripts/test-qc-changed.ps1.
+#>
+function Get-LightTierPlan {
+    param(
+        [string[]]$ChangedFiles,
+        [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
+        [switch]$DiffUnknown
+    )
+    $rows = [System.Collections.Generic.List[object]]::new()
+    if ($DiffUnknown) {
+        $rows.Add([PSCustomObject]@{
+            Kind = 'step'
+            Name = 'cargo test --workspace --lib (floor: diff unknown)'
+            Args = @('test', '--workspace', '--lib', '--', '--nocapture')
+        })
+        return ,$rows
+    }
+    $t = Get-ChangedTestTargets -ChangedFiles $ChangedFiles -RepoRoot $RepoRoot
+    if ($t.Floor) {
+        $rows.Add([PSCustomObject]@{
+            Kind = 'step'
+            Name = 'cargo test --workspace --lib (floor: changed build input)'
+            Args = @('test', '--workspace', '--lib', '--', '--nocapture')
+        })
+    }
+    if ($t.Gate) {
+        $rows.Add([PSCustomObject]@{
+            Kind = 'step'
+            Name = 'cargo test --workspace --lib qc_gate_tests::'
+            Args = @('test', '--workspace', '--lib', 'qc_gate_tests::', '--', '--nocapture')
+        })
+    }
+    foreach ($filter in $t.UnitFilters) {
+        $rows.Add([PSCustomObject]@{
+            Kind = 'step'
+            Name = "cargo test --workspace --lib $filter"
+            Args = @('test', '--workspace', '--lib', $filter, '--', '--nocapture')
+        })
+    }
+    foreach ($name in $t.IntegrationNames) {
+        $rows.Add([PSCustomObject]@{
+            Kind = 'step'
+            Name = "cargo test --workspace --test $name"
+            Args = @('test', '--workspace', '--test', $name, '--', '--nocapture')
+        })
+    }
+    foreach ($note in $t.Notes) {
+        $rows.Add([PSCustomObject]@{ Kind = 'note'; Name = $note; Args = $null })
+    }
+    if ($rows.Count -eq 0) {
+        $rows.Add([PSCustomObject]@{
+            Kind = 'info'
+            Name = "no changed-file tests selected; check + clippy are this push's gate"
+            Args = $null
+        })
+    }
+    $rows
 }

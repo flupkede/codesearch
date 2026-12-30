@@ -25,6 +25,7 @@ echo "== fixture =="
 QC_ROOT="$FIXTURE"
 mkdir -p "$FIXTURE/src" "$FIXTURE/tests/common" "$FIXTURE/core/src/db" "$FIXTURE/helpers/csharp"
 for f in src/api.rs src/api_tests.rs src/solo.rs src/solo_tests.rs src/lonely.rs \
+         "src/a b.rs" "src/a b_tests.rs" \
          tests/net.rs tests/common/util.rs core/src/db/thing.rs core/src/db/thing_tests.rs \
          helpers/csharp/a.cs Cargo.lock README.md; do
     echo x > "$FIXTURE/$f"
@@ -99,6 +100,56 @@ if [ "${INTEGRATION_NAMES[*]:-}" = "" ] && [ "$GATE" = 0 ] && [ "$FLOOR" = 0 ]; 
 else
     bad "nested tests/ path selected a (nonexistent) test binary"
 fi
+
+# ── light_tier_plan_*: the ordered rows qc.sh executes ──
+# The space-name case is the eval-quoting pin: the command must carry the
+# filter single-quoted ('a b_tests::'), or eval splits it and cargo's
+# substring matching silently runs a different (possibly empty) selection
+# with exit 0.
+plan_step_rows() { # rows on stdin -> only step rows, printed as name|command
+    while IFS=$'\t' read -r kind name cmd; do
+        [ "$kind" = "step" ] && echo "$name|$cmd"
+    done
+}
+
+rows=$(light_tier_plan_changed src/api.rs | plan_step_rows)
+if [ "$rows" = "cargo test --workspace --lib api_tests::|cargo test --workspace --lib 'api_tests::' -- --nocapture 2>&1" ]; then
+    ok "plan: sibling pair yields its quoted lib step"
+else
+    bad "plan: sibling pair (got '$rows')"
+fi
+
+rows=$(light_tier_plan_changed "src/a b.rs" | plan_step_rows)
+case "$rows" in
+    "cargo test --workspace --lib a b_tests::|cargo test --workspace --lib 'a b_tests::' -- --nocapture 2>&1")
+        ok "plan: a space-named sibling stays one quoted word" ;;
+    *) bad "plan: space-named sibling (got '$rows')" ;;
+esac
+
+rows=$(light_tier_plan_changed tests/net.rs | plan_step_rows)
+case "$rows" in
+    "cargo test --workspace --test net|cargo test --workspace --test 'net' -- --nocapture 2>&1")
+        ok "plan: integration binary quoted by stem" ;;
+    *) bad "plan: integration binary (got '$rows')" ;;
+esac
+
+rows=$(light_tier_plan_floor "diff unknown")
+[ "$rows" = "step	cargo test --workspace --lib (floor: diff unknown)	cargo test --workspace --lib -- --nocapture 2>&1" ] \
+    && ok "plan: diff-unknown yields only the lib floor" || bad "plan: diff-unknown floor (got '$rows')"
+
+rows=$(light_tier_plan_changed Cargo.lock scripts/qc.ps1 | plan_step_rows)
+echo "$rows" | sed -n 1p | sed -n '/floor: changed build input/=' >/dev/null \
+    && echo "$rows" | sed -n '/qc_gate_tests::/=' >/dev/null \
+    && ok "plan: build input floors, gate path adds the drift test" \
+    || bad "plan: floor+gate rows (got '$rows')"
+
+rows=$(light_tier_plan_changed helpers/csharp/a.cs)
+echo "$rows" | sed -n '/^note	csharp/p' >/dev/null && [ "$(echo "$rows" | plan_step_rows | sed -n '$=')" = "" ] \
+    && ok "plan: csharp paths become a note row" || bad "plan: csharp note (got '$rows')"
+
+rows=$(light_tier_plan_changed)
+echo "$rows" | sed -n '/^info	no changed-file tests selected/p' >/dev/null \
+    && ok "plan: an empty diff becomes the no-selection info row" || bad "plan: empty diff (got '$rows')"
 
 echo ""
 echo "qc-changed tests: $PASS passed, $FAIL failed"

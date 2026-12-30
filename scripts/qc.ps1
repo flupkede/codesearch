@@ -102,43 +102,18 @@ if (-not $Full) {
     # Not `$changed`: variables are case-insensitive, so that name IS the
     # [switch]$Changed parameter and the assignment crashes on the Object[].
     $diffFiles = & git diff --name-only 'origin/develop...HEAD'
-    if ($LASTEXITCODE -ne 0) {
-        # An unknown diff never skips: the lib suite is the bounded floor.
-        Step "cargo test --workspace --lib (floor: diff unknown)" {
-            cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host
-            if ($LASTEXITCODE -ne 0) { throw "library tests failed" }
-        }
-    }
-    else {
-        $targets = Get-ChangedTestTargets -ChangedFiles @($diffFiles)
-        if ($targets.Floor) {
-            Step "cargo test --workspace --lib (floor: changed build input)" {
-                cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host
-                if ($LASTEXITCODE -ne 0) { throw "library tests failed" }
-            }
-        }
-        if ($targets.Gate) {
-            Step "cargo test --workspace --lib qc_gate_tests::" {
-                cargo test --workspace --lib qc_gate_tests:: -- --nocapture 2>&1 | Write-Host
-                if ($LASTEXITCODE -ne 0) { throw "the gate's own drift test failed" }
-            }
-        }
-        foreach ($filter in $targets.UnitFilters) {
-            Step "cargo test --workspace --lib $filter" {
-                cargo test --workspace --lib $filter -- --nocapture 2>&1 | Write-Host
-                if ($LASTEXITCODE -ne 0) { throw "library tests failed: $filter" }
-            }
-        }
-        foreach ($name in $targets.IntegrationNames) {
-            Step "cargo test --workspace --test $name" {
-                cargo test --workspace --test $name -- --nocapture 2>&1 | Write-Host
-                if ($LASTEXITCODE -ne 0) { throw "integration test failed: $name" }
-            }
-        }
-        foreach ($note in $targets.Notes) { Write-Host "`n  note: $note" -ForegroundColor DarkGray }
-        if (-not $targets.Floor -and -not $targets.Gate -and
-            $targets.UnitFilters.Count -eq 0 -and $targets.IntegrationNames.Count -eq 0) {
-            Write-Host "`n  no changed-file tests selected; check + clippy are this push's gate" -ForegroundColor DarkGray
+    # The plan carries cargo arguments as arrays; splatting them keeps a mapped
+    # filter one argument even for names with spaces (cargo would otherwise run
+    # a different, possibly empty selection and exit 0).
+    $plan = if ($LASTEXITCODE -ne 0) { Get-LightTierPlan -DiffUnknown }
+            else { Get-LightTierPlan -ChangedFiles @($diffFiles) }
+    foreach ($row in $plan) {
+        if ($row.Kind -eq 'note') { Write-Host "`n  note: $($row.Name)" -ForegroundColor DarkGray; continue }
+        if ($row.Kind -eq 'info') { Write-Host "`n  $($row.Name)" -ForegroundColor DarkGray; continue }
+        $stepArgs = $row.Args
+        Step $row.Name {
+            cargo @stepArgs 2>&1 | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "step failed: $($row.Name)" }
         }
     }
 }
