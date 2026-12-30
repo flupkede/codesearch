@@ -2,30 +2,27 @@ name: CI
 
 on:
   push:
-    # No `pull_request` trigger: this repo's PRs target `develop` (feature/fix →
-    # develop, merge-commit style) and `master` (develop/release → master,
-    # squash), never `main` — a `pull_request: branches: [main]` trigger would be
-    # permanently dead here since no such branch exists.
+    # Tiered by branch: full jobs run on develop/master pushes; feature-branch
+    # pushes (feature/**, features/**, fix/**, chore/**, dependabot/**) run the
+    # light tier (test-light: scripts/qc.ps1 -Changed, the same script the local
+    # pre-push hook runs) and the full suite gates the PR below.
     #
-    # ⚠️ The branch list below is an ALLOWLIST OF PREFIXES, and that is a
-    # standing footgun: a branch whose prefix is missing gets NO ci.yml run at
-    # all, silently — the PR still shows green because CodeQL (a separate
-    # workflow, `pull_request`-triggered) runs and is the only check present.
-    # This is not hypothetical: `fix/**` was missing until PR #192, so every
-    # `fix/...` branch — the repo's own documented naming convention, named in
-    # the "feature/fix → develop" line above — merged into develop having never
-    # run fmt, clippy or a single test in CI. The local pre-push QC gate was the
-    # only thing standing between those branches and develop.
+    # The branch list is an ALLOWLIST OF PREFIXES, and that is a standing
+    # footgun: a branch whose prefix is missing gets NO ci.yml run at all,
+    # silently — this is not hypothetical: `fix/**` was missing until PR #192,
+    # so every `fix/...` branch merged into develop having never run fmt,
+    # clippy or a single test in CI. When adding a new branch-naming
+    # convention, ADD IT HERE.
     #
-    # When adding a new branch-naming convention, ADD IT HERE. To verify a
-    # branch is actually covered, check that `gh pr checks <n>` lists the CI
-    # jobs and not just CodeQL.
-    #
-    # `dependabot/**` is in so dependency PRs actually run fmt/clippy/tests —
-    # without it they arrive green with only CodeQL and a cargo bump can land
-    # on develop untested (the exact silent-gap shape this allowlist warns
-    # about).
+    # `dependabot/**` is in so dependency PRs at least run the light tier on
+    # their pushes and the full suite on their PR.
     branches: [develop, master, "feature/**", "features/**", "fix/**", "chore/**", "dependabot/**"]
+  pull_request:
+    # The full tier gates every PR into develop — the merge is the only path
+    # to develop, so this is where the whole suite belongs. A PR also closes
+    # the silent gap for a branch whose push-prefix is missing: CodeQL runs on
+    # every PR regardless of name, and now the full CI does too.
+    branches: [develop]
 
 # Cancel a stale in-flight run when the same branch is pushed again before the
 # previous run finished — e.g. a stage commit immediately followed by a
@@ -51,10 +48,12 @@ jobs:
   # re-triggers CI) and its diff is only version strings — the merge
   # commit's own run (same branch, separate concurrency group) already
   # validated the code, so a second full run per merge is pure waste.
+  # The tier condition below puts the full jobs at PR time and on
+  # develop/master pushes only; feature-branch pushes are test-light's.
   test-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: "${{ !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
+    if: "${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     steps:
       # pin@v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -88,7 +87,7 @@ jobs:
   test-windows:
     runs-on: windows-latest
     timeout-minutes: 30
-    if: "${{ !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
+    if: "${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     steps:
       # pin@v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -104,7 +103,7 @@ jobs:
   csharp-integration-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: "${{ !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
+    if: "${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && !(github.ref == 'refs/heads/develop' && startsWith(github.event.head_commit.message, 'chore: bump version to ')) }}"
     steps:
       # pin@v4
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -184,3 +183,23 @@ jobs:
         run: |
           export CODESEARCH_SCIP_CSHARP="$PWD/helpers/csharp/bin/Release/net10.0/scip-csharp"
           cargo test --features csharp_helper_integration --test symbols_csharp_test -- --nocapture
+
+  # The light tier on feature-branch pushes: the SAME script the local pre-push
+  # hook runs (src/qc_gate_tests.rs pins this), so gate and CI cannot drift.
+  # The full jobs above are PR-time; this is the only CI a feature push gets.
+  # fetch-depth 0: qc.ps1 -Changed diffs origin/develop...HEAD.
+  test-light:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: "${{ github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.ref != 'refs/heads/master' }}"
+    steps:
+      # pin@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # pin@stable
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      # pin@v2.9.3 — see the note on test-linux.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: pwsh -NoProfile -File scripts/qc.ps1 -Changed

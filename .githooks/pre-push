@@ -3,7 +3,7 @@
 #
 #   1. never push straight to master
 #   2. red-CI gate — never push onto a failed CI run for origin/develop
-#   3. QC gate (mirrors CI) — skipped when the branch changes no Rust
+#   3. QC gate (light tier: fmt + check + clippy lib/bins + changed-file tests)
 #   4. customer-reference leak scan
 #
 # Installed via `git config core.hooksPath .githooks` — see .githooks/README.md.
@@ -69,6 +69,9 @@ fi
 #
 # Every uncertain case runs the gate rather than skipping it: no origin/develop
 # to compare against, or a git failure, means we cannot prove Rust is untouched.
+# The gate itself is the light tier (qc.ps1 -Changed: fmt + check + clippy on
+# lib/bins + tests mapped from the changed files, lib-suite floor on an unknown
+# diff) — the full suite gates the PR's CI run.
 #
 # "Touches Rust" is wider than *.rs and Cargo.*: qc.ps1 runs fmt, clippy and
 # tests, and a toolchain or cargo-config change flips any of those without a
@@ -90,9 +93,9 @@ if [ "$RUN_QC" -eq 0 ]; then
     echo "QC gate skipped — this branch changes no Rust vs origin/develop."
 else
     echo ""
-    echo "Running QC gate (mirrors CI)..."
+    echo "Running QC gate (light tier)..."
     echo ""
-    if ! pwsh -NoProfile -File "$REPO/scripts/qc.ps1" -Fast; then
+    if ! pwsh -NoProfile -File "$REPO/scripts/qc.ps1" -Changed; then
         echo ""
         echo "QC gate FAILED. Push blocked."
         echo "  Fix the errors above, or use 'git push --no-verify' to skip."

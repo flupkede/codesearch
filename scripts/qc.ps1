@@ -1,17 +1,30 @@
-# scripts/qc.ps1 — Local QC gate that mirrors CI exactly
+# scripts/qc.ps1 — Local QC gate, tiered like CI
 #
-# Every cargo invocation below is the CI workflow's own command (same flags,
-# same --workspace scope); src/qc_gate_tests.rs fails when the two drift
-# apart. Do not "simplify" a command here without changing ci.yml too.
+# Two tiers, one contract with .github/workflows/ci.yml:
+#   -Changed — the light tier: fmt + type check + clippy on lib/bins + tests mapped
+#     from the changed files (scripts/qc-changed.ps1). This is the pre-push gate and
+#     CI's test-light job — the same script in both places, so gate and CI cannot
+#     drift. A diff that cannot be computed falls back to the lib suite, never to a
+#     silent skip.
+#   -Full — the full tier: fmt + check + clippy on all targets + the load-dynamic
+#     clippy + every lib and integration test. Mirrors ci.yml's test-linux and
+#     test-windows jobs; run it before opening a PR (CI's pull_request run is the
+#     same suite).
+#
+# Every cargo invocation below is the CI workflow's own command (same flags, same
+# --workspace scope); src/qc_gate_tests.rs fails when ci.yml's full-tier commands
+# drift from these scripts. Do not "simplify" a command here without changing
+# ci.yml too.
 #
 # Usage:
-#   pwsh -NoProfile -File scripts\qc.ps1          # run all checks
-#   pwsh -NoProfile -File scripts\qc.ps1 -Fast     # compile the integration tests without running them; skip the load-dynamic clippy
+#   pwsh -NoProfile -File scripts\qc.ps1 -Changed  # light tier (default)
+#   pwsh -NoProfile -File scripts\qc.ps1 -Full     # full CI mirror
 #
 # Exit code 0 = all clear, non-zero = failure (blocks push via pre-push hook)
 
 param(
-    [switch]$Fast
+    [switch]$Changed,
+    [switch]$Full
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,11 +56,15 @@ function Step([string]$Name, [scriptblock]$Block) {
 
 Write-Host ""
 Write-Host "======================================" -ForegroundColor Yellow
-Write-Host "  codesearch QC gate" -ForegroundColor Yellow
-Write-Host "  Mirrors .github/workflows/ci.yml" -ForegroundColor Yellow
+if ($Full) {
+    Write-Host "  codesearch QC gate (-Full: mirrors ci.yml)" -ForegroundColor Yellow
+}
+else {
+    Write-Host "  codesearch QC gate (-Changed: light tier)" -ForegroundColor Yellow
+}
 Write-Host "======================================" -ForegroundColor Yellow
 
-# ── Step 1: cargo fmt --check (CI: test-linux) ──
+# ── Step 1: cargo fmt --all --check (CI: test-linux) ──
 Step "cargo fmt --all --check" {
     cargo fmt --all -- --check 2>&1 | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "cargo fmt found unformatted code" }
@@ -62,39 +79,84 @@ Step "cargo check --workspace" {
     if ($LASTEXITCODE -ne 0) { throw "cargo check failed" }
 }
 
-# ── Step 3: cargo clippy (CI: test-linux) ──
-Step "cargo clippy --workspace" {
-    cargo clippy --workspace --all-targets -- -D warnings 2>&1 | Write-Host
-    if ($LASTEXITCODE -ne 0) { throw "cargo clippy found warnings" }
+# ── Step 3: cargo clippy ──
+# Light tier scopes clippy to lib+bins: test-target lint regressions surface at
+# the PR's full tier, and --all-targets' extra test-target compiles stay off the
+# per-push path. The full tier keeps CI's own command.
+if ($Full) {
+    Step "cargo clippy --workspace" {
+        cargo clippy --workspace --all-targets -- -D warnings 2>&1 | Write-Host
+        if ($LASTEXITCODE -ne 0) { throw "cargo clippy found warnings" }
+    }
+}
+else {
+    Step "cargo clippy --workspace (lib, bins)" {
+        cargo clippy --workspace --lib --bins -- -D warnings 2>&1 | Write-Host
+        if ($LASTEXITCODE -ne 0) { throw "cargo clippy found warnings" }
+    }
 }
 
-# ── Step 4: cargo test --lib (CI: test-linux + test-windows) ──
-Step "cargo test --workspace --lib" {
-    cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host
-    if ($LASTEXITCODE -ne 0) { throw "library tests failed" }
+if (-not $Full) {
+    # ── Light tier: tests mapped from the changed files ──
+    . (Join-Path $PSScriptRoot 'qc-changed.ps1')
+    $changed = & git diff --name-only 'origin/develop...HEAD'
+    if ($LASTEXITCODE -ne 0) {
+        # An unknown diff never skips: the lib suite is the bounded floor.
+        Step "cargo test --workspace --lib (floor: diff unknown)" {
+            cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "library tests failed" }
+        }
+    }
+    else {
+        $targets = Get-ChangedTestTargets -ChangedFiles @($changed)
+        if ($targets.Floor) {
+            Step "cargo test --workspace --lib (floor: changed build input)" {
+                cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host
+                if ($LASTEXITCODE -ne 0) { throw "library tests failed" }
+            }
+        }
+        if ($targets.Gate) {
+            Step "cargo test --workspace --lib qc_gate_tests::" {
+                cargo test --workspace --lib qc_gate_tests:: -- --nocapture 2>&1 | Write-Host
+                if ($LASTEXITCODE -ne 0) { throw "the gate's own drift test failed" }
+            }
+        }
+        foreach ($filter in $targets.UnitFilters) {
+            Step "cargo test --workspace --lib $filter" {
+                cargo test --workspace --lib $filter -- --nocapture 2>&1 | Write-Host
+                if ($LASTEXITCODE -ne 0) { throw "library tests failed: $filter" }
+            }
+        }
+        foreach ($name in $targets.IntegrationNames) {
+            Step "cargo test --workspace --test $name" {
+                cargo test --workspace --test $name -- --nocapture 2>&1 | Write-Host
+                if ($LASTEXITCODE -ne 0) { throw "integration test failed: $name" }
+            }
+        }
+        foreach ($note in $targets.Notes) { Write-Host "`n  note: $note" -ForegroundColor DarkGray }
+        if (-not $targets.Floor -and -not $targets.Gate -and
+            $targets.UnitFilters.Count -eq 0 -and $targets.IntegrationNames.Count -eq 0) {
+            Write-Host "`n  no changed-file tests selected; check + clippy are this push's gate" -ForegroundColor DarkGray
+        }
+    }
 }
-
-# ── Step 5: cargo test --test '*' (CI: test-linux + test-windows) ──
-# ── Step 6: cargo clippy load-dynamic (CI: test-linux) ──
-if (-not $Fast) {
+else {
+    # ── Full tier: every test, both feature configurations ──
+    Step "cargo test --workspace --lib" {
+        cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host
+        if ($LASTEXITCODE -ne 0) { throw "library tests failed" }
+    }
     Step "cargo test --workspace (integration)" {
         cargo test --workspace --test '*' -- --nocapture 2>&1 | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "integration tests failed" }
     }
+    # The opt-in load-dynamic build (ONNX Runtime loaded at runtime) links
+    # differently from the default build; check-only keeps it from rotting and
+    # needs no ONNX Runtime library.
     Step "cargo clippy (load-dynamic)" {
         cargo clippy --no-default-features --features load-dynamic --all-targets -- -D warnings 2>&1 | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "load-dynamic clippy found warnings" }
     }
-}
-else {
-    # Compile-only: a test that is never compiled cannot fail locally. The
-    # integration tests were skipped outright here, which is exactly how a red
-    # CI reached develop without anyone seeing it.
-    Step "cargo test --workspace (integration, compile only)" {
-        cargo test --workspace --test '*' --no-run 2>&1 | Write-Host
-        if ($LASTEXITCODE -ne 0) { throw "integration tests failed to compile" }
-    }
-    Write-Host "`n  (-Fast: integration tests compiled, not run; load-dynamic clippy not run)" -ForegroundColor DarkGray
 }
 
 # ── Summary ──
