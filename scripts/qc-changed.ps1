@@ -7,10 +7,10 @@
     .DESCRIPTION
         Dot-source from a sibling script:  . (Join-Path $PSScriptRoot 'qc-changed.ps1')
 
-        The twin mapping lives in scripts/qc.sh (select_changed_tests) — two languages,
-        one contract; src/qc_gate_tests.rs pins the scripts' shared full-tier commands,
-        this file's self-test pins this mapping, qc.sh carries the same cases in its
-        own comments. Do not change one mapping without the other.
+        The twin mapping lives in scripts/qc-changed.sh, pinned by
+        scripts/test-qc-changed.sh; this file is pinned by scripts/test-qc-changed.ps1.
+        Two languages, one contract; src/qc_gate_tests.rs pins the scripts' shared
+        full-tier commands. Do not change one mapping without the other.
 #>
 
 # A change to the gate machinery itself must run the gate's own drift test, whatever

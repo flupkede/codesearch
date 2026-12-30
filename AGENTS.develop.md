@@ -154,7 +154,18 @@ skipped via its `include_macos` input (cost knob, default on).
 ## Current state
 
 - **Version:** `Major.Minor.Patch` (semver). Patch auto-bumps +1 on every PR merged to `develop` (`.github/workflows/bump-develop.yml`); minor bumps manually at release (`scripts/bump-version.sh --type minor`, resets patch→0). Per-commit uniqueness: `build.rs` `+<commit_count>`. See `RELEASING.md`.
-- **Validation:** `cargo check` for iteration → `cargo clippy --all-targets -- -D warnings` → `cargo test --lib --bins` before a branch is done. No `--release` builds during the fix loop.
+- **Validation, tiered (same script in hook and CI, see `.github/workflows/ci.yml`):**
+  iteration = `cargo check` for the type loop; commit = fmt (pre-commit);
+  push = `pwsh -NoProfile -File scripts/qc.ps1 -Changed` — fmt + `cargo check --workspace` +
+  `cargo clippy --workspace --lib --bins -- -D warnings` + tests mapped from the changed files
+  (sibling `<name>_tests.rs` unit suites, changed `tests/<x>.rs` integration binaries,
+  `qc_gate_tests::` when the gate machinery itself changes, lib-suite floor on Cargo/toolchain
+  changes or an unknown diff);
+  PR = `pwsh -NoProfile -File scripts/qc.ps1 -Full` locally (optional), CI's `pull_request`
+  run (full clippy incl. `--all-targets` and load-dynamic, every lib and integration test,
+  Linux + Windows) is the gate that counts. A fix still lands with a test that fails without
+  it — write it with the fix; it runs at the next push (its file changed) and always at the PR.
+  No `--release` builds during the fix loop.
 - **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`.
 
 ## Implemented features (orientation only — narratives live in CHANGELOG.md)
@@ -243,6 +254,7 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 
 | Branch | Description |
 |---|
+| `feature/qc-tiered-gates` | tiered validation: light changed-file gate at push, full suite at the PR |
 | `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
 
 ---
