@@ -99,7 +99,9 @@ else {
 if (-not $Full) {
     # ── Light tier: tests mapped from the changed files ──
     . (Join-Path $PSScriptRoot 'qc-changed.ps1')
-    $changed = & git diff --name-only 'origin/develop...HEAD'
+    # Not `$changed`: variables are case-insensitive, so that name IS the
+    # [switch]$Changed parameter and the assignment crashes on the Object[].
+    $diffFiles = & git diff --name-only 'origin/develop...HEAD'
     if ($LASTEXITCODE -ne 0) {
         # An unknown diff never skips: the lib suite is the bounded floor.
         Step "cargo test --workspace --lib (floor: diff unknown)" {
@@ -108,7 +110,7 @@ if (-not $Full) {
         }
     }
     else {
-        $targets = Get-ChangedTestTargets -ChangedFiles @($changed)
+        $targets = Get-ChangedTestTargets -ChangedFiles @($diffFiles)
         if ($targets.Floor) {
             Step "cargo test --workspace --lib (floor: changed build input)" {
                 cargo test --workspace --lib -- --nocapture 2>&1 | Write-Host

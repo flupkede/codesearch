@@ -98,7 +98,7 @@ fn light_tier_shape_is_the_same_in_both_scripts_and_ci() {
         "(github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || \
          github.ref == 'refs/heads/master')";
     assert!(
-        ci.contains(&tier_condition),
+        ci.contains(tier_condition),
         "the full jobs must run only at PR time or on develop/master pushes"
     );
 }

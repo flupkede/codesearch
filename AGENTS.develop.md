@@ -162,8 +162,8 @@ skipped via its `include_macos` input (cost knob, default on).
   `qc_gate_tests::` when the gate machinery itself changes, lib-suite floor on Cargo/toolchain
   changes or an unknown diff);
   PR = `pwsh -NoProfile -File scripts/qc.ps1 -Full` locally (optional), CI's `pull_request`
-  run (full clippy incl. `--all-targets` and load-dynamic, every lib and integration test,
-  Linux + Windows) is the gate that counts. A fix still lands with a test that fails without
+  run (full clippy incl. `--all-targets` and load-dynamic on Linux; every lib and integration
+  test on Linux + Windows) is the gate that counts. A fix still lands with a test that fails without
   it — write it with the fix; it runs at the next push (its file changed) and always at the PR.
   No `--release` builds during the fix loop.
 - **Deploy:** `..\copy-to-common.ps1` builds + copies both binaries to `~/.local/bin/`.
