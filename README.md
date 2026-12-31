@@ -34,6 +34,8 @@ The MCP code-search ecosystem grew rapidly in late 2025 / early 2026 and many pr
 
 codesearch is intentionally narrower than full code-graph or knowledge-graph tools — it focuses on lightweight, multi-repo, MCP-native search, offline by default.
 
+A named comparison against serena, code-search-mcp, grep wrappers and hosted search — including where they win — lives in [docs/comparison.md](docs/comparison.md).
+
 ### Local vs. remote embeddings
 
 | Capability | Local embeddings (default) | Remote embeddings (opt-in) |
