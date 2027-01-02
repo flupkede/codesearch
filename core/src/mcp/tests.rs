@@ -2465,6 +2465,36 @@ fn test_extract_bm25_query_from_regex() {
     }
 }
 
+// ─── contains_symbol_as_word tests ──────────────────────────────
+
+#[test]
+fn test_contains_symbol_as_word() {
+    // Table-driven. The multi-byte cases pin the char-boundary advance: the
+    // old abs + 1 step landed mid-char and the next sig[start..] slice panicked.
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "public async Task<string> UploadFileAsync(...)",
+            "UploadFileAsync",
+            true,
+        ),
+        ("void Update() {}", "Update", true),
+        ("myUpdate()", "Update", false),
+        ("UpdateExtra()", "Update", false),
+        ("void café() {}", "café", true),
+        ("xélan élan", "élan", true),
+        ("xélan", "élan", false),
+        ("𛲜abc", "", false),
+        ("abc", "", false),
+    ];
+    for (sig, symbol, expected) in cases {
+        let got = super::contains_symbol_as_word(sig, symbol);
+        assert_eq!(
+            got, *expected,
+            "contains_symbol_as_word({sig:?}, {symbol:?}) expected {expected}"
+        );
+    }
+}
+
 // ─── compute_literal_low_confidence tests ─────────────────────────
 
 #[test]

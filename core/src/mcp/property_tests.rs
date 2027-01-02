@@ -2,8 +2,8 @@ use super::literal_search::{
     chunk_covers_significant_terms, promote_literal_query, significant_query_terms,
 };
 use super::{
-    extract_bm25_query_from_regex, looks_like_code_pattern, regex_has_anchorable_token,
-    regex_has_disjunctive_or,
+    contains_symbol_as_word, extract_bm25_query_from_regex, looks_like_code_pattern,
+    regex_has_anchorable_token, regex_has_disjunctive_or,
 };
 use proptest::prelude::*;
 use regex::Regex;
@@ -74,8 +74,8 @@ proptest! {
         prop_assert!(regex.is_match(&haystack));
     }
 
-    /// The pure literal-search helpers survive arbitrary queries and
-    /// documents without panicking.
+    /// The pure query and signature helpers survive arbitrary inputs without
+    /// panicking.
     #[test]
     fn pure_literal_helpers_never_panic(
         (query, content) in (any_query(), any_haystack()),
@@ -86,6 +86,7 @@ proptest! {
         let _ = regex_has_disjunctive_or(&promoted);
         let _ = extract_bm25_query_from_regex(&query);
         let _ = extract_bm25_query_from_regex(&promoted);
+        let _ = contains_symbol_as_word(&content, &query);
         let _ = Regex::new(&promoted);
         let terms = significant_query_terms(&query);
         let _ = chunk_covers_significant_terms(&content, &terms);

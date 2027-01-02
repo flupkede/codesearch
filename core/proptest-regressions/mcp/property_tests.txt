@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8890b55e869d0dc4eec9d0e5550b6742bf4da1070f7758f187f1958ca72a3361 # shrinks to (query, content) = ("𐖔", "")
+cc 7ad49dac46d7cbb04190a367f9dc3dd634c9db0edfd8d1b7fe86731e69fbbce4 # shrinks to (query, content) = ("", "a𐀀")

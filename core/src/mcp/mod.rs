@@ -2404,7 +2404,10 @@ fn contains_symbol_as_word(sig: &str, symbol: &str) -> bool {
             if before_ok && after_ok {
                 return true;
             }
-            start = abs + 1;
+            // Step past the whole char at the match start: abs + 1 lands
+            // mid-char when that char is multi-byte (or the symbol is empty)
+            // and the next sig[start..] slice panics.
+            start = abs + sig[abs..].chars().next().map_or(1, |c| c.len_utf8());
         } else {
             break;
         }
