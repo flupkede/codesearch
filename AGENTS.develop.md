@@ -255,10 +255,13 @@ Never `unwrap_or_default()` a store error on a search path — "no results" and 
 | Branch | Description |
 |---|
 | `features/wake-on-branch-switch` | todo #329 wake sweep + todo #330 FSW-start wedge fix |
+| `fix/mcp-regex-char-boundary` | serve panic on multi-byte UTF-8 in regex queries (byte-index slices mid-char) |
 
 ---
 
 ## Changelog highlights (recent)
+
+- **Pending** (fix/mcp-regex-char-boundary): regex literal search with multi-byte UTF-8 (e.g. `§`) no longer panics the serve. The BM25 query extractor and the anchorable-token detector walked the pattern as bytes and sliced mid-char; both iterate chars now, with regression tests and proptest coverage.
 
 - **Pending** — nested registered repos are no longer double-watched and double-indexed (todo #362): the parent's FileWalker prunes other registered roots' subtrees before descending and its FileWatcher drops their events at classification (both `poll_events` and the debouncer path, outside `is_watchable` so the Remove arm is covered), mirroring longest-root-wins query routing through one shared component-boundary `path_contains`; registration stays allowed, and an existing parent index purges its already-indexed child content on a one-time `index reindex --force`.
 

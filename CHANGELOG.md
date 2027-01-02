@@ -35,6 +35,10 @@ finalized in place with a date — no renaming/migration step needed.
   whose lock-key fallback stops the version bump from orphaning a ~2.3 GB
   cache entry on every merge.
 
+### Fixed
+
+- **Regex literal search with multi-byte UTF-8 no longer panics the serve.** A regex query containing a multi-byte char (e.g. `§`) crashed the search worker with `end byte index 21 is not a char boundary`: `extract_bm25_query_from_regex` and `regex_has_anchorable_token` walked the pattern byte by byte and sliced the string at raw byte indices. Both now iterate chars, so slices always land on char boundaries and alphanumeric runs are classified per real char. The two-char token floor now counts chars, and the never-panic proptest covers the extractor too.
+
 ### Added
 
 - **Index Info shows four pipeline states.** The local overlay always displays `Scanning (fs)`, `Embedding`, `Symbol index` and `Symbol embedding`. Scanning and embedding derive from the existing progress phases, per-language SCIP statuses keep their detail, and symbol embedding is marked `n/a` because SCIP stores symbols in LMDB, not vectors.

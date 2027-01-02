@@ -1,7 +1,10 @@
 use super::literal_search::{
     chunk_covers_significant_terms, promote_literal_query, significant_query_terms,
 };
-use super::{looks_like_code_pattern, regex_has_anchorable_token, regex_has_disjunctive_or};
+use super::{
+    extract_bm25_query_from_regex, looks_like_code_pattern, regex_has_anchorable_token,
+    regex_has_disjunctive_or,
+};
 use proptest::prelude::*;
 use regex::Regex;
 
@@ -81,6 +84,8 @@ proptest! {
         let promoted = promote_literal_query(&query);
         let _ = regex_has_anchorable_token(&promoted);
         let _ = regex_has_disjunctive_or(&promoted);
+        let _ = extract_bm25_query_from_regex(&query);
+        let _ = extract_bm25_query_from_regex(&promoted);
         let _ = Regex::new(&promoted);
         let terms = significant_query_terms(&query);
         let _ = chunk_covers_significant_terms(&content, &terms);
