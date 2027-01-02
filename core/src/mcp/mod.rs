@@ -668,16 +668,14 @@ fn match_line_for_literal(
 fn regex_has_anchorable_token(pattern: &str) -> bool {
     let mut run: usize = 0;
     let mut need_separator = false;
-    let mut i = 0;
-    let bytes = pattern.as_bytes();
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
         // Skip the next char after a backslash — it's an escape, not content.
         // This prevents \w, \s, \b, \d etc. from contributing to the run count.
-        if c == '\\' && i + 1 < bytes.len() {
+        if c == '\\' && chars.peek().is_some() {
             run = 0;
             need_separator = true; // chars after escape are merged by BM25 tokenizer
-            i += 2;
+            let _ = chars.next();
             continue;
         }
         // Character classes [abc] don't anchor BM25 either — the tokens inside
@@ -686,19 +684,15 @@ fn regex_has_anchorable_token(pattern: &str) -> bool {
             run = 0;
             need_separator = true;
             // Find matching ]; tolerate \] inside.
-            let mut j = i + 1;
-            while j < bytes.len() {
-                let cj = bytes[j] as char;
-                if cj == '\\' && j + 1 < bytes.len() {
-                    j += 2;
+            while let Some(cj) = chars.next() {
+                if cj == '\\' {
+                    let _ = chars.next();
                     continue;
                 }
                 if cj == ']' {
                     break;
                 }
-                j += 1;
             }
-            i = j + 1;
             continue;
         }
         if c.is_alphanumeric() || c == '_' {
@@ -706,28 +700,21 @@ fn regex_has_anchorable_token(pattern: &str) -> bool {
                 // After \X or [...], BM25 merges the next alphanumeric run with
                 // the escape/class content (e.g. \bimpl → "bimpl", not "impl").
                 // So we skip these chars — they're not independent tokens.
-                i += 1;
                 continue;
             }
             run += 1;
             if run >= 3 {
-                // Only peek when the run might be ending: check if the next byte
+                // Only peek when the run might be ending: check if the next char
                 // is NOT alphanumeric. If it IS, keep building the run.
-                let next_idx = i + 1;
-                let run_continues = next_idx < bytes.len() && {
-                    let nc = bytes[next_idx] as char;
-                    nc.is_alphanumeric() || nc == '_'
-                };
+                let run_continues = chars
+                    .peek()
+                    .is_some_and(|nc| nc.is_alphanumeric() || *nc == '_');
                 if !run_continues {
-                    // Run has ended. Check if next byte merges (escape or class).
-                    if next_idx < bytes.len() {
-                        let next_c = bytes[next_idx] as char;
-                        if next_c == '\\' || next_c == '[' {
-                            run = 0;
-                            need_separator = true;
-                            i += 1;
-                            continue;
-                        }
+                    // Run has ended. Check if next char merges (escape or class).
+                    if matches!(chars.peek(), Some(&'\\') | Some(&'[')) {
+                        run = 0;
+                        need_separator = true;
+                        continue;
                     }
                     // Run ended naturally (EOF or non-merge separator) → anchorable
                     return true;
@@ -738,7 +725,6 @@ fn regex_has_anchorable_token(pattern: &str) -> bool {
             run = 0;
             need_separator = false;
         }
-        i += 1;
     }
     false
 }
@@ -755,69 +741,55 @@ fn regex_has_anchorable_token(pattern: &str) -> bool {
 /// the BM25 candidates against the actual regex pattern.
 fn extract_bm25_query_from_regex(pattern: &str) -> String {
     let mut tokens: Vec<&str> = Vec::new();
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
     let mut run_start: Option<usize> = None;
+    let mut chars = pattern.char_indices();
 
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    while let Some((i, c)) = chars.next() {
         // Skip escaped characters (\w, \b, \d, etc.)
-        if c == '\\' && i + 1 < bytes.len() {
-            if run_start.is_some() {
-                let token = &pattern[run_start.unwrap()..i];
-                if token.len() >= 2 {
-                    tokens.push(token);
-                }
-                run_start = None;
+        if c == '\\' {
+            if let Some(start) = run_start.take() {
+                push_bm25_token(&mut tokens, &pattern[start..i]);
             }
-            i += 2;
+            let _ = chars.next();
             continue;
         }
         // Skip character classes [abc]
         if c == '[' {
-            if run_start.is_some() {
-                let token = &pattern[run_start.unwrap()..i];
-                if token.len() >= 2 {
-                    tokens.push(token);
-                }
-                run_start = None;
+            if let Some(start) = run_start.take() {
+                push_bm25_token(&mut tokens, &pattern[start..i]);
             }
-            let mut j = i + 1;
-            while j < bytes.len() {
-                let cj = bytes[j] as char;
-                if cj == '\\' && j + 1 < bytes.len() {
-                    j += 2;
+            while let Some((_, cj)) = chars.next() {
+                if cj == '\\' {
+                    let _ = chars.next();
                     continue;
                 }
                 if cj == ']' {
                     break;
                 }
-                j += 1;
             }
-            i = j + 1;
             continue;
         }
         if c.is_alphanumeric() || c == '_' {
             if run_start.is_none() {
                 run_start = Some(i);
             }
-        } else if run_start.is_some() {
-            let token = &pattern[run_start.unwrap()..i];
-            if token.len() >= 2 {
-                tokens.push(token);
-            }
-            run_start = None;
+        } else if let Some(start) = run_start.take() {
+            push_bm25_token(&mut tokens, &pattern[start..i]);
         }
-        i += 1;
     }
     // Flush trailing run
     if let Some(start) = run_start {
-        let token = &pattern[start..];
-        if token.len() >= 2 {
-            tokens.push(token);
-        }
+        push_bm25_token(&mut tokens, &pattern[start..]);
     }
     tokens.join(" ")
+}
+
+/// BM25 token floor: a run shorter than two chars (the `b` in `\b`) has
+/// near-zero IDF and only adds noise to the query.
+fn push_bm25_token<'a>(tokens: &mut Vec<&'a str>, token: &'a str) {
+    if token.chars().count() >= 2 {
+        tokens.push(token);
+    }
 }
 
 /// Returns true when a regex pattern contains a top-level alternation (`|`)
@@ -831,6 +803,8 @@ fn extract_bm25_query_from_regex(pattern: &str) -> String {
 ///
 /// Escaped pipes (`\|`) are ignored.
 fn regex_has_disjunctive_or(pattern: &str) -> bool {
+    // Byte-walk is safe here: every metachar compared is ASCII and all bytes of
+    // a multi-byte UTF-8 char are >= 0x80, so none can alias a metachar.
     let bytes = pattern.as_bytes();
     let mut depth_paren = 0u32; // nesting depth of (...)
     let mut in_bracket = false; // inside [...]
@@ -2430,7 +2404,10 @@ fn contains_symbol_as_word(sig: &str, symbol: &str) -> bool {
             if before_ok && after_ok {
                 return true;
             }
-            start = abs + 1;
+            // Step past the whole char at the match start: abs + 1 lands
+            // mid-char when that char is multi-byte (or the symbol is empty)
+            // and the next sig[start..] slice panics.
+            start = abs + sig[abs..].chars().next().map_or(1, |c| c.len_utf8());
         } else {
             break;
         }

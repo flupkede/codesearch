@@ -2337,6 +2337,10 @@ fn test_regex_has_anchorable_token() {
         ("foo[abc]+", false),
         ("impl\\s", false),
         ("\\bimpl\\b", false),
+        // multi-byte UTF-8: chars, not bytes, decide the run
+        ("café", true),
+        ("ééé", true),
+        ("§§§", false),
     ];
     for (pattern, expected) in cases {
         let got = super::regex_has_anchorable_token(pattern);
@@ -2446,12 +2450,47 @@ fn test_extract_bm25_query_from_regex() {
         ("\\w+", ""),
         ("\\.MethodName\\(", "MethodName"),
         ("[a-z]+Cache", "Cache"),
+        // multi-byte UTF-8: char-boundary slices, never a mid-char panic
+        ("foo§bar", "foo bar"),
+        ("café", "café"),
+        ("\\éé", ""),
+        ("é", ""),
     ];
     for (pattern, expected) in cases {
         let got = super::extract_bm25_query_from_regex(pattern);
         assert_eq!(
             got, *expected,
             "extract_bm25_query_from_regex({pattern:?}) expected {expected:?}"
+        );
+    }
+}
+
+// ─── contains_symbol_as_word tests ──────────────────────────────
+
+#[test]
+fn test_contains_symbol_as_word() {
+    // Table-driven. The multi-byte cases pin the char-boundary advance: the
+    // old abs + 1 step landed mid-char and the next sig[start..] slice panicked.
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "public async Task<string> UploadFileAsync(...)",
+            "UploadFileAsync",
+            true,
+        ),
+        ("void Update() {}", "Update", true),
+        ("myUpdate()", "Update", false),
+        ("UpdateExtra()", "Update", false),
+        ("void café() {}", "café", true),
+        ("xélan élan", "élan", true),
+        ("xélan", "élan", false),
+        ("𛲜abc", "", false),
+        ("abc", "", false),
+    ];
+    for (sig, symbol, expected) in cases {
+        let got = super::contains_symbol_as_word(sig, symbol);
+        assert_eq!(
+            got, *expected,
+            "contains_symbol_as_word({sig:?}, {symbol:?}) expected {expected}"
         );
     }
 }
